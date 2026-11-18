@@ -1,0 +1,79 @@
+//! Board cards (spec "Task (card)"). Stored as `.driver/board/<id>.md`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{CardId, SessionId};
+use crate::Timestamp;
+
+/// Columns of the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardState {
+    Backlog,
+    Ready,
+    /// Set by the core when a session starts on the card, and when review comments
+    /// send it back to its session.
+    InProgress,
+    /// Set by the core when the card's changeset enters the review queue.
+    Review,
+    /// Set only by a merge of the card's changeset or by the user (`card.move`).
+    Done,
+}
+
+impl CardState {
+    pub const ALL: [CardState; 5] = [
+        CardState::Backlog,
+        CardState::Ready,
+        CardState::InProgress,
+        CardState::Review,
+        CardState::Done,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardState::Backlog => "backlog",
+            CardState::Ready => "ready",
+            CardState::InProgress => "in_progress",
+            CardState::Review => "review",
+            CardState::Done => "done",
+        }
+    }
+}
+
+/// Who created a card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    #[default]
+    User,
+    Agent,
+}
+
+/// A card. `description` and `acceptance` come from the Markdown body: everything
+/// before a `## Acceptance` heading is the description, everything after it the
+/// acceptance notes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: CardId,
+    pub title: String,
+    pub state: CardState,
+    pub created: Timestamp,
+    #[serde(default)]
+    pub updated: Option<Timestamp>,
+    pub author: Author,
+    /// Sessions started on this card, oldest first.
+    #[serde(default)]
+    pub sessions: Vec<SessionId>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub acceptance: String,
+    /// Path of the card file relative to the checkout root.
+    #[serde(default)]
+    pub file: String,
+    /// Position within its column, lower first (header key `order`). Cards without
+    /// one (hand-written files) come after the ordered ones, by creation time.
+    /// `card.list` returns cards in board order; group by `state` keeping it.
+    #[serde(default)]
+    pub order: Option<i64>,
+}

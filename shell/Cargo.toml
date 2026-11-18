@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = ["."]
+
+[package]
+name = "driver-shell"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+description = "Agentic Driver desktop shell (GPUI)"
+
+[dependencies]
+# GPUI Kit 0.10.0 pins the GPUI snapshot `gpui-pre =0.3.12` (a crates.io snapshot of
+# zed-industries/zed@d2a4fb6) and re-exports gpui-component 0.10.0 as `gpui_kit::component`.
+gpui-kit = { version = "=0.10.0" }
+# VT state machine + PTY (ConPTY on Windows, openpty on unix). Same crate Zed's terminal uses.
+alacritty_terminal = "=0.26.0"
+anyhow = "=1.0.104"
+# Wire contract with driver-core (JSON-RPC types). Plain serde data, no I/O.
+driver-proto = { path = "../crates/driver-proto" }
+# Only for the core connection thread (named pipe / unix socket client). Same version the
+# lockfile already carries through alacritty/gpui.
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "io-util", "sync", "time"] }
+dirs = "=6.0.0"
+futures = "=0.3.34"
+parking_lot = "=0.12.5"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+smol = "=2.0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Only used for the startup probe (process creation time).
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# Web panels (plugin UIs, MCP Apps): WebView2 child windows docked into the GPUI window.
+# Created lazily: nothing of this runs until a panel is opened. See SPIKE.md "Web panels".
+wry = { version = "=0.57.1", default-features = false, features = ["devtools"] }
+# Direct WebView2 calls wry does not wrap: frame navigation, permission requests, request
+# filtering, focus events, accelerator keys. Same versions wry 0.57.1 resolves to.
+webview2-com = "=0.39.1"
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp"] }
+windows-core = "=0.62.2"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dev]
+# GPUI is unusably slow fully unoptimized; optimize dependencies only.
+[profile.dev.package."*"]
+opt-level = 2

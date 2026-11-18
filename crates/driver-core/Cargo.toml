@@ -1,0 +1,50 @@
+[package]
+name = "driver-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Headless core of Agentic Driver: sessions, permissions, board, review queue, event log"
+
+[lib]
+name = "driver_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "driver-core"
+path = "src/main.rs"
+
+[[bin]]
+name = "driverctl"
+path = "src/bin/driverctl.rs"
+
+[dependencies]
+driver-proto = { path = "../driver-proto" }
+driver-git = { path = "../driver-git" }
+driver-audit = { path = "../driver-audit" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+interprocess.workspace = true
+rusqlite.workspace = true
+clap.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+toml.workspace = true
+similar.workspace = true
+globset.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

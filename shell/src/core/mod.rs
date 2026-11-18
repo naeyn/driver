@@ -1,0 +1,343 @@
+//! The shell's boundary to `driver-core`.
+//!
+//! Everything the UI asks of the core goes through [`CoreClient`]; everything the core tells the
+//! UI arrives as a [`CoreEvent`] on the channel from [`CoreClient::subscribe`]. The shell holds no
+//! state of its own beyond a mirror of what the core sent (see `store.rs`).
+//!
+//! Two implementations: [`real::RealCore`] speaks JSON-RPC to `driver-core` over the local
+//! socket (the default), [`mock::MockCore`] is an in-process fake for UI work (`--mock`).
+
+pub mod convert;
+pub mod fixtures;
+pub mod fixtures_audit;
+pub mod fixtures_plugins;
+pub mod mock;
+pub mod real;
+pub mod types;
+
+use std::path::PathBuf;
+
+use driver_proto::agreement::WorkingAgreement;
+use driver_proto::methods::AgreementView;
+use futures::future::BoxFuture;
+pub use types::*;
+
+use crate::model::diff::FileDiff;
+
+pub type CoreResult<T> = BoxFuture<'static, anyhow::Result<T>>;
+
+/// An error the core returned for a request. Carried inside `anyhow::Error`; `store::call`
+/// downcasts it to show git refusals as a dialog instead of a toast.
+#[derive(Clone, Debug)]
+pub struct CoreError {
+    pub code: i64,
+    pub message: String,
+    pub refusal: Option<GitRefusal>,
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+/// `CoreError::code` of `project.open` on a folder that is not a git repository
+/// (`project.init_git` can fix it).
+pub const NOT_A_GIT_REPO: i64 = 1010;
+
+/// A changeset diff, already in the shell's row model.
+#[derive(Clone, Debug, Default)]
+pub struct ChangesetDiff {
+    pub files: Vec<FileDiff>,
+}
+
+pub trait CoreClient: Send + Sync + 'static {
+    /// Event stream (JSON-RPC notifications). Each call returns a new subscriber.
+    fn subscribe(&self) -> smol::channel::Receiver<CoreEvent>;
+    /// Current connection state (later changes arrive as `CoreEvent::Connection`).
+    fn connection(&self) -> Connection;
+
+    // Projects
+    fn recent_projects(&self) -> CoreResult<Vec<RecentProject>>;
+    fn open_project(&self, path: PathBuf) -> CoreResult<ProjectSnapshot>;
+    /// `git init` a folder that is not a repository yet, then open it as a project.
+    fn init_git(&self, path: PathBuf) -> CoreResult<ProjectSnapshot>;
+    fn update_project_settings(&self, settings: ProjectSettings) -> CoreResult<()>;
+
+    /// Installed backends and whether their executable was found.
+    fn backends(&self) -> CoreResult<Vec<BackendStatus>>;
+
+    // Board
+    fn create_card(&self, draft: CardDraft) -> CoreResult<CardId>;
+    fn update_card(&self, id: CardId, draft: CardDraft) -> CoreResult<()>;
+    /// Move a card to `column` at position `index` within that column (counted without the
+    /// moved card).
+    fn move_card(&self, id: CardId, column: Column, index: usize) -> CoreResult<()>;
+    fn delete_card(&self, id: CardId) -> CoreResult<()>;
+
+    // Working agreement
+    fn agreement(&self) -> CoreResult<AgreementView>;
+    fn set_agreement(&self, agreement: WorkingAgreement) -> CoreResult<AgreementView>;
+
+    // Sessions
+    fn start_session(&self, request: StartSession) -> CoreResult<SessionId>;
+    /// One page of history after `after_seq` (from the start when `None`).
+    fn transcript(&self, session: SessionId, after_seq: Option<i64>) -> CoreResult<TranscriptPage>;
+    fn send_message(&self, session: SessionId, text: String) -> CoreResult<()>;
+    /// Stops the current turn; the session stays resumable.
+    fn interrupt(&self, session: SessionId) -> CoreResult<()>;
+    /// Ends the session for good (backend process stopped).
+    fn stop_session(&self, session: SessionId) -> CoreResult<()>;
+    /// Resumes an idle, interrupted or failed session, optionally with a message.
+    fn resume_session(&self, session: SessionId, text: Option<String>) -> CoreResult<()>;
+    /// Interrupts the session and returns the handoff brief.
+    fn take_over(&self, session: SessionId) -> CoreResult<HandoffBrief>;
+    /// Resumes the session; `note` tells the agent what the user changed.
+    fn hand_back(&self, session: SessionId, note: String) -> CoreResult<()>;
+
+    // Review
+    fn changeset_diff(&self, changeset: ChangesetId) -> CoreResult<ChangesetDiff>;
+    fn request_changes(&self, changeset: ChangesetId, comments: Vec<ReviewComment>, summary: Option<String>) -> CoreResult<()>;
+    fn save_user_edit(&self, changeset: ChangesetId, edit: LineEdit) -> CoreResult<()>;
+    /// Merges into the base branch. `message` is the squash/merge commit message; `None` lets
+    /// the core use its default (card title + description summary).
+    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>) -> CoreResult<()>;
+    fn discard(&self, changeset: ChangesetId) -> CoreResult<()>;
+    /// For a changeset marked `NeedsUpdate`: resume its session to rebase and rerun checks.
+    fn resume_to_rebase(&self, changeset: ChangesetId) -> CoreResult<()>;
+
+    // Inbox
+    fn answer_permission(&self, item: InboxId, decision: PermissionDecision, message: Option<String>) -> CoreResult<()>;
+    fn resolve_inbox(&self, item: InboxId, action: InboxAction) -> CoreResult<()>;
+
+    /// Debug hook (palette, only with `DRIVER_SHELL_DEBUG=1`): drop the live connection while
+    /// the core stays up, so the reconnect + resync path can be exercised on demand.
+    fn debug_drop_connection(&self) {}
+
+    // Plugins (`plugin.*`) of the open project.
+    fn plugins(&self) -> CoreResult<Vec<PluginInfo>>;
+    /// Approves the plugin's command and capabilities as the user saw them: `fingerprint` is the
+    /// one shown, so a plugin that changed in between is refused instead of approved blind.
+    fn plugin_activate(&self, name: String, fingerprint: Option<String>) -> CoreResult<PluginInfo>;
+    fn plugin_disable(&self, name: String) -> CoreResult<PluginInfo>;
+    fn plugin_restart(&self, name: String) -> CoreResult<PluginInfo>;
+    /// Deletes the plugin folder from the project.
+    fn plugin_remove(&self, name: String) -> CoreResult<()>;
+    fn plugin_library(&self) -> CoreResult<Vec<LibraryPlugin>>;
+    fn plugin_promote(&self, name: String) -> CoreResult<LibraryPlugin>;
+    fn plugin_library_add(&self, name: String) -> CoreResult<PluginInfo>;
+    /// Replaces the project copy with the (newer) library copy; it needs activation again.
+    fn plugin_library_update(&self, name: String) -> CoreResult<PluginInfo>;
+    /// Text of one file of a plugin for the read-only code viewer (activation requests, the
+    /// Plugins view), checked against `file.hash`, the hash in the listing the user is shown: a
+    /// file that changed since fails with `PluginChanged` 1072 instead of showing other code.
+    /// Project plugins go through the core (`plugin.file`); library copies are read from their
+    /// folder (the core has no method for those).
+    fn plugin_file(&self, from: PluginFiles, file: driver_proto::gateway::PluginFile) -> CoreResult<String> {
+        Box::pin(async move {
+            match from {
+                PluginFiles::Library(dir) => read_plugin_file(&dir, &file),
+                PluginFiles::Project(_) => Err(CoreError { code: -32601, message: "This core does not support plugin.file yet.".into(), refusal: None }.into()),
+            }
+        })
+    }
+
+    // Panels (`panel.*`): MCP Apps views of active plugins.
+    fn panel_fetch(&self, plugin: String, uri: String) -> CoreResult<PanelContent>;
+    /// `tools/call` from a panel: goes to that plugin's server only; the core refuses tools not
+    /// visible to apps.
+    fn panel_call_tool(&self, plugin: String, name: String, arguments: serde_json::Value, session_id: Option<SessionId>) -> CoreResult<serde_json::Value>;
+    fn panel_read_resource(&self, plugin: String, uri: String) -> CoreResult<serde_json::Value>;
+    /// `ui/message` from a panel: becomes a draft (`CoreEvent::SessionDraft`); never sent.
+    fn panel_message(&self, plugin: String, panel: Option<String>, session_id: Option<SessionId>, text: String) -> CoreResult<()>;
+
+    // Audit loop (`audit.*`, `proposal.*`, `check.*`). The defaults answer like a core without
+    // the audit methods (-32601), so an older core degrades to "not available" instead of failing.
+    /// `audit.start`: an audit session (from a hint, over a reference repository, or general).
+    fn audit_start(&self, _request: AuditStart) -> CoreResult<SessionId> {
+        unsupported("audit.start")
+    }
+    /// `audit.continue`: an audit or init session paused at its token limit goes on (Stop is
+    /// `stop_session`).
+    fn audit_continue(&self, _session: SessionId) -> CoreResult<()> {
+        unsupported("audit.continue")
+    }
+    /// `proposal.list`: open proposals (and decided ones with `include_decided`). The shell gets
+    /// pending proposals as inbox items; this stays for a history of decided ones.
+    #[allow(dead_code)]
+    fn proposals(&self, _include_decided: bool) -> CoreResult<Vec<audit::Proposal>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `proposal.decide`: applies (or rejects) the proposal; nothing changes before this.
+    fn decide_proposal(&self, _id: String, _decision: ProposalDecision) -> CoreResult<()> {
+        unsupported("proposal.decide")
+    }
+    /// `check.run`: the project's checks on a changeset (or the user's checkout when `None`).
+    /// Progress and results also arrive as `CoreEvent::ChecksUpdated`.
+    fn check_run(&self, _target: Option<ChangesetId>) -> CoreResult<Vec<audit::CheckResult>> {
+        unsupported("check.run")
+    }
+    /// `check.list`.
+    fn check_list(&self) -> CoreResult<CheckList> {
+        Box::pin(async { Ok(CheckList::default()) })
+    }
+
+    // Skills, guidelines, manual guide (`skill.*`, `guideline.list`, `manual.*`).
+    /// `skill.list`: project skills and library skills not in the project.
+    fn skill_list(&self) -> CoreResult<Vec<audit::SkillInfo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `skill.get`: the skill folder's files (`SKILL.md` first) with their text.
+    fn skill_get(&self, _name: String, _scope: Option<audit::SkillScope>) -> CoreResult<Vec<audit::ProposalFile>> {
+        unsupported("skill.get")
+    }
+    /// `skill.promote`: copies a project skill into the user's library.
+    fn skill_promote(&self, _name: String) -> CoreResult<()> {
+        unsupported("skill.promote")
+    }
+    /// `skill.library.add`: copies a library skill into the project.
+    fn skill_library_add(&self, _name: String) -> CoreResult<()> {
+        unsupported("skill.library.add")
+    }
+    /// `skill.library.update`: replaces the project copy with the library copy (explicit only).
+    fn skill_library_update(&self, _name: String) -> CoreResult<()> {
+        unsupported("skill.library.update")
+    }
+    /// `skill.remove`: deletes the project skill folder (the user's own action, confirmed first).
+    fn skill_remove(&self, _name: String) -> CoreResult<()> {
+        unsupported("skill.remove")
+    }
+    /// `skill.save`: writes a project skill (`content` is `SKILL.md`); used for a new skill from
+    /// the template. Returns the repository-relative paths written.
+    fn skill_save(&self, _name: String, _content: String, _files: Option<Vec<audit::ProposalFile>>) -> CoreResult<Vec<String>> {
+        unsupported("skill.save")
+    }
+    /// `guideline.list`.
+    fn guideline_list(&self) -> CoreResult<GuidelineSet> {
+        Box::pin(async { Ok(GuidelineSet::default()) })
+    }
+    /// `manual.get`.
+    fn manual_get(&self) -> CoreResult<Option<ManualInfo>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// `manual.ensure`: creates `.driver/manual.md` from the template when missing.
+    fn manual_ensure(&self) -> CoreResult<ManualInfo> {
+        unsupported("manual.ensure")
+    }
+
+    // Init mode (`init.*`).
+    /// `init.preview`: what an import would read (`~/.claude/projects`, read-only); no model.
+    fn init_preview(&self, _extra_roots: Vec<String>) -> CoreResult<CliHistoryPreview> {
+        unsupported("init.preview")
+    }
+    /// `init.start`: the import session over the CLI history minus `exclude`.
+    fn init_start(&self, _exclude: Vec<String>, _extra_roots: Vec<String>, _run: RunSpec) -> CoreResult<SessionId> {
+        unsupported("init.start")
+    }
+    /// `init.status`.
+    fn init_status(&self) -> CoreResult<InitStatusInfo> {
+        Box::pin(async { Ok(InitStatusInfo::default()) })
+    }
+    /// `init.outcome`: the validated results of the last init session (also pushed as
+    /// `CoreEvent::InitOutcome`).
+    fn init_outcome(&self) -> CoreResult<InitOutcomeState> {
+        Box::pin(async { Ok(InitOutcomeState::default()) })
+    }
+    /// `init.apply`: creates the kept suggestions (with the user's edits), the plugin cards and
+    /// the extra cards in one step, or nothing. Called with an empty request it only closes the
+    /// outcome. Returns the ids of the created cards, in the core's order.
+    fn init_apply(&self, _apply: InitApply) -> CoreResult<Vec<CardId>> {
+        unsupported("init.apply")
+    }
+}
+
+/// A `CoreResult` error for a feature the connected core does not offer yet.
+pub fn unsupported<T: Send + 'static>(method: &'static str) -> CoreResult<T> {
+    Box::pin(async move {
+        Err(anyhow::Error::new(CoreError {
+            code: -32601,
+            message: format!("This core does not support {method} yet."),
+            refusal: None,
+        }))
+    })
+}
+
+/// Where the code viewer reads a plugin's files from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginFiles {
+    /// A plugin of the open project, by name (`.driver/plugins/<name>`).
+    Project(String),
+    /// A library copy, by its folder.
+    Library(String),
+}
+
+/// `PluginChanged` (1072): the file is not the one the listing showed.
+pub const PLUGIN_CHANGED: i64 = 1072;
+
+/// Reads `file.path` (relative, `/` separators) below the plugin folder `dir` and checks it
+/// against `file.hash` (FNV-1a 64, as the core lists it); refuses anything that leaves the
+/// folder, and files over 4 MiB (the core's limit).
+pub fn read_plugin_file(dir: &str, file: &driver_proto::gateway::PluginFile) -> anyhow::Result<String> {
+    let path = file.path.as_str();
+    let rel = std::path::Path::new(path);
+    if rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        anyhow::bail!("{path}: not a file of the plugin");
+    }
+    let root = std::fs::canonicalize(dir)?;
+    let full = std::fs::canonicalize(root.join(rel))?;
+    if !full.starts_with(&root) {
+        anyhow::bail!("{path}: outside the plugin folder");
+    }
+    let meta = std::fs::metadata(&full)?;
+    if meta.len() > 4 * 1024 * 1024 {
+        anyhow::bail!("{path}: {} KiB, too large to show", meta.len() / 1024);
+    }
+    let bytes = std::fs::read(&full)?;
+    let hash = format!("{:016x}", fnv1a(&bytes));
+    if hash != file.hash {
+        return Err(CoreError { code: PLUGIN_CHANGED, message: format!("{path} changed since it was listed"), refusal: None }.into());
+    }
+    Ok(file_text(bytes))
+}
+
+/// The viewer's text of a file: binary files are not shown.
+pub fn file_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => format!("(binary file, {} bytes; not shown)", e.as_bytes().len()),
+    }
+}
+
+/// 64-bit FNV-1a, the core's file hash.
+pub fn fnv1a(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod plugin_file_tests {
+    use super::*;
+    use driver_proto::gateway::PluginFile;
+
+    #[test]
+    fn library_files_are_checked_against_the_listed_hash() {
+        let dir = std::env::temp_dir().join(format!("driver-shell-pf-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        std::fs::write(dir.join("server/index.mjs"), "export {}\n").unwrap();
+        let d = dir.to_string_lossy().to_string();
+        let listed = |hash: String| PluginFile { path: "server/index.mjs".into(), hash, size: 10 };
+        let good = format!("{:016x}", fnv1a(b"export {}\n"));
+        assert_eq!(read_plugin_file(&d, &listed(good.clone())).unwrap(), "export {}\n");
+        let err = read_plugin_file(&d, &listed("0000000000000000".into())).unwrap_err();
+        assert_eq!(err.downcast_ref::<CoreError>().map(|e| e.code), Some(PLUGIN_CHANGED));
+        let outside = PluginFile { path: "../x".into(), hash: good, size: 1 };
+        assert!(read_plugin_file(&d, &outside).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

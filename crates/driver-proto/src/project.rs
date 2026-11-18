@@ -1,0 +1,134 @@
+//! Projects: a git checkout plus its `.driver/` folder.
+
+use serde::{Deserialize, Serialize};
+
+use crate::agreement::Preset;
+use crate::audit::AuditSettings;
+use crate::ids::{BackendId, ProjectId};
+
+/// An open (or known) project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    /// Folder name of the checkout.
+    pub name: String,
+    /// Absolute path of the checkout's top-level directory.
+    pub root: String,
+    /// Per-project app-data directory (`<appdata>/projects/<id>`). User-only.
+    pub data_dir: String,
+    /// Settings from `.driver/project.toml`.
+    pub settings: ProjectSettings,
+    /// Branch currently checked out in the user's checkout; `None` when detached.
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    /// The repository has at least one commit (implementing sessions need one).
+    #[serde(default)]
+    pub has_commits: bool,
+    /// Whether this core has the project open (sessions, review queue live).
+    #[serde(default)]
+    pub open: bool,
+}
+
+/// Contents of `.driver/project.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    /// Backend used when `session.start` names none.
+    #[serde(default = "default_backend")]
+    pub default_backend: BackendId,
+    /// Working-agreement preset used when `session.start` names none and the card
+    /// has no override.
+    #[serde(default = "default_preset")]
+    pub default_preset: Preset,
+    /// Model passed to the backend when `session.start` names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// How approved changesets land on the base branch.
+    #[serde(default)]
+    pub merge_style: MergeStyle,
+    /// Maximum number of sessions with a live backend process. `None` = no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cap: Option<u32>,
+    /// Whether `.driver/` is committed or excluded locally.
+    #[serde(default)]
+    pub commit_rule: CommitRule,
+    /// Sessions also start the MCP servers from the user's own backend configuration
+    /// (Claude Code: `~/.claude.json`, `.mcp.json`). `false` starts only Agentic
+    /// Driver's own server (Claude Code: `--strict-mcp-config`): faster start and
+    /// less context, but the user's tools are missing. Default `true`.
+    #[serde(default = "default_true")]
+    pub inherit_user_mcp: bool,
+    /// Largest gateway tool result (estimated tokens) handed to the agent as is. A
+    /// larger result is written to a file and replaced by a short summary and the
+    /// path. `None`: [`DEFAULT_MAX_TOOL_RESULT_TOKENS`]; `0`: never spill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_result_tokens: Option<u32>,
+    /// Audit loop settings (`[audit]` table): hint cadence, token limit of audit
+    /// sessions, check timeouts. Omitted while all are at their defaults.
+    #[serde(default, skip_serializing_if = "is_default_audit")]
+    pub audit: AuditSettings,
+}
+
+fn is_default_audit(a: &AuditSettings) -> bool {
+    *a == AuditSettings::default()
+}
+
+/// Default of [`ProjectSettings::max_tool_result_tokens`].
+pub const DEFAULT_MAX_TOOL_RESULT_TOKENS: u32 = 10_000;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_backend() -> BackendId {
+    BackendId::claude_code()
+}
+
+fn default_preset() -> Preset {
+    Preset::Implementer
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        ProjectSettings {
+            default_backend: default_backend(),
+            default_preset: default_preset(),
+            default_model: None,
+            merge_style: MergeStyle::default(),
+            session_cap: None,
+            commit_rule: CommitRule::default(),
+            inherit_user_mcp: true,
+            max_tool_result_tokens: None,
+            audit: AuditSettings::default(),
+        }
+    }
+}
+
+/// How an approved changeset is merged into the base branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStyle {
+    /// One commit on the base branch with the card title as message (default).
+    #[default]
+    Squash,
+    /// A merge commit that keeps the branch history (`--no-ff`).
+    Merge,
+}
+
+/// Spec "Commit rule": `.driver/` is committed by default; in a shared repo it is
+/// excluded locally through `.git/info/exclude`, never through `.gitignore`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitRule {
+    #[default]
+    Commit,
+    ExcludeLocally,
+}
+
+/// `data` of an [`crate::ErrorCode::NotAGitRepo`] error.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotAGitRepoData {
+    /// The folder that was passed in.
+    pub path: String,
+    /// `project.init_git` would work on this folder.
+    pub can_init: bool,
+}

@@ -1,0 +1,5 @@
+/target
+/shell/target
+/target-*
+*.log
+/dist

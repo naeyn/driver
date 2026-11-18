@@ -1,0 +1,434 @@
+//! Append-only event log entries (spec "Event"). Everything a session does is an
+//! event; a client that connects late replays a session with `session.transcript`
+//! and then follows `event` notifications, deduplicating by `seq`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::agreement::Preset;
+use crate::audit::{CheckStatus, HintTrigger, ProposalAction, ProposalOrigin, ProposalState, ProposalTarget};
+use crate::board::CardState;
+use crate::diff::DiffStats;
+use crate::gateway::{PluginState, ToolOp, ToolScope};
+use crate::ids::{BackendId, CardId, ChangesetId, PermissionRequestId, ProjectId, SessionId};
+use crate::permission::PermissionDecision;
+use crate::review::{ChangesetState, Review};
+use crate::session::{SessionState, Usage, Workspace};
+use crate::Timestamp;
+
+/// One event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Position in the project's log; strictly increasing, gap-free per project.
+    pub seq: i64,
+    pub project_id: ProjectId,
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    pub at: Timestamp,
+    pub data: EventData,
+}
+
+/// Why a user message was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOrigin {
+    /// Typed by the user (`session.send`, or the prompt of `session.start`).
+    User,
+    /// First message built from the card.
+    Card,
+    /// Review comments sent back to the agent.
+    ReviewComments,
+    /// Hand back after a manual takeover.
+    HandBack,
+    /// Request to rebase onto the moved base branch.
+    UpdateRequest,
+    /// Sent by the core itself (e.g. continue after a rate-limit reset).
+    Core,
+}
+
+/// How a turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Error,
+}
+
+/// An MCP server as the backend reported it at init.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub status: String,
+}
+
+/// Payload of an event, tagged by `type`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventData {
+    SessionStarted {
+        backend: BackendId,
+        preset: Preset,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        card_id: Option<CardId>,
+        workspace: Workspace,
+        /// Which gateway tools the session sees. Audit and init sessions are not
+        /// mined for audit signals and not counted for session-count hints.
+        #[serde(default, skip_serializing_if = "ToolScope::is_work")]
+        tool_scope: ToolScope,
+    },
+    SessionStateChanged {
+        from: SessionState,
+        to: SessionState,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// A backend process was started (or resumed).
+    BackendStarted {
+        #[serde(default)]
+        pid: Option<u32>,
+        resumed: bool,
+        /// The command line, for transparency (no secrets are passed on it).
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    BackendExited {
+        #[serde(default)]
+        code: Option<i32>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// The backend's session init (Claude: `system/init`).
+    BackendInit {
+        backend_session_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        tools: Vec<String>,
+        #[serde(default)]
+        mcp_servers: Vec<McpServerStatus>,
+        #[serde(default)]
+        permission_mode: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        /// Skills the backend lists to the model (Claude: `skills` of `system/init`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skills: Vec<String>,
+    },
+    UserMessage {
+        text: String,
+        origin: MessageOrigin,
+    },
+    AssistantText {
+        text: String,
+        /// Set for subagent output: the tool call that started the subagent.
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
+    },
+    Thinking {
+        text: String,
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
+    },
+    ToolCall {
+        tool_use_id: String,
+        name: String,
+        input: Value,
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
+    },
+    ToolResult {
+        tool_use_id: String,
+        /// Text content, truncated to 16 KiB.
+        content: String,
+        is_error: bool,
+        #[serde(default)]
+        parent_tool_use_id: Option<String>,
+        /// Backend-side permission decision, e.g. `accept/config`.
+        #[serde(default)]
+        permission: Option<String>,
+    },
+    /// A subagent or background task started.
+    TaskStarted {
+        task_id: String,
+        #[serde(default)]
+        tool_use_id: Option<String>,
+        description: String,
+        #[serde(default)]
+        kind: Option<String>,
+        background: bool,
+    },
+    TaskFinished {
+        task_id: String,
+        status: String,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    TurnEnded {
+        outcome: TurnOutcome,
+        /// Final text of the turn.
+        #[serde(default)]
+        result: Option<String>,
+        /// Usage of this turn; `cost_usd` is this turn's share.
+        usage: Usage,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        stop_reason: Option<String>,
+        /// Backend detail, e.g. `completed`, `aborted_streaming`, `api_error`.
+        #[serde(default)]
+        terminal_reason: Option<String>,
+        /// Tool calls denied during the turn.
+        #[serde(default)]
+        denials: u32,
+        /// Background tasks still running; the backend continues on its own.
+        #[serde(default)]
+        background_pending: u32,
+        #[serde(default)]
+        error: Option<String>,
+        /// The turn was cut off before the backend reported its final usage
+        /// (`terminal_reason` = `cut_off`): `usage` is what the stream reported up to
+        /// the cut and `cost_usd` is 0 when the backend reports cost only at the end.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+    },
+    RateLimit {
+        status: String,
+        #[serde(default)]
+        resets_at: Option<Timestamp>,
+        #[serde(default)]
+        limit_type: Option<String>,
+        #[serde(default)]
+        utilization: Option<f64>,
+    },
+    PermissionRequested {
+        request_id: PermissionRequestId,
+        tool_name: String,
+        summary: String,
+    },
+    PermissionDecided {
+        request_id: PermissionRequestId,
+        tool_name: String,
+        summary: String,
+        decision: PermissionDecision,
+    },
+    PermissionCancelled {
+        request_id: PermissionRequestId,
+    },
+    ChangesetUpdated {
+        changeset_id: ChangesetId,
+        state: ChangesetState,
+        revision: u32,
+        head_commit: String,
+        stats: DiffStats,
+        needs_update: bool,
+    },
+    ReviewRecorded {
+        changeset_id: ChangesetId,
+        review: Review,
+    },
+    CardCreated {
+        card_id: CardId,
+        title: String,
+    },
+    CardUpdated {
+        card_id: CardId,
+    },
+    CardMoved {
+        card_id: CardId,
+        from: CardState,
+        to: CardState,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    CardDeleted {
+        card_id: CardId,
+    },
+    TakenOver {
+        /// Tree id of the workspace at takeover, used to compute the hand-back diff.
+        snapshot: String,
+    },
+    HandedBack {
+        /// What the user changed, as sent to the agent.
+        summary: String,
+        /// Repository-relative paths the user changed during the takeover.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
+    AgreementChanged {
+        preset: Preset,
+    },
+    /// Non-fatal problem worth recording.
+    Error {
+        message: String,
+    },
+    /// Context cost through the gateway: a definition served or a call made. Token
+    /// numbers are estimates (about four characters per token).
+    ToolUsage {
+        op: ToolOp,
+        /// `driver` for `standing`; the query for `find`; the tool id for `describe`
+        /// and `call` (e.g. `plugin.hello.time`); the resource uri for `panel_read`.
+        tool: String,
+        /// `gateway` (the `driver` tool and `find`), `builtin`, `plugin:<name>` or
+        /// `mcp:<server>`.
+        source: String,
+        /// Arguments (calls).
+        #[serde(default)]
+        input_bytes: u64,
+        #[serde(default)]
+        est_input_tokens: u32,
+        /// What entered the context: the definition(s) served or the result returned
+        /// (after spilling: the summary).
+        #[serde(default)]
+        output_bytes: u64,
+        #[serde(default)]
+        est_output_tokens: u32,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        /// The full result went to this file (it was over the project's limit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spilled: Option<String>,
+        /// Size of the full result before spilling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_bytes: Option<u64>,
+    },
+    /// A panel offered text for the session. Shown as a draft; never sent by itself.
+    DraftOffered {
+        plugin: String,
+        #[serde(default)]
+        panel: Option<String>,
+        text: String,
+    },
+    /// A plugin changed state (detected, activated, restarted, failed, ...).
+    PluginChanged {
+        name: String,
+        state: PluginState,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    /// The user rewrote part of a changeset in review (`review.edit`: whole file,
+    /// no lines; `review.edit_lines`: the replaced new-side range).
+    ReviewEdited {
+        changeset_id: ChangesetId,
+        /// Repository-relative path.
+        path: String,
+        #[serde(default)]
+        start_line: Option<u32>,
+        #[serde(default)]
+        end_line: Option<u32>,
+        /// The changeset revision the edit produced.
+        revision: u32,
+    },
+    /// One project check (`.driver/checks/`) ran. Without `changeset_id`: on the
+    /// user's checkout (`check.run`).
+    CheckRun {
+        #[serde(default)]
+        changeset_id: Option<ChangesetId>,
+        #[serde(default)]
+        revision: Option<u32>,
+        /// Check file name.
+        check: String,
+        /// Display name.
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        rule: Option<String>,
+        status: CheckStatus,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        duration_ms: u64,
+        /// Last output lines (short).
+        #[serde(default)]
+        message: String,
+    },
+    /// Generated instructions were (re)written, e.g. the guideline block in
+    /// `CLAUDE.md`. Token numbers are estimates.
+    InstructionsRendered {
+        /// File written, e.g. `CLAUDE.md`.
+        target: String,
+        est_tokens: u64,
+        /// The file's content changed.
+        #[serde(default)]
+        changed: bool,
+    },
+    /// A proposal was stored (pending).
+    ProposalCreated {
+        proposal_id: String,
+        title: String,
+        target: ProposalTarget,
+        action: ProposalAction,
+        origin: ProposalOrigin,
+    },
+    /// The user accepted (possibly edited) or rejected a proposal.
+    ProposalDecided {
+        proposal_id: String,
+        state: ProposalState,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// An accepted proposal was written to the project.
+    ProposalApplied {
+        proposal_id: String,
+        /// Repository-relative paths written or removed.
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// An audit hint was put in the inbox.
+    HintRaised {
+        hint_id: String,
+        trigger: HintTrigger,
+        title: String,
+    },
+}
+
+impl EventData {
+    /// The `type` tag, e.g. `assistant_text`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EventData::SessionStarted { .. } => "session_started",
+            EventData::SessionStateChanged { .. } => "session_state_changed",
+            EventData::BackendStarted { .. } => "backend_started",
+            EventData::BackendExited { .. } => "backend_exited",
+            EventData::BackendInit { .. } => "backend_init",
+            EventData::UserMessage { .. } => "user_message",
+            EventData::AssistantText { .. } => "assistant_text",
+            EventData::Thinking { .. } => "thinking",
+            EventData::ToolCall { .. } => "tool_call",
+            EventData::ToolResult { .. } => "tool_result",
+            EventData::TaskStarted { .. } => "task_started",
+            EventData::TaskFinished { .. } => "task_finished",
+            EventData::TurnEnded { .. } => "turn_ended",
+            EventData::RateLimit { .. } => "rate_limit",
+            EventData::PermissionRequested { .. } => "permission_requested",
+            EventData::PermissionDecided { .. } => "permission_decided",
+            EventData::PermissionCancelled { .. } => "permission_cancelled",
+            EventData::ChangesetUpdated { .. } => "changeset_updated",
+            EventData::ReviewRecorded { .. } => "review_recorded",
+            EventData::CardCreated { .. } => "card_created",
+            EventData::CardUpdated { .. } => "card_updated",
+            EventData::CardMoved { .. } => "card_moved",
+            EventData::CardDeleted { .. } => "card_deleted",
+            EventData::TakenOver { .. } => "taken_over",
+            EventData::HandedBack { .. } => "handed_back",
+            EventData::AgreementChanged { .. } => "agreement_changed",
+            EventData::Error { .. } => "error",
+            EventData::ToolUsage { .. } => "tool_usage",
+            EventData::DraftOffered { .. } => "draft_offered",
+            EventData::PluginChanged { .. } => "plugin_changed",
+            EventData::ReviewEdited { .. } => "review_edited",
+            EventData::CheckRun { .. } => "check_run",
+            EventData::InstructionsRendered { .. } => "instructions_rendered",
+            EventData::ProposalCreated { .. } => "proposal_created",
+            EventData::ProposalDecided { .. } => "proposal_decided",
+            EventData::ProposalApplied { .. } => "proposal_applied",
+            EventData::HintRaised { .. } => "hint_raised",
+        }
+    }
+}

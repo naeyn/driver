@@ -1,0 +1,1111 @@
+# driver-core RPC contract
+
+How the shell (and `driverctl`, and the core's own `mcp-bridge`) talk to
+`driver-core`. The Rust types in `crates/driver-proto` are the source of truth. This
+file explains them, adds the semantics the types cannot express, and lists the main
+call sequences. Protocol version: **1** (`driver_proto::PROTOCOL_VERSION`).
+
+Compatibility rule: changes are additive. New methods, notifications, error codes and
+optional fields (`#[serde(default)]`) may appear; nothing is renamed or removed without
+bumping `PROTOCOL_VERSION`. Clients must ignore unknown fields and unknown
+notification methods.
+
+Note for Rust clients: added fields are optional on the wire but are still required in
+struct literals. Since the first draft, `Card.order`, `CardMoveParams.index` and
+`GitRefusal.message` were added; with the gateway and plugins, `Session.tool_scope`,
+`Session.cards`, `InboxItem.plugin` and `ProjectSettings.max_tool_result_tokens`
+(plus new enum variants: `InboxKind::PluginActivation`, `EventData::{ToolUsage,
+DraftOffered, PluginChanged}`, error codes 1070–1073). The result type of `project.snapshot` is
+`ProjectSnapshotResult` (the marker type `methods::ProjectSnapshot` names the method).
+
+Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
+drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
+
+---
+
+## 1. Transport
+
+| Item | Value |
+|---|---|
+| Socket | A per-user local socket named `agentic-driver-core-<user>`, where `<user>` is the login name with every character outside `[A-Za-z0-9_-]` replaced by `_` (`transport::default_socket_name`). On Windows this is the named pipe `\\.\pipe\agentic-driver-core-<user>`. On Linux it is an abstract unix socket. On macOS it is `/tmp/agentic-driver-core-<user>`. |
+| Override | `--socket <name>` (core and `driverctl`), or env `DRIVER_SOCKET`. A name that contains a path separator is a socket file path. |
+| Framing | One JSON-RPC 2.0 message per line, UTF-8, terminated by `\n`. No batches. Missing or `null` `params` count as `{}`. |
+| Multi-client | Any number of connections. Each connection has its own subscription. |
+| Single instance | `driver-core serve` first connects to its socket. If a core answers, it exits with status **3** (`EXIT_ALREADY_RUNNING`). |
+| Start | If connecting fails, the shell starts `driver-core serve` (detached, no console) and retries for a few seconds. |
+| App data | `--data-dir D`, else env `DRIVER_DATA_DIR`, else `dirs::data_local_dir()/agentic-driver`. That is `%LOCALAPPDATA%\agentic-driver` on Windows (Local, not Roaming: the event log and the worktrees are machine-local), `$XDG_DATA_HOME/agentic-driver` on Linux (default `~/.local/share/agentic-driver`) and `~/Library/Application Support/agentic-driver` on macOS. `initialize` reports it as `data_dir`. Layout: `core.token`, `projects.toml`, `logs/core.log` (see Logging below), `projects/<project-id>/{events.db, agreement.toml, sessions/<session-id>/}`, and implementer worktrees at `wt/<project-id>/<short-id>/`. `<short-id>` is the first 12 alphanumerics of the session id, which keeps paths clear of Windows `MAX_PATH`. Plugins and the gateway add `projects/<project-id>/{plugin-approvals.toml, plugin-logs/<name>.log, removed-plugins/<name>-<time>/, spill/<short-id>/}` and the personal plugin library `library/plugins/<name>/` with `library/index.json` (see `docs/plugins.md`). |
+| Binaries | `driver-core serve [--socket N] [--data-dir D] [--claude-bin PATH] [--enable-fake-backend]` (env `DRIVER_CLAUDE_BIN`, log filter `DRIVER_LOG`), `driver-core mcp-bridge --session ID [--socket N]` (spawned by the backend with env `DRIVER_BRIDGE_SECRET`, not by clients), `driver-core --version`, and `driverctl [--socket N] [--data-dir D] call <method> [json\|-] [--follow]` (exit 2 on an RPC error), `driverctl tail [--events] [--project P] [--session S]`, `driverctl methods`. |
+
+On exit (the `shutdown` method or Ctrl-C) the core sends
+`core.shutdown` and kills every backend process. It keeps session state, so the
+sessions can be resumed later.
+
+### Logging
+
+`driver-core serve` logs to stderr and appends to `<data dir>/logs/core.log`
+(on Windows by default `%LOCALAPPDATA%\agentic-driver\logs\core.log`). At start a
+log file over 10 MB is renamed to `core.log.1`, replacing the previous one. The
+default level is `info`: core start and stop; session starts (with `session`,
+`project`, `card`, `preset`, `backend`, `model`), refused starts (backend missing),
+stops, take-overs, failures and restart interruptions; backend starts and exits
+(with the exit status); cut-off turns with their partial usage; merges (`changeset`,
+`session`, `project`, `base`, `commit`, `style`) and discards (`changeset`,
+`session`, `project`, `kept_at`); and internal errors.
+
+Env `DRIVER_LOG` sets the filter for both outputs, in `tracing` EnvFilter syntax:
+
+| `DRIVER_LOG` | Effect |
+|---|---|
+| unset | `info,driver_git=warn` |
+| `debug` | Everything at debug, including one line per RPC request |
+| `info,driver_core::rpc=debug` | The default plus only the request lines |
+
+A request line has the target `driver_core::rpc` and the fields `conn`, `role`
+(`user`, `bridge` or `unauthenticated`), `method`, `ms` (duration) and, on an error,
+`code`, plus the error message. Requests that fail with `InternalError` (-32603) are
+logged at `warn` even without `DRIVER_LOG`. Example (PowerShell):
+`$env:DRIVER_LOG = "info,driver_core::rpc=debug"; driver-core serve`. The
+`mcp-bridge` logs to stderr only, at `warn` by default. Logs carry no tokens or
+bridge secrets. The CLI deny rules cover `{appdata}/logs/**` like the rest of the
+app data.
+
+### Caller roles and the token file
+
+Review outcomes and permission answers belong to the user. The agent has no tool for
+them. But every process of the user can reach the socket, including the agent's shell
+commands. So each connection gets a role from the credential it sends in
+`initialize`:
+
+| `InitializeResult.role` | Credential in `initialize` | May call |
+|---|---|---|
+| `user` | `token`: the content of the token file | every method except `bridge.*` |
+| `bridge` | `bridge_secret`: the per-session secret from env `DRIVER_BRIDGE_SECRET` | `bridge.*` only, and only for the session the secret was issued for |
+| `unauthenticated` | none, or a wrong one | `initialize` only |
+
+- **Errors.** A wrong or missing credential does not fail `initialize`. The result
+  still carries `data_dir`, and `role` says what the connection got. Every later call
+  that the role does not allow fails with **`Forbidden` 1050**. For an
+  unauthenticated connection, the message names the token file. A client may send
+  `initialize` again on the same connection with a credential, and the role is
+  replaced.
+- **Caller token.** At every start the core writes a new random token (two v4 UUIDs,
+  64 hex characters) to the token file, before it listens on the socket. Tokens from
+  an earlier run stop working, so read the file again on every reconnect.
+- **Where the token file is.** It is always `<data dir>/core.token`, where
+  `<data dir>` is the core's app-data root (`driver_proto::transport::token_file`):
+
+  | The core was started with | Token file |
+  |---|---|
+  | defaults, Windows | `%LOCALAPPDATA%\agentic-driver\core.token`, e.g. `C:\Users\<user>\AppData\Local\agentic-driver\core.token` |
+  | defaults, Linux | `$XDG_DATA_HOME/agentic-driver/core.token`, default `~/.local/share/agentic-driver/core.token` |
+  | defaults, macOS | `~/Library/Application Support/agentic-driver/core.token` |
+  | `--data-dir D`, or env `DRIVER_DATA_DIR=D` (when there is no `--data-dir`) | `D/core.token` |
+
+  A client that does not know which data dir the core uses (for example, the core
+  was started with `--data-dir`) can `initialize` without a token, read `data_dir`
+  from the result, read `<data_dir>/core.token`, and `initialize` again on the same
+  connection. `driverctl` reads the file from `--data-dir`, else `DRIVER_DATA_DIR`,
+  else the default. If the core refuses that token, it falls back to the reported
+  `data_dir`.
+- **Bridge secret.** For each backend process, the core issues a random secret bound
+  to the session. It writes the secret into the MCP config it generates for the CLI:
+  `<data dir>/projects/<project-id>/sessions/<session-id>/mcp.json`, at
+  `mcpServers.driver.env.DRIVER_BRIDGE_SECRET`. The CLI starts
+  `driver-core mcp-bridge` with that environment, and the bridge sends the secret as
+  `bridge_secret`. The core keeps secrets in memory only. A secret ends when its
+  session finishes or the core exits.
+- **File permissions.** The token file and `mcp.json` are user-only:
+  - On Windows, a protected DACL grants only the current user.
+  - On unix, the files are mode 0600 and the core creates the data dir with mode
+    0700.
+- **The agent may not read them.** The compiled agreement carries protected rules
+  (source `protected`) that:
+  - deny reading `{appdata}/core.token`, `{appdata}/projects/*/agreement.toml*` and
+    `{appdata}/projects/*/sessions/**`;
+  - deny edits anywhere in app data except the session's own worktree;
+  - deny shell commands that mention `core.token` (any case, anywhere in the
+    command).
+
+  The core enforces these in its permission path, for every request that reaches
+  the bridge. It also refuses `Grep` over app data or over a directory that contains
+  it.
+
+  When a session's process starts, the core also passes them to the Claude CLI as
+  `--disallowedTools`, with this machine's absolute paths. For example:
+  `Read(//c/Users/<user>/AppData/Local/agentic-driver/core.token)`,
+  `Edit(//c/…/agentic-driver/projects/**)` and `Bash(*core.token*)`. The CLI then
+  refuses them even when the user's own Claude settings allow the tool, and it
+  applies `Read` rules to Grep and Glob too. Because these paths are
+  machine-specific, `agreement.compile` and `CompiledAgreement.backend_args` show
+  `{appdata}` patterns instead.
+
+  Two parts are not expressed on the CLI side and are enforced by the core only:
+  edits to other sessions' worktrees (`wt/`, where the session's own worktree also
+  lives) and `Grep` over a parent directory.
+- **This is defence in depth, not containment.** It stops an agent from calling
+  `review.approve`, `permission.answer` or another user method through the socket,
+  whether it does so by accident or because a casual prompt injection told it to. It
+  does not stop a same-user process that sets out to get the token:
+  - Shell commands run as the user, and the core sees only their text. A script, an
+    alias, a wildcard (`*.token`), an encoded path or a copy of the file gets past
+    the mention rule.
+  - The file ACL keeps out other users, not the user's own processes.
+
+  Containment needs a sandbox (another OS user, a container), which M1 does not
+  have.
+
+## 2. Handshake, subscription, resync
+
+1. `initialize {protocol_version: 1, client_name, client_version?, token?, bridge_secret?}`
+   returns `{protocol_version, core_version, pid, data_dir, socket, backends, role}`.
+   - Call it first on every connection. A different protocol version gets
+     `VersionMismatch` (1001).
+   - Send `token`: without a valid one, every other call fails with `Forbidden` 1050
+     (see §1, Caller roles).
+   - `token` and `bridge_secret` are `InitializeAuth`. Merge them into the params
+     object. They are kept out of `InitializeParams` so that existing struct
+     literals stay valid.
+2. `subscribe {project_ids?, events?, session_ids?}` returns `{last_seq: {project_id: seq}}`.
+   - Object notifications (below) are always sent to subscribed connections, filtered by `project_ids`.
+   - The high-volume `event` notifications are sent only with `events: true`, optionally filtered by `session_ids`.
+   - Calling `subscribe` again replaces the filter.
+   - `unsubscribe` stops all notifications.
+3. Open each project with **`project.snapshot`** (one round trip; see §4).
+
+### Notifications (core → client)
+
+| Method | Params | When |
+|---|---|---|
+| `event` | `{event: Event}` | Every event-log entry (only with `events: true`). `seq` is strictly increasing and gap-free per project. |
+| `session.updated` | `Session` | Any change to a session: state, live, usage, changeset_id, … |
+| `card.updated` | `{project_id, card}` | Card created, edited or moved, including order changes of other cards in the column. |
+| `card.deleted` | `{project_id, card_id}` | |
+| `changeset.updated` | `Changeset` | Any change to a changeset. A higher `revision` than the one shown means the diff changed (§5). |
+| `permission.requested` | `PermissionRequest` | A request waits for the user. |
+| `permission.resolved` | `PermissionRequest` | Decided by the user or a rule, or cancelled (interrupt, take-over, stop, core exit). |
+| `inbox.updated` | `InboxItem` | Item added or resolved. |
+| `project.updated` | `Project` | Settings changed, or the project was opened or closed. |
+| `agreement.updated` | `{project_id, agreement}` | |
+| `core.shutdown` | `{reason}` | The core is exiting and the connection closes next. |
+| `lagged` | `{missed}` | This connection fell behind the 4096-entry ring and `missed` notifications were dropped. |
+| `plugin.updated` | `PluginInfo` | A plugin was detected, or changed state, tools or files. |
+| `plugin.removed` | `{project_id, name}` | Its folder is gone (deleted by hand, or `plugin.remove`). |
+| `panel.reload` | `{project_id, name}` | The plugin's code changed (or `plugin.restart`) and its server is up again: `panel.fetch` its open panels again. |
+| `panel.tool_result` | `{project_id, plugin, tool, resource_uri?, session_id?, arguments, result}` | An agent called a tool of this plugin through the gateway. `tool` is the server's own name, `result` its MCP `CallToolResult` before spilling. Forward it to that plugin's open panels as MCP Apps `ui/notifications/tool-input` and `ui/notifications/tool-result` (the panel showing `resource_uri` first). |
+| `session.draft` | `{project_id, session_id?, plugin, panel?, text}` | A panel offered text (`panel.message`). Put it in the session's message field as a draft for the user to edit and send. **Never send it automatically.** No `session_id`: the session the user has open. |
+| `proposal.updated` | `{project_id, proposal}` | An audit proposal was created (by `audit.propose`, `init.submit` or the core's own model-free analyses) or decided (`proposal.decide`, or `inbox.resolve` on its item). |
+| `checks.updated` | `{project_id, changeset_id?, revision?, running, results?}` | Checks started (`running: true`, no `results`) or finished for a changeset revision, or for the user's checkout (no `changeset_id`; `check.run`). |
+| `skill.updated` | `{project_id, names}` | Skills changed: `skill.save` / `promote` / `library.*` / `remove`, or an accepted skill proposal. Call `skill.list` again. |
+| `instructions.updated` | `{project_id, paths}` | The core rewrote its block in CLAUDE.md (or placed skills) after an accepted proposal. `paths` are the files it wrote, relative to the checkout. |
+| `init.updated` | `{project_id, status, outcome?}` | Init mode changed state (`InitStatus`); `outcome` is set once the agent submitted results (`outcome_ready`). |
+
+Object notifications carry the **full current object**, so a client can replace its
+copy without asking again.
+
+### Resync rules
+
+- **After `lagged`.** For every project the client shows, call
+  `project.snapshot {project_id}` and replace the local copies of the project, cards,
+  sessions, queue, inbox and permissions. For every open transcript, call
+  `session.transcript {session_id, after_seq: <highest seq the client has>}` (page
+  while `more`). Keep processing notifications while doing this. Duplicates are
+  harmless: objects are full replacements, and events are de-duplicated by `seq`.
+- **On `core.shutdown`, or if the connection drops.** Reconnect, starting a core if
+  none answers. Then `initialize`, `subscribe`, `project.snapshot` for every project
+  that was shown (by `project_id`; the core reopens previously open projects at
+  start), and `session.transcript {after_seq}` for open transcripts. Busy sessions
+  come back as `interrupted` with `live: false`. `session.resume` without text
+  continues their work; a `session.send` resumes them with that message instead.
+- **Ordering caveat.** A snapshot is not one atomic read across objects. `last_seq`
+  is read first, and a change racing with the snapshot shows up both in the snapshot
+  and as a notification. Treat notifications as authoritative replacements, and
+  de-duplicate events by `seq`. Subscribe *before* taking the snapshot so nothing
+  falls in between.
+- **Transcripts.** `session.transcript` returns the events of one session from the
+  log (`after_seq`, `limit` ≤ 10000, `more`). A late client replays from 0, then
+  follows `event` notifications.
+
+## 3. Methods
+
+Params and results are the structs in `driver_proto::methods`. Every method may also
+fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
+(the connection's role may not call it, §1) or 1060 (shutting down).
+
+### Core
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `initialize` | `InitializeParams` → `InitializeResult` | Required first. |
+| `shutdown` | `{}` → `{}` | Kills backends, keeps state, exits with code 0. |
+| `subscribe` | `SubscribeParams` → `{last_seq}` | |
+| `unsubscribe` | `{}` → `{}` | |
+| `backend.list` | `{}` → `{backends: [BackendInfo]}` | `claude-code` (`available` if the CLI was found on `PATH`, in `~/.local/bin`, in `%APPDATA%\npm`, or at `DRIVER_CLAUDE_BIN`), plus the scripted `fake` with `--enable-fake-backend` (tests). Includes capabilities and model aliases. Looks again for a missing backend, and asks an installed Claude Code whether it is logged in (`claude auth status`, about 0.2 s): if not, `problem` holds what the user should do. `problem` is absent when the backend is ready or the core cannot tell. |
+
+### Projects
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `project.open` | `{path}` → `Project` | Resolves the repo root. Creates `.driver/project.toml` and applies the commit rule. Recovers sessions, permissions and leftovers, then prunes expired discards. Outside a git repo it fails with `NotAGitRepo` 1010 and `data {path, can_init}`. |
+| `project.init_git` | `{path}` → `Project` | `git init`, then open. |
+| `project.list` | `{}` → `{projects}` | Known projects with an `open` flag. |
+| `project.get` | `{project_id}` → `Project` | |
+| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). |
+| `project.close` | `{project_id}` → `{}` | Stops the project's sessions. State stays on disk. |
+| **`project.snapshot`** | `{project_id?` *or* `path?, include_final?}` → `ProjectSnapshotResult` | `{project, cards, sessions, queue, inbox, permissions, last_seq}`. Pass exactly one of `project_id` / `path`, else -32602. With `path` the project is opened first, with the same errors as `project.open`. `include_final` also returns finished/failed sessions and merged/discarded changesets. Cards are in board order. `inbox` holds open items only, `permissions` pending requests only. |
+
+Measured with the release build on Windows: a temp repo with 50 files and one commit,
+a fresh data dir, and the median of 7 runs over the socket.
+
+| Snapshot call | Time |
+|---|---|
+| `{path}` of a new project (first-open setup and reconciliation) | ~420 ms |
+| `{project_id}` right after that | ~30 ms |
+| `{project_id}` with 20 cards | ~32 ms |
+| `{path}` of an already open project | ~80 ms |
+
+Most of the time goes to git processes, at about 25 ms each on Windows.
+
+### Board (cards are files: `.driver/board/<card-id>.md`)
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `card.list` | `{project_id, state?}` → `{cards}` | In **board order** (§6). |
+| `card.get` | `{project_id, card_id}` → `Card` | |
+| `card.create` | `{project_id, title, description?, acceptance?, state?}` → `Card` | Default column `backlog`; `done` is refused. Appended at the end of the column. |
+| `card.update` | `{project_id, card_id, title?, description?, acceptance?}` → `Card` | |
+| **`card.move`** | `{project_id, card_id, state, index?}` → `Card` | Changes column and/or position. Clients act for the user, so `done` is allowed. See §6 for `index`. |
+| `card.delete` | `{project_id, card_id}` → `{}` | |
+
+Automatic transitions:
+
+| Trigger | Column |
+|---|---|
+| `session.start` on a card (not a Reviewer) | `in_progress` |
+| Changeset queued (an implementer's turn ended with changes) | `review` |
+| `review.approve` (merged) | `done` |
+| `review.discard` | `ready` |
+| The last open session of an `in_progress` card finished (stopped without work for review), or a non-implementing session (Advisor, Pair) failed and none is left | `ready` |
+| `session.resume` of a session whose card is `ready` (not a Reviewer) | `in_progress` |
+| Reverse mode: the session's first `board.create`, or the core's fallback card (see Sessions) | `in_progress` (Reviewer: `ready`) |
+| `board.focus` (gateway): the new card / the previous card | `in_progress` / `ready` |
+
+Nothing else moves a card to `done`; only the merge does, or the user with
+`card.move`.
+
+**Agent cards.** Agents never write `.driver/board/` directly: it is a protected path
+(user-only). They use the gateway's `board.*` tools (see Gateway below), which go
+through the same board code as these methods and publish the same `card.updated`
+notifications. What an agent may do:
+
+- `board.create` makes a card with `author: agent`, in `ready` (default) or
+  `backlog`; any other state is refused. Every card a session creates lists that
+  session in `Card.sessions`.
+- `board.update` and `board.move` work only on `author: agent` cards that are not
+  `done`. `board.move` goes to `ready` or `backlog` only, and refuses a card in
+  `review`, the session's own card and a card another session works on.
+- `board.focus` makes a card the session's current card (not for Reviewers): refused
+  for `done` or `review` cards, cards another session works on, and once the
+  session's changeset exists (one implementer session = one changeset).
+- No gateway tool sets `done`, deletes a card or edits a card the user wrote.
+
+### Working agreement (user-only state in app data, never in the repo)
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `agreement.get` | `{project_id}` → `AgreementView` | Includes `{agreement, compiled, path}`. |
+| `agreement.set` | `{project_id, agreement}` → `AgreementView` | Applies to sessions started afterwards. Protected paths and the per-card overrides (`agreement.cards`) live here. |
+| `agreement.compile` | `{project_id, preset?, card_id?, workspace?}` → `CompiledAgreement` | Dry run: baseline mode, rules, summary, backend args. |
+
+Every preset may run the read-only `git status`, `diff`, `log`, `show` and `blame`.
+The Implementer preset (in its own worktree) also runs `git add`, `commit`, `merge`,
+`rebase` and `checkout` without asking: what it needs to commit and to rebase onto a
+moved base (`review.request_update`). `git push`, `pull`, `fetch` and `remote` touch a
+remote and stay `ask` rules. These rules are part of `compiled.rules`, so the shell's
+agreement view lists them.
+
+### Sessions
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `session.start` | `{project_id, card_id?, backend?, preset?, model?, prompt?, review_changeset?, cards?, tool_scope?}` → `Session` | `cards` and `tool_scope` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find. A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. |
+| `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | |
+| `session.get` | `{session_id}` → `Session` | |
+| `session.send` | `{session_id, text}` → `Session` | Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
+| `session.interrupt` | `{session_id}` → `Session` | Ends the running turn and cancels its pending permission requests. The process stays, so the state becomes `idle` (with `session_state_changed.reason` `interrupted`) when the backend confirms; watch `session.updated`. `interrupted` is only used when no process is left (core restart, `project.close`, a cut-off turn of a stopping core). |
+| `session.stop` | `{session_id}` → `Session` | **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
+| `session.resume` | `{session_id, text?}` → `Session` | Restarts the backend through the backend's own resume. With `text`, that is the next message. Without it the work continues: the first prompt if it never reached the backend, else, after a cut-off turn (core restart, crash, `interrupted` or `failed` mid-turn), the core sends `Continue where you left off; your previous turn was cut off before it finished.` itself (`user_message` with `origin: core`). If nothing was cut off, it only makes sure a process runs and the session is `idle`. Refused with `BackendError` 1040 while Claude Code is not logged in (the same check as `session.start`). |
+| `session.take_over` | `{session_id}` → `HandoffBrief` | **Replies at once.** The state becomes `taken_over` with `stopping: true`, and pending permission requests are cancelled. In the background the core interrupts the turn, ends the process (expected exit: `backend_exited` with `null` code and error), records the workspace tree for the hand-back (`taken_over` event), then publishes `session.updated` with `stopping: false`. **Let the user edit only after `stopping` is false**: edits made earlier would count as the agent's. Fails with 1020 when already taken over, stopping, or final. The brief is assembled without a model call from what is logged at that moment: task, touched files, last plan or todos or message, open permission requests, and `markdown`. |
+| `session.hand_back` | `{session_id, note?}` → `Session` | Waits for a take-over that is still stopping. Then the git diff of the user's changes since the take-over is sent as the next message (`origin: hand_back`). In an implementer's worktree the take-over first commits the agent's work so far (as `Agentic Driver`, message `<card title> (agent work, session <short id>)`); the hand-back commits the user's changes separately under the user's git identity with the message `Manual edits during take over`. |
+| `session.brief` | `{session_id}` → `HandoffBrief` | Without taking over. |
+| `session.transcript` | `{session_id, after_seq?, limit?}` → `EventPage` | `{events, last_seq, more}`. |
+
+The terminal pane opens at `Session.workspace.path`; the core does not run
+terminals.
+
+**Reverse mode** (`session.start {prompt, cards: "create"}`, any preset): the session
+starts without a card and creates its own.
+
+- `cards` with `card_id` or `review_changeset`, or without `prompt`, fails with
+  -32602.
+- The core appends one short instruction to the first message (before the prompt):
+  record the work as cards with the `driver` tool (`board.create`, one card per
+  distinct unit of work), then work on the first one.
+- The first card the session creates becomes its card: `Session.card_id` and
+  `title` change (`session.updated`), and the card goes to `in_progress` (Reviewer:
+  `ready`). From there the usual transitions apply (`review` when the changeset is
+  queued, `done` only by merge or the user).
+- Further cards stay in `ready` or `backlog` for later sessions. For an implementer,
+  the tool result says so: one implementer session makes one changeset, and it
+  belongs to the session's card. `board.focus` switches the card until the
+  changeset exists.
+- If the session has no card when its first turn ends, the core creates one from
+  the prompt before the work is queued: title = the first non-empty line (cut at 80
+  characters), description = the prompt, `author: user`, linked to the session. So no
+  implementer changeset reaches the review queue without a card.
+- `Session.cards` stays `create` for the session's lifetime; `card_id` is set once it
+  has a card.
+
+### Permissions
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `permission.list` | `{project_id?, session_id?, include_resolved?}` → `{requests}` | |
+| `permission.answer` | `{request_id, behavior: "allow"\|"deny", message?, always_allow?, rule?, updated_input?}` → `PermissionRequest` | `always_allow` adds `rule` (default: the request's first suggestion) to the session's rules. `message` is the reason the agent sees on a deny. An already decided request fails with 1020. |
+| `bridge.permission` / `bridge.cancel` | | Used only by `driver-core mcp-bridge`, with the bridge role, for its own session (§1). |
+
+A `PermissionRequest` carries:
+
+- `tool_name`, `input` and a human `summary`;
+- `path`, plus a `preview` `Diff` for edit tools (Write/Edit/MultiEdit/NotebookEdit);
+- `matched_rule`, `suggestions`, `state` and `decision`.
+
+### Gateway (bridge only)
+
+Every session's MCP server (`driver-core mcp-bridge`) lists two tools:
+`permission_prompt` (the CLI's `--permission-prompt-tool`, which the model does not
+see) and **`driver`** (Claude Code: `mcp__driver__driver`), the one extra tool the model
+sees. All of Agentic Driver's agent tools sit behind it, in the core's tool registry, so
+their definitions cost context only when the agent asks for them.
+
+The `driver` tool takes `{verb, query?, tool?, arguments?}`:
+
+| Verb | Arguments | The agent gets |
+|---|---|---|
+| `find` | `query` (words; empty lists all), `limit?` (default 8, max 50) | One line per tool, best match first: `name - first line of the description (~N tok)`, where N estimates what `describe` would add. |
+| `describe` | `tool` | `{name, description, inputSchema}` as JSON. |
+| `call` | `tool`, `arguments` | The tool's MCP result (`content`, `isError`, `structuredContent`). |
+
+The bridge forwards each verb to the core with the bridge role, for its own session
+only (another `session_id` fails with `Forbidden` 1050):
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `bridge.gateway.find` | `{session_id, query, limit?}` → `{tools: [ToolMatch{name, description, est_tokens, source}], total}` | Only tools in the session's `tool_scope` that its preset may use. `total` counts matches before `limit`. |
+| `bridge.gateway.describe` | `{session_id, tool}` → `ToolDescription{name, description, input_schema, source, est_tokens}` | `NotFound` 1004 for a tool outside the session's scope. |
+| `bridge.gateway.call` | `{session_id, tool, arguments, tool_use_id?}` → `GatewayCallResult{content, is_error, structured_content?, spilled?}` | Tool problems are results with `is_error: true` and a message for the agent, not RPC errors: unknown tool, not available to the preset, refused by the agreement or the user, a finished or taken-over session, a failing handler. |
+| `bridge.gateway.served` | `{session_id, tools}` → `{}` | The bridge listed its tools to the backend: the core records their standing cost. |
+
+**Tool ids and sources.** Ids are namespaced: `board.*`, `session.*`, `plugin.*` and
+`log.*` are built in (source `builtin`); a plugin's tools are
+`plugin.<plugin>.<tool>` (source `plugin:<plugin>`); `mcp:<server>` is reserved for
+external MCP servers (the registry has the seam; nothing registers one yet).
+
+**Scopes and presets.** A session's `tool_scope` (`work`, `audit`, `init`) decides
+which tools exist for it at all; a tool outside the scope is never listed and is
+`NotFound`. Within the scope, each tool says which presets may use it; a tool the
+preset may not use is not listed by `find`, and `call` answers "not available to a
+`<preset>` session". Built-in tools:
+
+| Tool | Presets | Scopes | Effect |
+|---|---|---|---|
+| `board.list {state?, query?}`, `board.get {card_id}` | all | all | read |
+| `board.create {title, description?, acceptance?, state?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions) |
+| `board.update {card_id, title?, description?, acceptance?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
+| `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
+| `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |
+| `plugin.list`, `plugin.status {name}` | all | all | read |
+| `plugin.scaffold {name, template?, description?, panel?}` | pair, implementer | `work` | writes `.driver/plugins/<name>/` in the session's workspace (see `docs/plugins.md`) |
+| `log.events {session_id?, after_seq?, limit?, kinds?}`, `log.sessions {include_final?}` | all | `audit`, `init` | read the event log and the session list |
+| `audit.excerpt {cursor?, sessions?, kinds?, until_seq?}` | all | `audit`, `init` | read: a page of the event log of **work** sessions (audit and init sessions are left out), one event per line, ending with the next cursor. Page size: `settings.audit.page_tokens`. |
+| `audit.reference_page {repo, path, line?}` | all | `audit` | read: a numbered page of a file in the session's reference repository (`audit.start {reference_repo}`); `repo` is its label. Paths outside the repository are refused. |
+| `audit.propose {…ProposalDraft} \| {proposal}` | all | `audit` | validates the draft into a **pending** proposal (`proposal.updated`, inbox item `proposal`). Returns `{id, status: "pending", note, cost}`; an invalid draft, missing evidence or a proposal the user already rejected without new evidence is an `is_error` result "proposal not stored: …". Applies nothing. |
+| `init.history_page {session, line?}` | all | `init` | read: a page of one imported Claude Code transcript (ids from the brief) |
+| `init.submit {cards, done_candidates, proposals, plugin_suggestions}` | all | `init` | validates the findings into the **pending** init outcome (`init.updated`, inbox item `init_outcome`); calling again adds to it. Creates no cards and applies nothing. |
+
+A plugin tool with the MCP annotation `readOnlyHint: true` is open to every preset
+and scope; any other plugin tool only to the editing presets (Pair, Implementer), so
+never to audit or init sessions (always Advisor).
+
+**Trust boundary.** No gateway tool writes user-only state. In `audit` and `init`
+sessions the agent can only read and store something pending: skills, guidelines,
+checks, the manual guide and the working agreement change only through a proposal
+the user accepts (`proposal.decide`), init cards only through `init.apply`. The
+board tools that write are `work`-only, and no tool moves a card to `done`.
+
+**Working agreement.** Gateway calls are checked against agreement rules on the tool
+name `driver:<tool id>`, e.g. `{action = "deny", tool = "driver:plugin.scaffold"}` or
+`{action = "ask", tool = "driver:plugin.weather.fetch"}`. A deny refuses the call (the
+agent sees the reason). An ask from a rule that names the tool raises an ordinary
+`PermissionRequest` with `tool_name: "driver:<tool id>"` and the arguments as `input`.
+Everything else is allowed, because the registry has already limited the tool to the
+session's scope and preset. The compiled agreement allows `mcp__driver__driver` on the
+CLI side, so the CLI itself does not ask for the `driver` tool.
+
+**Result budget (spill).** A call result whose estimated size is over the project's
+`max_tool_result_tokens` (default 10000; `0` = never) is written to
+`<data dir>/projects/<id>/spill/<short-id>/r-<n>-<tool>.txt`. The agent gets a short
+summary instead: the estimated size, the limit, the file path and size, and the first
+lines (at most 20 lines, and at most twice the limit or 1200 characters). `spilled`
+holds the path. The session may read its own spill files without asking. They are
+deleted when the session finishes, and at project open and hourly for sessions that
+are final or unknown.
+
+**Accounting.** Every definition served and every call is a `tool_usage` event:
+`{op, tool, source, input_bytes, est_input_tokens, output_bytes, est_output_tokens,
+is_error, duration_ms, spilled?, full_bytes?}`.
+
+- `op` is one of `standing` (once per listed bridge tool, plus `instructions`), `find`
+  (`tool` = the query, `source` = `gateway`), `describe`, `call`, `panel_call` or
+  `panel_read`.
+- Token numbers are estimates: characters / 4, rounded up. Show them as such.
+- `output_*` is what entered the context; after a spill that is the summary, and
+  `full_bytes` is the full result's size.
+
+### Plugins (user only)
+
+A plugin is a folder `.driver/plugins/<name>/` in the user's checkout with a
+`plugin.toml` and a stdio MCP server; see `docs/plugins.md` for writing one. Only the
+checkout is watched, not implementer worktrees: a plugin an implementer writes
+appears once its changeset is merged.
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `plugin.list` | `{project_id}` → `{plugins: [PluginInfo]}` | Folder-name order. Includes pending, invalid and disabled plugins. |
+| `plugin.get` | `{project_id, name}` → `PluginInfo` | |
+| `plugin.activate` | `{project_id, name, fingerprint?}` → `PluginInfo` | Approves the plugin's server command, arguments, `cwd` and capabilities, and starts it. Pass the `fingerprint` the user reviewed (from the inbox item or `plugin.get`): if the folder changed since, it fails with `PluginChanged` 1072 and `data {fingerprint}` (the current one). A missing or invalid `plugin.toml` fails with `PluginInvalid` 1071. Resolves the plugin's `plugin_activation` inbox items. Also re-enables a disabled plugin and restarts a failed one (resets `restarts`). |
+| `plugin.disable` | `{project_id, name}` → `PluginInfo` | Stops the server and keeps it off (`disabled`) until `plugin.activate`. `InvalidState` 1020 for a plugin that was never activated. |
+| `plugin.restart` | `{project_id, name}` → `PluginInfo` | Restarts an `active`, `starting` or `failed` plugin and resets the crash backoff; else `InvalidState` 1020. Sends `panel.reload` when the server is up. |
+| `plugin.remove` | `{project_id, name}` → `{}` | Stops the server, forgets the approval and moves the folder to `<data dir>/projects/<id>/removed-plugins/<name>-<YYYYmmdd-HHMMSS>/` (not deleted). Publishes `plugin.removed`. |
+| `plugin.file` | `{project_id, name, path, hash?}` → `{path, hash, size, text, binary}` | One file of a plugin, for the activation review. `path` is as listed in `PluginRequest.files` / `PluginInfo.files` (`/` separators). The content is hashed (FNV-1a 64, 16 hex digits) and compared with `hash` (default: the pending request's hash for that path, else the current listing's): a mismatch fails with `PluginChanged` 1072 and `data {path, hash}` (the hash on disk) — show the new request instead. `text` is the content, lossy UTF-8 when `binary: true`. `NotFound` 1004 for an unknown plugin or a path the listing does not contain (no `..`, no absolute paths); -32602 for files over 4 MiB. |
+
+None of these is a gateway tool: agents can write plugin files (in Pair and
+Implementer sessions) but only the user activates, disables or removes a plugin.
+
+**States** (`PluginInfo.state`): `pending` (waits for the user), `starting`, `active`,
+`failed` (`error`, `stderr_tail`; retried with backoff 1, 2, 4 … 60 s, at most 8 times
+in a row), `disabled`, `invalid` (`error` says what is wrong with `plugin.toml`).
+
+**Detection and approval.**
+
+- The core scans `.driver/plugins/` when the project opens, then every 700 ms; a
+  change counts once two scans agree. It hashes every file (`files`, `fingerprint`).
+- A new plugin is `pending` with an inbox item of kind `plugin_activation`.
+  `InboxItem.plugin` is a `PluginRequest {name, dir, manifest, files, fingerprint,
+  changes}`, and `detail` lists what it runs and asks for. The answer is
+  `plugin.activate` (resolves the item), or `inbox.resolve {action: dismiss}` (the
+  plugin stays pending).
+- A code edit of an active plugin restarts its server without asking and sends
+  `panel.reload`.
+- A change of `[server]` (command, args, cwd) or `[capabilities]` stops the plugin
+  and makes it `pending` again, with `changes` (e.g. `network: + api.example.com`) and
+  a new inbox item.
+- Approvals are stored in `<data dir>/projects/<id>/plugin-approvals.toml` and
+  tamper-checked like the agreement: a file changed behind the core's back is
+  restored, with a `notice` inbox item.
+
+`plugin_changed` events (`{name, state, detail?}`) record each state change.
+
+### Plugin library (user only)
+
+A personal library at `<data dir>/library/plugins/<name>/` shares plugins between
+projects.
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `plugin.library.list` | `{project_id?}` → `{plugins: [LibraryPlugin]}` | With `project_id`, `in_project` and `newer` are filled. |
+| `plugin.library.promote` | `{project_id, name}` → `LibraryPlugin` | Copies the project's plugin into the library, replacing a library copy (`node_modules`, `.git`, `__pycache__`, virtualenvs and logs are skipped). |
+| `plugin.library.add` | `{project_id, name}` → `PluginInfo` | Copies a library plugin into `.driver/plugins/<name>/`. `InvalidState` 1020 when the project already has one (use `update`). The copy is `pending` until activated. |
+| `plugin.library.update` | `{project_id, name}` → `PluginInfo` | Replaces the project's copy with the library's (files the library lacks are deleted, `node_modules` stays). A code change restarts the plugin; a changed command or capability makes it `pending`. |
+
+`PluginInfo.library` (`LibraryLink {in_library, newer, library_fingerprint?,
+library_updated?}`) shows the link from the project side. `newer` means the copies
+differ and the library copy was saved after the newest file of the project's copy.
+
+### Panels (user only)
+
+Panels are `ui://` HTML resources of a plugin's MCP server (the MCP Apps
+extension). The shell renders them in a web view and proxies their requests to the
+core. A panel only ever reaches its own plugin.
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `panel.list` | `{project_id}` → `{panels: [PanelInfo{project_id, plugin, id, title, uri, available}]}` | Panels declared in `plugin.toml`, plus `ui://` HTML resources the running servers list. `available` = the plugin is active. |
+| `panel.fetch` | `{project_id, plugin, uri}` → `PanelContent` | The HTML through the server's `resources/read` (`text`, or a base64 `blob`), with `csp` (the resource's `_meta.ui.csp`, limited to the plugin's approved `capabilities.network`), `csp_header` (enforce this), `permissions`, `prefers_border` and `meta`. A non-`ui://` uri fails with -32602; an inactive plugin with `PluginNotActive` 1070; a failed read with `PluginCallFailed` 1073. |
+| `panel.call_tool` | `{project_id, plugin, name, arguments, session_id?}` → MCP `CallToolResult` | A panel's `tools/call`, to its own plugin, by the server's own tool name. `NotFound` 1004 for a tool the server does not list (a namespaced id such as `plugin.<other>.<tool>` is never resolved, so another plugin's tools are unreachable); `Forbidden` 1050 for tools whose `_meta.ui.visibility` lacks `app` (model-only tools). The result is the server's, unchanged (no spilling: it does not enter an agent's context). `PluginCallFailed` 1073 when the server fails. |
+| `panel.read_resource` | `{project_id, plugin, uri}` → MCP `ReadResourceResult` | A panel's `resources/read`, to its own plugin. Only the plugin's own resources: its declared and listed `ui://` panels, the `_meta.ui.resourceUri` of its app-visible tools, and the resources its server lists. Anything else (another plugin's panel, `file://`, …) fails with `Forbidden` 1050. |
+| `panel.message` | `{project_id, plugin, panel?, session_id?, text}` → `{}` | A panel's `ui/message`. Recorded (`draft_offered` event) and published as `session.draft`. **Never sent to an agent.** Empty text or over 20000 characters: -32602; a `session_id` of another project: -32602. |
+
+Every panel call is a `tool_usage` event (`panel_call`, `panel_read`) with the
+session it was shown for, if any.
+
+**CSP.** `csp_header` is:
+
+```
+default-src 'none'; script-src 'self' 'unsafe-inline' <res>; style-src 'self' 'unsafe-inline' <res>;
+img-src 'self' data: <res>; font-src 'self' data: <res>; media-src 'self' data: <res>;
+connect-src <connect>|'none'; frame-src <frame>|'none'; base-uri <base>|'self'; object-src 'none'
+```
+
+`<res>`, `<connect>`, `<frame>` and `<base>` are the panel's requested domains that
+match an approved `capabilities.network` entry (`host` or `*.host`). A plugin without
+network capabilities gets panels with no network at all.
+
+### Audit loop (user only)
+
+The audit loop keeps the project's instructions honest: it mines the event log for
+signals, suggests an audit in the inbox (a *hint*), runs a read-only audit session
+that can only *propose* changes, and applies a proposal once the user accepts it. The
+logic lives in `driver-audit`; the core feeds it the log and the checkout. Every
+method here is user-only (the bridge role gets `Forbidden` 1050). Agents reach the
+loop only through the gateway tools `audit.*` / `init.*` (see Gateway), which read or
+store something pending.
+
+The user's instruction files live in the checkout: `.driver/guidelines/<name>.md`
+(rendered into a marked block of `CLAUDE.md`), `.driver/skills/<name>/SKILL.md` (copied
+to `.claude/skills/<name>/` with a generated marker), `.driver/checks/<script>` (+
+`checks.toml`) and `.driver/manual.md`. Agents may not edit them (`Protected` rules,
+see Agreements). Proposals are stored under `<data dir>/projects/<id>/proposals/`
+(backups of overwritten files in `proposals/backups/<proposal id>/`), hint and
+rejection memory in `audit-state.json`, the init marker in `init-state.json`.
+
+**Proposals.**
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `proposal.list` | `{project_id, include_decided?}` → `{proposals: [Proposal], problems}` | Newest first; pending only unless `include_decided`. `problems`: unreadable proposal files. |
+| `proposal.get` | `{project_id, proposal_id}` → `Proposal` | `NotFound` 1004. |
+| `proposal.decide` | `{project_id, proposal_id, decision: accept\|reject, content?, note?}` → `{proposal, outcome?: ApplyOutcome}` | **Accept** (optionally with the user's edited `content`, state `edited_accepted`) writes the change into the checkout, keeping backups, under the project's operation lock. Then it re-renders the `CLAUDE.md` block (`instructions_rendered` event), re-places skills under `.claude/skills/` (skill targets: `skill.updated`), publishes `instructions.updated {paths}`, records `proposal_decided` and `proposal_applied {files}`, and resolves the proposal's inbox item. `outcome` = `{proposal_id, changes: [FileChange{path, kind, bytes}], agreement?}`. A working-agreement proposal is never written as a file: its rules are merged into the agreement (`add`: appended unless present, `edit`: replaced by tool+pattern, `remove`: deleted) through the normal tamper-checked agreement path (`agreement.updated`); a changed `preset` also becomes `default_preset` (`project.updated`). **Reject** records the rejection: the same change is not raised again until new evidence appears. Errors: `ProposalInvalid` 1080 (edited content fails validation; `data.problems`), `ProposalStale` 1081 (the target changed since the proposal was made; nothing is written, it stays pending), `InvalidState` 1020 (not pending). Both publish `proposal.updated`. |
+
+`Proposal`: `{id, created, title, rationale, target, action, content, evidence, cost,
+origin, state, base_hash?, fingerprint, edited_content?, decided?, decision_note?,
+applied?}`.
+
+- `target` (`kind`): `skill {name}`, `guideline {name}`, `check {name}` (with
+  extension), `manual_guide`, `working_agreement`.
+- `action`: `add|edit|remove`.
+- `content` (`type`): `none`, `full {text, files?}`, `patch {edits: [{old, new}]}`
+  (each `old` occurs exactly once) or `agreement {preset?, rules, instruction?}`.
+- `evidence`: `[{source, note}]`. Every item cites something that exists (an event
+  `seq`, a file line, a reference-repository file, a CLI transcript line).
+- `cost`: `{before_tokens, after_tokens, delta_tokens}`, the standing context cost.
+- `origin` (`type`): `audit {session_id?}`, `init {session_id?}`,
+  `reference_repos {repos, session_id?}` or `automatic {reason}`.
+- `state`: `pending|accepted|edited_accepted|rejected`.
+
+A new pending proposal is an inbox item of kind `proposal` (title "Proposal: …", the
+cost in `detail`, `InboxItem.proposal`, actions `accept`, `reject`). Automatic
+proposals (removing a skill unused for `skill_unused_sessions` sessions, guidelines a
+check already enforces, the manual guide template) are raised only when
+`should_raise` allows: not pending already, and not rejected without new evidence
+since.
+
+**Signals, hints and audit sessions.**
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `audit.signals` | `{project_id}` → `{signals: [Signal], sessions}` | Signals computed now from the event log, nothing raised. `Signal {id, kind: correction\|repetition\|unused_weight\|dead_reference\|friction, summary, detail, evidence, sessions, paths}`. `sessions` = finished work sessions. Audit and init sessions are always left out of what is mined. |
+| `audit.check` | `{project_id}` → `{hints, proposals, signals}` | Runs the hint check now (ignoring `hint_every_sessions`) and raises new hints and model-free proposals, including the manual guide draft. `signals` is a count. |
+| `audit.start` | `{project_id, reference_repo?, reference_label?, hint_id?, backend?, model?}` → `Session` | A read-only session: `tool_scope: audit`, preset `advisor`, no card, `token_gate` set. Its first message is the audit brief (signals, the instruction files with their cost, the hint's evidence), or with `reference_repo` (an absolute existing folder, not the project itself) the extraction brief over that repository's instruction files (`audit.reference_page`, origin `reference_repos`). `hint_id` resolves that hint's inbox item (`NotFound` 1004 if unknown). |
+| `audit.continue` | `{session_id}` → `Session` | For an audit or init session paused at its token limit: the limit becomes `max(used, limit) + settings.audit.audit_token_limit`, the session resumes with "The user raised your token limit to N. Continue where you stopped." and the `token_gate` inbox item is resolved. `InvalidState` 1020 for another kind of session or one that is not paused. `session.stop` ends it instead. |
+
+**Hints.** After each work session finishes and when a project opens, the core counts
+finished work sessions since the last audit or hint. Every `hint_every_sessions`
+(default 10) it raises a `session_count` hint. It also raises a `correction` hint
+(the user corrected paths a guideline, skill or check covers) and a `dead_reference`
+hint (an instruction file names a path or command that is gone). A hint is an inbox
+item of kind `hint` (title "Audit hint: …", `detail` with "Evidence:" lines,
+`InboxItem.hint`, actions `start_audit`, `dismiss`). `start_audit` runs `audit.start
+{hint_id}`. A hint is not raised again until it has new evidence. Each raise is a
+`hint_raised` event.
+
+**Token gate.** An audit or init session has `Session.token_gate {used_tokens,
+limit_tokens, pause}`. The limit starts at `settings.audit.audit_token_limit`
+(default 150000). `used_tokens` counts input, output and cache-creation tokens of the
+session (cache reads do not count). When a turn ends at or over the limit, the
+session is paused (`pause: true`; it is `idle`): `session.send` to it fails with
+`InvalidState` 1020. An inbox item of kind `token_gate` is added (title "Audit paused
+at token limit" or "Init paused at token limit", `InboxItem.token_gate`, `session_id`,
+actions `continue` → `audit.continue`, `stop` → `session.stop`). The check runs at
+turn end, so one long turn can overshoot. A completed audit turn under the limit
+records the audit (the session count for hints restarts there).
+
+**Checks.**
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `check.list` | `{project_id}` → `{checks: [CheckEntry{info, script, last?, last_run?}], problems}` | The checks in the user's checkout: `CheckInfo {name, file, description?, rule?, interpreter?, timeout_secs, applies_to, problems}`, the script text, and the newest result from any changeset or `check.run`. |
+| `check.run` | `{project_id, changeset_id?}` → `{results: [CheckResult], changeset_id?, revision?}` | With `changeset_id`: runs the checks in that changeset's worktree and stores them on the changeset (`InvalidState` 1020 without a worktree or while they run). Without: runs them in the user's checkout. |
+
+Checks run automatically when a changeset enters review and on each new revision, off
+the project's operation lock, at most `check_parallelism` at a time. Each has
+`check_timeout_secs` and an output cap of `check_output_cap_bytes`. The scripts and
+`checks.toml` are always taken from the **user's checkout**: a branch that edits
+`.driver/checks/` does not change what grades it. A script runs with the workspace as
+its working directory, with `DRIVER_CHECK_NAME`, `DRIVER_WORKSPACE`,
+`DRIVER_CHANGED_FILES` (path of a file listing the changed paths, one per line; unset
+when unknown), `DRIVER_BASE` and `DRIVER_HEAD` (commits, when known). Interpreters:
+
+- `.ps1`: `pwsh`, else Windows PowerShell, with `-NoProfile -ExecutionPolicy Bypass
+  -File`.
+- `.cmd` and `.bat`: `cmd /D /S /C`.
+- `.sh`: Git Bash on Windows (never WSL's `bash.exe`).
+- `.py`: python.
+- `.js`, `.mjs` and `.cjs`: node.
+
+Exit code 0 means `passed`. A timeout kills the whole process tree.
+
+Results go to:
+
+- `check_run` events, one per check (the audit's input);
+- `Changeset.audit_checks` with `checks_revision` (the revision they ran on) and
+  `checks_running`;
+- `QueueEntry.checks` (names of failing checks);
+- `checks.updated` (`running: true` first, then the results).
+
+`CheckResult`: `{name, file, rule?, status: passed|failed|timed_out|error|skipped,
+exit_code?, duration_ms, message, stdout_tail, stderr_tail, truncated}`. Checks do not
+block `review.approve`; they inform the reviewer.
+
+**Guidelines, manual guide, skills.**
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `guideline.list` | `{project_id}` → `{guidelines: [GuidelineInfo{name, path, text, standing_tokens, rendered, problems}], rendered, standing_tokens}` | `rendered` is the block the core writes into `CLAUDE.md`. |
+| `manual.get` | `{project_id}` → `{manual?: ManualInfo}` | `ManualInfo {path, text, standing_tokens, created, template}`. |
+| `manual.ensure` | `{project_id}` → `ManualInfo` | Creates `.driver/manual.md` from the template (build and test commands, layout, checks) when it is missing (`created: true`); returns it either way. |
+| `skill.list` | `{project_id}` → `{skills: [SkillInfo]}` | Project skills and library skills. `SkillInfo {name, scope: project\|library, path, description, standing_tokens, body_tokens, body_bytes, files, usage, pending_proposals, problems, library}`. `usage {sessions_available?, sessions_invoked, invocations, last_used?, last_used_session?, sessions_since_last_use?}` comes from the log (work sessions only). `library`: `not_in_library`, `only_in_library` (library entries), `same`, `library_newer`, `project_newer`, `diverged` or `differs`. |
+| `skill.get` | `{project_id, name, scope?}` → `{name, scope, files: [{path, text}]}` | `SKILL.md` first. Default scope: project, else library. |
+| `skill.save` | `{project_id, name, content, files?}` → `{name, changes}` | The user's own edit: `content` is `SKILL.md` (front matter with `name` = the folder name and a `description`, then instructions; else `ProposalInvalid` 1080 with `data.problems`); `files` replace the other files of the folder when given. Re-places skills. |
+| `skill.remove` | `{project_id, name}` → `{name, changes}` | Deletes `.driver/skills/<name>/` and its placed copy. |
+| `skill.promote` | `{project_id, name}` → `{name, changes}` | Copies the project skill into `<data dir>/library/skills/<name>/`. |
+| `skill.library.add` | `{project_id, name}` → `{name, changes}` | Copies a library skill into the project; `InvalidState` 1020 when the project has one (use `update`). |
+| `skill.library.update` | `{project_id, name}` → `{name, changes}` | Replaces the project copy with the library's. |
+
+Every skill change publishes `skill.updated {project_id, names}`. `changes` are
+`FileChange {path, kind: created|modified|deleted, bytes}`.
+
+**Init mode** reads the project's Claude Code CLI history once, so a new project
+starts with cards and skills learned from earlier work. The history is
+`~/.claude/projects/<encoded project path>/*.jsonl`. `CLAUDE_CONFIG_DIR` overrides
+`~/.claude`, and `DRIVER_CLAUDE_HISTORY_DIR` overrides it for the core (tests, other
+profiles).
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `init.preview` | `{project_id, extra_roots?}` → `{source_dir, sessions: [CliSessionInfo], skipped, first?, last?, status}` | No model call. `CliSessionInfo {id, path, bytes, modified?, started?, ended?, first_prompt?, messages, files_touched, imported}`. `extra_roots`: further project paths whose history counts (e.g. the repo's old location). `imported`: read by an earlier run and not grown since. |
+| `init.start` | `{project_id, exclude?, extra_roots?, backend?, model?}` → `Session` | Digests the new or grown transcripts minus `exclude` (CLI session ids), then starts a read-only session: `tool_scope: init`, preset `advisor`, token gate as for audits. The brief lists the transcripts. The session reads them with `init.history_page` and hands in findings with `init.submit`. `InvalidState` 1020: one is running, the last outcome is not applied yet, nothing is new or grown, or there is no history. |
+| `init.status` | `{project_id}` → `InitStatus {state: not_started\|running\|outcome_ready\|done, session_id?, started_at?, completed_at?, runs, imported_files}` | |
+| `init.outcome` | `{project_id}` → `{session_id?, outcome?: InitOutcome, applied}` | `InitOutcome {cards: [CardSuggestion{title, description, acceptance, suggested_state: ready\|backlog, evidence}], done_candidates: [{title, note, evidence}], skill_proposals: [Proposal], plugin_suggestions: [{name, summary, tools, panel?, benefit, evidence}], rejected: [{item, reason}]}`. `rejected` lists submitted items the core refused (missing or invented evidence, duplicates of existing cards, proposals already pending or rejected). |
+| `init.apply` | `{project_id, cards: [index], plugin_suggestions?: [index], edits?: [{index, title?, description?, acceptance?, state?}], extra?: [{title, description?, acceptance?, state?}]}` → `{cards: [Card]}` | Creates the chosen cards as the **user's** cards (`author: user`) in one step: suggested cards (an `edits` entry overrides that card's fields and column; the description gets the evidence lines unless overridden), one backlog card per chosen plugin suggestion, then the `extra` cards (default `backlog`). Everything is validated before the first card is created: an unknown or repeated index, an edit for a card not in `cards`, an empty title or state `done` fail with -32602 and create nothing. `InvalidState` 1020 with no outcome or when it was already applied. Resolves the `init_outcome` inbox item and publishes `card.updated` per card and `init.updated`. |
+
+When the init session submits, the core validates the findings into the pending
+outcome. It stores `skill_proposals` as ordinary pending proposals (inbox,
+`proposal.decide`), adds an inbox item of kind `init_outcome` ("Init results ready",
+the report in `detail`, action `dismiss`) and publishes `init.updated {status,
+outcome}`. `done_candidates` are information only: the core never creates or moves a
+card to `done`; the user does that on the board. The marker remembers which
+transcripts (and how many lines of each) were imported, so a later run reads only new
+or grown ones.
+
+### Review
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `review.queue` | `{project_id, include_final?}` → `{entries: [QueueEntry]}` | `{changeset, card_title, session_state, checks: [], merge_message}`. `merge_message` (open changesets only) is what `review.approve` uses without `message`: the card title (else the changeset title), a blank line and the first paragraph of the card description (cut at 600 characters). Clients show it for editing before a merge. |
+| `review.get` | `{changeset_id}` → `Changeset` | |
+| `review.diff` | `{changeset_id}` → `Diff` | Open: the branch against its merge base. Merged/discarded: the recorded commits. |
+| `review.comment` | `{changeset_id, comments: [{path, hunk?, line?, old_side?, body}], summary?}` → `Changeset` | State `changes_requested`. The comments go to the same session as its next message (`origin: review_comments`): each one cites `path:line` and quotes that line (`- src/a.rs:12` then `  > the line`, then the comment indented), with `(old version, removed by you)` for `old_side` lines; a `hunk` without `line` cites the hunk's first changed line; neither cites the whole file. When that turn ends, the changeset is re-queued with `revision + 1`. Fails with 1020 if the session is busy or taken over. |
+| `review.edit` | `{changeset_id, path, content, message?}` → `Changeset` | Whole-file replacement, committed in the worktree as the **user's** commit (the user's git identity). Bumps `revision`. Fails with 1020 if the session is busy. |
+| **`review.edit_lines`** | `{changeset_id, path, start_line, end_line, expected_old_lines, new_lines, message?}` → `Changeset` | Line range on the **new side** (`new_line` numbers of `review.diff`), 1-based, `end_line` inclusive. `end_line = start_line - 1` inserts before `start_line`; `start_line = count + 1` appends. `expected_old_lines.len()` must equal `end_line - start_line + 1` (else -32602). If the file no longer has those lines, it fails with **`StaleEdit` 1041** and changes nothing. Line endings and the final newline are kept. Committed as the user. Bumps `revision`. Maps onto driver-git `FileEdit::ReplaceLines { expected_old_lines: Some(..) }`. |
+| `review.approve` | `{changeset_id, merge_style?, message?}` → `Changeset` | Merges into the base branch in the user's checkout (squash by default; an empty or missing `message` means the queue entry's `merge_message`). Uncommitted work left in the worktree is committed first (`<card title> (agent work, session <short id>)`, or as the user while taken over). Then removes the worktree and branch, sets the session `finished` and the card `done`, and re-tests the rest of the queue (§5). Refuses with 1020 if the session is busy, with 1030 / 1032–1038 for git refusals (§7), and with 1033 on conflicts. |
+| `review.discard` | `{changeset_id, reason?}` → `Changeset` | Keeps the commits under `refs/driver/discarded/<session>/<ts>` for 7 days (`discarded_ref`, `expires`). Removes the worktree and branch, sets the session `finished` and the card `ready`. |
+| `review.request_update` | `{changeset_id, note?}` → `Session` | Resumes the changeset's session and asks it to rebase onto the moved base branch (`origin: update_request`). The resulting turn re-queues the changeset with a new revision. |
+
+### Inbox and events
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
+| `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed or needs-update session), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
+| `events.query` | `{project_id, session_id?, after_seq?, limit?, kinds?}` → `EventPage` | The raw log. |
+
+Event `data.type` values:
+
+| Area | Types |
+|---|---|
+| Session lifecycle | `session_started`, `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
+| Turn content | `user_message` (`origin`), `assistant_text`, `thinking`, `tool_call`, `tool_result`, `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far), `rate_limit` |
+| Permissions | `permission_requested`, `permission_decided`, `permission_cancelled` |
+| Review and board | `changeset_updated`, `review_recorded`, `card_created`, `card_updated`, `card_moved`, `card_deleted` |
+| Gateway, plugins and panels | `tool_usage` (`op`, `tool`, `source`, sizes and token estimates, `spilled?`, `full_bytes?`; see Gateway), `draft_offered` (`plugin`, `panel?`, `text`), `plugin_changed` (`name`, `state`, `detail?`) |
+| Audit loop | `check_run` (`changeset_id?`, `revision?`, `check` (file), `name`, `rule?`, `status`, `exit_code?`, `duration_ms`, `message`), `instructions_rendered` (`target`, `est_tokens`, `changed`), `proposal_created` (`proposal_id`, `title`, `target`, `action`, `origin`), `proposal_decided` (`proposal_id`, `state`, `note?`), `proposal_applied` (`proposal_id`, `files`), `hint_raised` (`hint_id`, `trigger`, `title`) |
+| Other | `taken_over`, `handed_back`, `agreement_changed`, `error` |
+
+## 4. Objects (key fields)
+
+- **Project**: `id` (stable, derived from the repo root), `name`, `root`,
+  `data_dir`, `settings` (`default_backend`, `default_preset`, `default_model`,
+  `merge_style`, `session_cap`, `commit_rule`, `inherit_user_mcp`,
+  `max_tool_result_tokens?`, `audit`), `current_branch`, `has_commits`, `open`.
+  - `settings.audit` (`[audit]` in `project.toml`; every field has a default):
+    `hint_every_sessions` (10), `skill_unused_sessions` (30),
+    `unused_signal_sessions` (10), `repetition_min_sessions` (3),
+    `friction_min_failures` (3), `audit_token_limit` (150000),
+    `check_timeout_secs` (120), `check_parallelism` (4),
+    `check_output_cap_bytes` (65536), `page_tokens` (4000). Omitted from the JSON
+    while all are at their defaults. `project.update_settings` replaces the whole
+    settings object, so send `audit` back as received (a missing `audit` resets it
+    to the defaults).
+- **Card**: `id`, `title`, `state` (`backlog|ready|in_progress|review|done`),
+  `created`, `updated`, `author` (`user|agent`), `sessions`, `description`,
+  `acceptance`, `file`, **`order`** (§6).
+- **Session**: `id`, `project_id`, `card_id`, `title`, `backend`, `preset`, `model`,
+  `state` (`starting|running|waiting_permission|idle|interrupted|taken_over|finished|failed`),
+  `live`, `workspace` (`kind: checkout|worktree`, `path`, `branch`, `base_branch`,
+  `base_commit`), `backend_session_id`, `changeset_id`, `usage` (tokens, `cost_usd`,
+  `turns`, `partial_turns`), `reported_model`, `background_tasks`, `stalled_until`,
+  `error`, `stopping`, `tool_scope` (`work|audit|init`; omitted when `work`),
+  `cards` (`create` for a reverse-mode session; omitted otherwise), `token_gate`
+  (`{used_tokens, limit_tokens, pause}`; audit and init sessions only, see Audit
+  loop).
+  - `busy` means `starting`, `running` or `waiting_permission`.
+  - `live` and `state` agree: `interrupted` always has `live: false` (a user
+    interrupt leaves a live session `idle`). A client counting running sessions
+    counts `live || busy`.
+  - `usage.partial_turns` counts cut-off turns whose tokens are the stream's
+    running totals and whose cost is unknown, so the totals are a lower bound when
+    it is non-zero.
+  - `stopping` is true from the reply of `session.stop` or `session.take_over` until
+    the core has ended the backend, and for a stop, captured and queued the work.
+    The `session.updated` that clears it carries the final state. A missing field
+    means `false`.
+- **Changeset**: `id`, `project_id`, `session_id`, `card_id`, `title`, `backend`,
+  `state` (`queued|changes_requested|merged|discarded`), `branch`, `base_branch`,
+  `base_commit`, `head_commit`, `worktree`, `stats`, `mergeable`
+  (`unknown|clean|conflicts`), `needs_update`, **`revision`**, `reviews`,
+  `merged_commit`, `discarded_ref`, `expires`, `audit_checks` (`[CheckResult]` of
+  the project checks, omitted until they ran), `checks_revision` (the revision they
+  ran on; older than `revision` means stale), `checks_running`.
+- **QueueEntry**: `changeset`, `card_title`, `session_state`, `checks` (names of the
+  failing checks of the current revision), `merge_message`.
+- **Diff**: `files: [{old_path, new_path, status, binary, additions, deletions,
+  hunks: [{old_start, old_lines, new_start, new_lines, header, lines: [{kind:
+  context|added|removed, old_line, new_line, text, no_newline}]}]}]`, `stats`.
+- **InboxItem** (added fields, each only on its kind): `plugin` (`PluginRequest`,
+  `plugin_activation`), `hint` (`Hint {id, trigger: {type: correction {covered_by}
+  | dead_reference | session_count {sessions}}, title, summary, evidence,
+  signal_ids, new_evidence, raised_at}`, `hint`), `proposal` (`Proposal`,
+  `proposal`), `token_gate` (`{used_tokens, limit_tokens, pause}`, `token_gate`).
+- **PluginInfo**: `project_id`, `name`, `description`, `state`
+  (`pending|starting|active|failed|disabled|invalid`), `manifest` (`null` when
+  invalid), `dir`, `approved`, `changes` (pending after an approval: one line per
+  change), `tools` (`[{name, description, est_tokens, model_visible, app_visible,
+  resource_uri?}]`, from the last run), `error?`, `stderr_tail?`, `log?` (the server's
+  stderr log path), `restarts`, `pid?`, `fingerprint`, `files` (`[{path, hash, size}]`,
+  hash = FNV-1a 64), `library?` (`LibraryLink`), `updated`.
+- **PluginManifest**: `name`, `description`, `server {command, args, cwd?}`,
+  `panels [{id, title, uri}]`, `capabilities {network, paths, env}`.
+- **PluginRequest**: `name`, `dir`, `manifest`, `files`, `fingerprint`, `changes`.
+- **LibraryPlugin**: `name`, `description`, `dir`, `manifest?`, `fingerprint`,
+  `files`, `updated`, `in_project`, `newer`.
+- **PanelInfo**: `project_id`, `plugin`, `id`, `title`, `uri`, `available`.
+- **PanelContent**: `project_id`, `plugin`, `uri`, `mime_type`
+  (`text/html;profile=mcp-app` for MCP Apps views), `html`, `csp`
+  (`{connect_domains, resource_domains, frame_domains, base_uri_domains}`),
+  `csp_header`, `permissions`, `prefers_border?`, `meta`.
+
+## 5. Changeset revision and staleness
+
+`revision` starts at 1 and only grows. It is bumped whenever the branch tip, and so
+the `review.diff` result, changes:
+
+- an agent turn that changed files (also after `review.request_update`, i.e. the rebase);
+- `review.edit` and `review.edit_lines`;
+- re-entering the queue after review comments, even without file changes.
+
+**Every bump is published as `changeset.updated`.** An open review view keeps the
+revision it rendered and refetches `review.diff` when a notification carries a
+higher one. Changes that do not touch the diff (`mergeable`, `needs_update`, `state`)
+also send `changeset.updated`, but without a bump.
+
+After a merge the core re-tests every other open changeset with the same base:
+
+- `mergeable` and `needs_update` are updated (`changeset.updated`, no bump).
+- Changesets that now conflict get a `needs_update` inbox item (actions
+  `resume`/`dismiss`).
+- `review.approve` on such a changeset fails with `MergeConflicts` 1033
+  (`data.paths`).
+- The client offers `review.request_update`.
+
+Line edits carry their own staleness check (`expected_old_lines`). A client that
+edits from a diff of an older revision gets `StaleEdit` 1041, refetches
+`review.diff`, and retries.
+
+## 6. Card order
+
+Each card file header has an integer `order: <n>` (written by the core). Board order
+within a column is `order` ascending; cards without `order` (hand-written files) come
+last, by `created`. `card.list`, `project.snapshot.cards` and the board view use this
+order.
+
+`card.move {state, index}`:
+
+- `index` is the 0-based position in the target column **counted without the moved
+  card**, i.e. the position the card ends up at. An index past the end means the end.
+- Without `index`: if the column changes, the card goes to the end of the new column.
+  If it is the same column, nothing happens.
+- New orders are midpoints between the neighbours, with gaps of 1024 (`ORDER_GAP`),
+  so a move normally rewrites only the moved card's file. When no gap is left, or a
+  neighbour has no `order`, the column is renumbered (1024, 2048, …).
+- Every rewritten card is published as `card.updated`. Clients may simply re-sort a
+  column by `order` on every `card.updated`.
+- `card.create` and automatic moves append at the end of the target column.
+
+## 7. Errors
+
+`error: {code, message, data?}`. Clients branch on `code`; `message` is for humans.
+
+| Code | Name | Meaning / `data` |
+|---|---|---|
+| -32700 / -32600 / -32601 / -32602 / -32603 | JSON-RPC standard | parse / request / method / params / internal |
+| 1001 | VersionMismatch | `initialize` with another protocol version |
+| 1004 | NotFound | unknown project, card, session, changeset, request or inbox item |
+| 1010 | NotAGitRepo | `data: {path, can_init}`; the client may offer `project.init_git` |
+| 1011 | ProjectNotOpen | |
+| 1020 | InvalidState | e.g. approve while the session is working, send to a taken-over or finished session, answer a decided request |
+| 1021 | SessionCapReached | |
+| 1022 | CheckoutBusy | one Pair session per checkout |
+| 1030 | NotMergeable | |
+| 1031 | GitError | other git failure; `message` carries git's output |
+| 1032 | WorktreeDirty | GitRefusal |
+| 1033 | MergeConflicts | GitRefusal, `paths` = conflicting files |
+| 1034 | DirtyOverlap | GitRefusal, `paths` = the user's uncommitted files the merge would touch, `worktree` |
+| 1035 | OperationInProgress | GitRefusal, `worktree`, `detail` = the operation |
+| 1036 | ConcurrentUpdate | GitRefusal; the target moved while merging, retry |
+| 1037 | CheckoutBlocked | GitRefusal, `worktree`, `detail` (git stderr) |
+| 1038 | NothingToMerge | GitRefusal |
+| 1039 | UnmergedWork | GitRefusal; removing a branch or worktree would lose work |
+| 1040 | BackendError | the backend failed to start or crashed |
+| **1041** | **StaleEdit** | GitRefusal `{kind: "stale_edit", paths: [path], detail: reason}` |
+| 1050 | Forbidden | The connection's role may not call this method (§1, Caller roles). This includes a bridge calling for another session. |
+| 1060 | ShuttingDown | |
+| 1070 | PluginNotActive | The plugin is not active (pending, starting, failed, disabled or invalid): `panel.fetch`, `panel.call_tool`, `panel.read_resource`. |
+| 1071 | PluginInvalid | `plugin.toml` is missing or invalid, or the name is not a valid plugin name (`plugin.activate`). |
+| 1072 | PluginChanged | `plugin.activate` with a `fingerprint` the folder no longer has; `data: {fingerprint}` is the current one. `plugin.file` whose content no longer has the reviewed hash; `data: {path, hash}` is the hash on disk. Show the request again. |
+| 1073 | PluginCallFailed | The plugin's server crashed, timed out or answered a panel call with a protocol error. |
+| 1080 | ProposalInvalid | A proposal, edited proposal content or skill fails validation (`proposal.decide`, `skill.save`, `skill.*` names); `data: {problems: [string]}`. |
+| 1081 | ProposalStale | `proposal.decide` accept: the target file changed since the proposal was made (or a `patch` edit no longer matches). Nothing was written; the proposal stays pending. Show it again or reject it. |
+
+**Git refusals are structured.** For codes 1032–1039 and 1041, `data` is a
+`GitRefusal`:
+
+```json
+{"kind": "conflicts", "message": "…same as error.message…", "paths": ["src/a.rs"],
+ "worktree": "C:/…/wt/p-…/…", "detail": "…"}
+```
+
+- `kind` is driver-git's error variant in snake_case: `worktree_dirty`, `conflicts`,
+  `dirty_overlap`, `operation_in_progress`, `concurrent_update`, `checkout_blocked`,
+  `nothing_to_merge`, `unmerged_work`, `stale_edit`.
+- `paths` are repository-relative with `/` separators. Empty `paths`, `worktree` and
+  `detail` are omitted.
+- Every refusal happens before anything was changed.
+
+The integration tests assert this for 1033 (`kind: conflicts`, `paths`) and 1041.
+
+## 8. Main flows
+
+### Open a project (shell start)
+
+```
+connect → initialize → subscribe{events?: false}
+→ project.list            (to show recent projects)
+→ project.snapshot{project_id | path}   (one round trip: project+settings, cards,
+                                          sessions, queue, inbox, permissions, last_seq)
+  NotAGitRepo 1010 → offer project.init_git{path}
+```
+
+### Card → implementer → review → merge
+
+```
+card.create{state: ready}                       → card.updated
+session.start{card_id, preset: implementer}     → session.updated(starting→running),
+                                                  card.updated(in_progress)
+  … event(assistant_text/tool_call/…) …          (with events: true)
+turn ends with changes                          → changeset.updated(queued, revision 1),
+                                                  card.updated(review), session.updated(idle)
+review.diff{changeset_id}
+review.comment{comments}                        → changeset.updated(changes_requested),
+                                                  session runs again → changeset.updated(queued, revision 2)
+review.edit_lines{…} / review.edit{…}           → changeset.updated(revision+1)
+review.approve{changeset_id}                    → changeset.updated(merged), card.updated(done),
+                                                  session.updated(finished); worktree+branch removed;
+                                                  other changesets re-tested (changeset.updated,
+                                                  inbox.updated(needs_update) on conflicts)
+```
+
+### Permission round trip
+
+```
+backend tool call → mcp-bridge → bridge.permission (blocks)
+  rule allow/deny → decided at once (permission_decided event, decided_by: rule)
+  ask → permission.requested + inbox.updated(permission_request)
+        + session.updated(waiting_permission)
+client: permission.answer{request_id, behavior, message?, always_allow?}
+  → permission.resolved, inbox item resolved, session.updated(running); bridge returns
+session.interrupt / take_over / stop / core exit while pending
+  → permission.resolved(cancelled)
+```
+
+### Take over / hand back
+
+```
+session.take_over{session_id} → HandoffBrief (markdown + structured) at once; session
+                                 taken_over + stopping, pending requests cancelled
+  session.updated(taken_over, stopping: false)   process ended, workspace state recorded
+  user edits in workspace.path (terminal pane, editor)
+session.hand_back{session_id, note?} → session running; the agent receives a git-computed
+                                        description + diff of the user's changes
+  implementer worktree: agent work committed at the take-over ("<card title> (agent
+  work, session <short id>)", Agentic Driver); the user's edits committed at the
+  hand-back ("Manual edits during take over", the user's git identity)
+```
+
+### Discard, update, leftovers, restart
+
+- **Discard:** `review.discard` → `changeset.updated(discarded, discarded_ref,
+  expires)`, `card.updated(ready)`, `session.updated(finished)`. The hidden ref is
+  pruned after 7 days.
+- **Base moved:** after another merge, a conflicting changeset has
+  `needs_update: true` plus an inbox item. `review.request_update` → session runs →
+  `changeset.updated(revision+1, mergeable: clean)`.
+- **Restart:**
+  - The core reopens previously open projects.
+  - Busy sessions become `interrupted` (`live: false`, reason `the core restarted`).
+    Their cut-off turn is recorded as a `partial` `turn_ended` with the usage the
+    stream had reported. `session.resume` without text continues the work (core
+    continue prompt); `session.send` resumes them with a message. Both go through the
+    backend's resume.
+  - Worktrees, branches and refs on disk that no session or changeset knows become
+    `leftover` inbox items (`keep`, `delete`, `open_as_review`). They are never
+    deleted silently.
+  - Pending permission requests from before the restart are cancelled.
+- **Session failed:** a `session_failed` inbox item (`resume`, `dismiss`).
+
+### Reverse mode (a session makes its own card)
+
+```
+session.start{project_id, prompt, preset, cards: "create"}  → session.updated(card_id: null)
+  first message = reverse-mode instruction + prompt
+  agent: driver call board.create{title, description, acceptance}
+                                 → card.updated(author: agent, in_progress),
+                                   session.updated(card_id, title)
+  agent: board.create again      → card.updated(ready) ; the result says the
+                                   changeset belongs to the first card
+turn ends (implementer, changes) → changeset.updated(queued), card.updated(review)
+no card by the end of turn 1     → the core creates one from the prompt (author: user),
+                                   card.updated + session.updated, before queueing
+```
+
+### Plugin activation
+
+```
+agent (Pair/Implementer): driver call plugin.scaffold{name, template, panel}
+  or the user writes .driver/plugins/<name>/plugin.toml
+scan (≤ ~1.5 s)               → plugin.updated(pending), inbox.updated(plugin_activation,
+                                 plugin: {manifest, files, fingerprint, changes})
+user opens a file: plugin.file{project_id, name, path}   (hash default: the request's)
+  PluginChanged 1072 {path, hash} → the file changed since the request: wait for the
+                                 new request (plugin.updated / inbox.updated)
+user reviews; plugin.activate{project_id, name, fingerprint}
+  PluginChanged 1072          → the folder changed meanwhile: show the new request
+  ok                          → inbox item resolved, plugin.updated(starting → active, tools)
+agent: driver find "<name>"   → plugin.<name>.<tool> listed; call works
+code edit                     → plugin.updated(starting → active), panel.reload
+[server]/[capabilities] edit  → plugin.updated(pending, changes), new inbox item
+crash                         → plugin.updated(failed, error, stderr_tail), restarts with backoff
+```
+
+### Panel
+
+```
+panel.list{project_id}                        → panels (available: plugin active)
+panel.fetch{project_id, plugin, uri}          → PanelContent; render html in a web view
+                                                with csp_header enforced
+panel → host (postMessage JSON-RPC, MCP Apps):
+  ui/initialize                               → answered by the shell
+  tools/call {name, arguments}                → panel.call_tool → MCP CallToolResult
+                                                (own plugin, app-visible tools only)
+  resources/read {uri}                        → panel.read_resource
+                                                (own plugin's resources only)
+  ui/message {content: {text}}                → panel.message → session.draft (draft only)
+core → shell:
+  panel.tool_result                           → ui/notifications/tool-input + tool-result
+                                                to that plugin's panels
+  panel.reload                                → panel.fetch again
+  plugin.updated(not active)                  → show the panel as unavailable
+```
+
+### Hint → audit → proposal → accept
+
+```
+work session finishes (every hint_every_sessions-th), or project opens
+                              → inbox.updated(hint: {trigger, evidence}, actions start_audit|dismiss)
+user: inbox.resolve{start_audit}  (or audit.start{project_id, hint_id})
+                              → session.updated(tool_scope: audit, preset: advisor, token_gate)
+agent: driver call audit.excerpt{cursor} … audit.propose{title, rationale, target,
+       action, content, evidence}
+  invalid / no evidence / rejected before → is_error "proposal not stored: …"
+  ok                          → proposal.updated(pending), inbox.updated(proposal, cost)
+turn ends over the limit      → session.updated(token_gate.pause), inbox.updated(token_gate)
+  user: audit.continue{session_id} | inbox.resolve{continue}  → limit raised, resumed
+  user: session.stop | inbox.resolve{stop}
+user: proposal.get → shows content and cost; optionally edits content
+proposal.decide{accept, content?}
+  ProposalInvalid 1080 (data.problems) → fix the edit
+  ProposalStale 1081          → the file changed; reject or wait for a new proposal
+  ok                          → files written (backups in app data), instructions.updated{paths}
+                                 (CLAUDE.md block, .claude/skills/), skill.updated (skills),
+                                 agreement.updated (+ project.updated if the preset changed),
+                                 proposal.updated(accepted), inbox item resolved
+proposal.decide{reject, note?} → proposal.updated(rejected); not raised again without new evidence
+```
+
+### Checks on review
+
+```
+changeset enters review / new revision
+                              → changeset.updated(checks_running: true), checks.updated(running)
+checks done                   → check_run events, changeset.updated(audit_checks,
+                                 checks_revision, checks_running: false),
+                                 checks.updated(results)
+review.queue                  → QueueEntry.checks = failing check names
+user: check.run{project_id, changeset_id?}   → run again (or on the checkout)
+```
+
+### Init mode
+
+```
+init.preview{project_id}      → transcripts found (imported ones marked), status
+init.start{project_id, exclude}
+                              → session.updated(tool_scope: init), init.updated(running)
+agent: init.history_page{session, line} … init.submit{cards, done_candidates,
+       proposals, plugin_suggestions}
+                              → proposal.updated per kept skill proposal,
+                                 inbox.updated(init_outcome), init.updated(outcome_ready, outcome)
+user: init.outcome            → edits the suggestions in the client
+init.apply{cards, plugin_suggestions, edits, extra}
+  -32602                      → nothing created; fix the selection
+  ok                          → card.updated per card (author: user), init.updated(done),
+                                 inbox item resolved
+```

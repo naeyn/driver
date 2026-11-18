@@ -1,0 +1,10 @@
+[package]
+name = "driver-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Wire contract between the Agentic Driver core and its clients: JSON-RPC envelope, methods, notifications and the object model"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

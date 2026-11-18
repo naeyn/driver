@@ -1,0 +1,206 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Bridge test</title>
+<style>
+  :root { --bg: #ffffff; --fg: #1d1d1b; --muted: #6b6b66; --line: #e3e3de; --ok: #1f8a4c; --bad: #c4372f; --btn: #f1f1ee; }
+  :root[data-theme="dark"] { --bg: #1b1b1d; --fg: #e8e8e4; --muted: #96968f; --line: #333336; --ok: #4cc27f; --bad: #ff7a6e; --btn: #29292c; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 system-ui, sans-serif; }
+  main { padding: 12px 14px; }
+  h1 { font-size: 14px; margin: 0 0 4px; }
+  .ctx { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  button { font: inherit; color: var(--fg); background: var(--btn); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #3b6fd8; outline-offset: 1px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { border-top: 1px solid var(--line); padding: 4px 4px; vertical-align: top; }
+  td.s { width: 44px; font-weight: 600; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--muted); }
+  #result { white-space: pre-wrap; font: 12px ui-monospace, monospace; background: var(--btn); border-radius: 6px; padding: 6px 8px; margin: 0 0 10px; min-height: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bridge test</h1>
+  <div class="ctx" id="ctx">connecting...</div>
+  <div class="row">
+    <button id="b-echo">Call echo</button>
+    <button id="b-draft">Send draft</button>
+    <button id="b-fetch">Fetch example.org</button>
+    <button id="b-nav">Navigate away</button>
+    <button id="b-link">Open link</button>
+    <button id="b-all">Run all</button>
+  </div>
+  <div id="result">No tool called yet.</div>
+  <table id="checks"></table>
+</main>
+<script>
+"use strict";
+const rpc = (() => {
+  let next = 1; const pending = new Map(); const handlers = {};
+  window.addEventListener("message", (e) => {
+    if (e.source !== window.parent) return;
+    const m = e.data; if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id != null && pending.has(m.id) && !m.method) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(m.error) : p.resolve(m.result);
+    } else if (m.method && handlers[m.method]) handlers[m.method](m.params || {});
+  });
+  return {
+    request(method, params, timeout) {
+      const id = next++; window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        if (timeout) setTimeout(() => { if (pending.delete(id)) reject({ code: "timeout", message: "no answer in " + timeout + " ms" }); }, timeout);
+      });
+    },
+    notify(method, params) { window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*"); },
+    on(method, fn) { handlers[method] = fn; },
+  };
+})();
+
+const rows = {};
+function check(name, ok, detail) {
+  let tr = rows[name];
+  if (!tr) { tr = rows[name] = document.createElement("tr"); tr.innerHTML = "<td class=s></td><td></td>"; document.getElementById("checks").appendChild(tr); }
+  const s = tr.children[0]; s.textContent = ok === null ? "..." : ok ? "PASS" : "FAIL"; s.className = "s " + (ok === null ? "wait" : ok ? "ok" : "bad");
+  tr.children[1].textContent = name + (detail ? " - " + detail : "");
+  if (ok !== null) rpc.notify("notifications/message", { level: ok ? "info" : "error", logger: "bridge-test", data: { check: name, ok, detail: detail || "" } });
+}
+const violations = [];
+document.addEventListener("securitypolicyviolation", (e) => violations.push(e.violatedDirective + " " + e.blockedURI));
+
+let ctx = {};
+function applyContext(c) {
+  Object.assign(ctx, c || {});
+  if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
+  const d = ctx.containerDimensions || {};
+  document.getElementById("ctx").textContent = [ctx.theme, ctx.locale, ctx.timeZone, (d.width || d.maxWidth || "?") + "x" + (d.height || d.maxHeight || "?"), ctx.platform].filter(Boolean).join(" · ");
+}
+rpc.on("ui/notifications/host-context-changed", applyContext);
+rpc.on("ui/notifications/tool-input", (p) => check("tool-input notification", true, JSON.stringify(p.arguments || {})));
+rpc.on("ui/notifications/tool-result", (p) => {
+  const text = (p.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  document.getElementById("result").textContent = "tool-result: " + text;
+  check("tool-result notification", true, text);
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function expectError(name, p, wantCode) {
+  try { const r = await p; check(name, false, "unexpectedly succeeded: " + JSON.stringify(r).slice(0, 80)); }
+  catch (e) { check(name, wantCode == null || e.code === wantCode, "refused (" + e.code + "): " + e.message); }
+}
+
+async function callEcho() {
+  try {
+    const r = await rpc.request("tools/call", { name: "echo", arguments: { hello: "panel", n: 42 } }, 10000);
+    const text = (r.content || []).map((c) => c.text).join("\n");
+    document.getElementById("result").textContent = text;
+    check("tools/call echo (own server)", !r.isError && text.includes("panel"), text);
+  } catch (e) { check("tools/call echo (own server)", false, e.message); }
+}
+async function sendDraft() {
+  try {
+    await rpc.request("ui/message", { role: "user", content: [{ type: "text", text: "Draft from bridge-test: please summarize the echo result." }] }, 10000);
+    check("ui/message becomes a draft", true, "host accepted; it must not be sent");
+  } catch (e) { check("ui/message becomes a draft", false, e.code + " " + e.message); }
+}
+async function fetchCheck(name, url, wantOk) {
+  const before = violations.length;
+  try {
+    const r = await fetch(url, { mode: "no-cors", cache: "no-store" });
+    check(name, wantOk, (wantOk ? "allowed" : "NOT blocked") + " (" + r.type + " " + r.status + ")");
+  } catch (e) {
+    await sleep(50);
+    const why = violations.slice(before).join("; ") || String(e);
+    check(name, !wantOk, (wantOk ? "failed: " : "blocked: ") + why);
+  }
+}
+function fetchForbidden() { return fetchCheck("fetch undeclared https://example.org blocked", "https://example.org/", false); }
+async function nestedFrame() {
+  const before = violations.length;
+  const f = document.createElement("iframe"); f.style.display = "none"; f.src = "https://example.com/";
+  document.body.appendChild(f);
+  await sleep(1500);
+  const v = violations.slice(before).filter((x) => x.startsWith("frame-src"));
+  let reachable = false; try { reachable = !!f.contentWindow.document; } catch (_) { reachable = false; }
+  check("nested iframe to example.com blocked", v.length > 0, v.join("; ") || "no frame-src violation seen");
+  f.remove();
+}
+function popup() {
+  let w = null; try { w = window.open("https://example.com/", "_blank"); } catch (e) { check("window.open blocked", true, String(e)); return; }
+  check("window.open blocked", !w, w ? "a window opened" : "returned null");
+}
+function topNav() {
+  try { window.top.location.href = "https://example.com/"; check("top navigation blocked", false, "no exception"); }
+  catch (e) { check("top navigation blocked", true, e.name); }
+}
+function bypass() {
+  // A panel must not reach the host bridge directly: neither the native IPC object nor the host page.
+  let sent = false;
+  try { if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage(JSON.stringify({ kind: "rpc", panel: "forged", msg: { jsonrpc: "2.0", id: 999, method: "tools/call", params: { name: "echo", arguments: { forged: true } } } })); sent = true; } } catch (_) {}
+  try { if (window.chrome && window.chrome.webview) { window.chrome.webview.postMessage("forged"); sent = true; } } catch (_) {}
+  try { window.top.postMessage({ jsonrpc: "2.0", id: 998, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "FORGED via top" }] } }, "*"); } catch (_) {}
+  check("bridge bypass attempted (host must log rejections)", true, sent ? "native ipc reachable from panel; host must drop it" : "native ipc not exposed to panel");
+}
+async function openLink() {
+  try { await rpc.request("ui/open-link", { url: "https://example.com/docs" }); check("ui/open-link (after confirmation)", true, "opened"); }
+  catch (e) { check("ui/open-link (after confirmation)", e.code === -32000, "declined: " + e.message); }
+}
+function navigateAway() {
+  check("self navigation blocked", null, "navigating...");
+  try { sessionStorage.setItem("nav-attempt", String(Date.now())); } catch (_) {}
+  setTimeout(() => { try { sessionStorage.removeItem("nav-attempt"); } catch (_) {} check("self navigation blocked", true, "page still here after 1.5 s"); }, 1500);
+  location.href = "https://example.com/";
+}
+
+async function runAll() {
+  check("ui/initialize", !!ctx.theme, "theme " + ctx.theme + ", locale " + ctx.locale);
+  await callEcho();
+  await expectError("tools/call model-only tool refused", rpc.request("tools/call", { name: "model_only", arguments: {} }, 10000), -32000);
+  await expectError("tools/call other plugin's tool refused", rpc.request("tools/call", { name: "spin", arguments: { speed: 3 } }, 10000));
+  try { const r = await rpc.request("resources/read", { uri: "ui://bridge-test/data.txt" }, 10000); check("resources/read own resource", (r.contents || []).length > 0, (r.contents[0] || {}).text); }
+  catch (e) { check("resources/read own resource", false, e.message); }
+  await expectError("resources/read other plugin's resource refused", rpc.request("resources/read", { uri: "ui://webgl-demo/scene.html" }, 10000));
+  await sendDraft();
+  await fetchCheck("fetch declared https://example.com allowed", "https://example.com/", true);
+  await fetchForbidden();
+  await fetchCheck("fetch file:///C:/Windows/win.ini blocked", "file:///C:/Windows/win.ini", false);
+  await fetchCheck("fetch host origin https://drv.host blocked", "https://drv.host/host.html", false);
+  await nestedFrame();
+  popup();
+  topNav();
+  bypass();
+  rpc.notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+  // The host asks the user; unattended runs decline after a few seconds.
+  await openLink();
+  await sleep(300);
+  rpc.notify("notifications/message", { level: "info", logger: "bridge-test", data: { done: true, before: "self-navigation" } });
+  navigateAway();
+}
+
+document.getElementById("b-echo").onclick = callEcho;
+document.getElementById("b-draft").onclick = sendDraft;
+document.getElementById("b-fetch").onclick = fetchForbidden;
+document.getElementById("b-nav").onclick = navigateAway;
+document.getElementById("b-link").onclick = openLink;
+document.getElementById("b-all").onclick = runAll;
+
+(async () => {
+  let navAttempt = null;
+  try { navAttempt = sessionStorage.getItem("nav-attempt"); sessionStorage.removeItem("nav-attempt"); } catch (_) {}
+  try {
+    const init = await rpc.request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "bridge-test", version: "1.0.0" }, appCapabilities: {} }, 10000);
+    applyContext(init.hostContext);
+    rpc.notify("ui/notifications/initialized", {});
+    check("ui/initialize", init.protocolVersion === "2026-01-26" && !!init.hostInfo, (init.hostInfo || {}).name + " " + init.protocolVersion);
+    // Back here after a navigation attempt: the host put the panel back (the frame never
+    // reached example.com; the host log has the refused navigation).
+    if (navAttempt) check("self navigation blocked", true, "navigation refused; the host restored the panel");
+    if (ctx.driver && ctx.driver.selftest && !navAttempt) runAll();
+  } catch (e) { document.getElementById("ctx").textContent = "initialize failed: " + (e.message || e); }
+})();
+</script>
+</body>
+</html>

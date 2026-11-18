@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>panel</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  iframe { display: block; border: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<script>
+"use strict";
+// MCP Apps sandbox proxy (https://drv.p-<plugin>), served with the panel's Content-Security-Policy.
+// The panel's document is written into a sandboxed child frame and inherits that policy.
+// Messages pass between the host page and that frame only; the proxy's own `sandbox-*`
+// notifications are never forwarded, and the panel cannot send them.
+(() => {
+  const HOST_ORIGIN = "__HOST_ORIGIN__";
+  const host = window.parent;
+  let inner = null;
+  const isSandboxMsg = (m) => !!m && typeof m.method === "string" && m.method.startsWith("ui/notifications/sandbox-");
+  window.addEventListener("message", (e) => {
+    if (e.source === host && e.origin === HOST_ORIGIN) {
+      const m = e.data;
+      if (m && m.method === "ui/notifications/sandbox-resource-ready") { load(m.params || {}); return; }
+      if (isSandboxMsg(m)) return;
+      if (inner && inner.contentWindow) inner.contentWindow.postMessage(m, location.origin);
+      return;
+    }
+    // Only the panel document written above (same origin as this proxy). If the panel navigates
+    // its own frame elsewhere, that document no longer reaches the host.
+    if (inner && e.source === inner.contentWindow && e.origin === location.origin && !isSandboxMsg(e.data)) host.postMessage(e.data, HOST_ORIGIN);
+  });
+  function load(p) {
+    if (inner) inner.remove();
+    const frame = document.createElement("iframe");
+    inner = frame;
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+    frame.setAttribute("title", "panel content");
+    document.body.appendChild(frame);
+    const d = frame.contentDocument;
+    d.open();
+    d.write(String(p.html || ""));
+    d.close();
+    // The panel's frame may not leave the document written here. A navigation that is blocked
+    // still replaces it (with an error page), so tell the host, which restores the panel.
+    let reported = false;
+    frame.addEventListener("load", () => {
+      let doc = null;
+      try { doc = frame.contentDocument; } catch (_) {}
+      if (doc === d || reported || frame !== inner) return;
+      reported = true;
+      host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/sandbox-panel-navigated", params: {} }, HOST_ORIGIN);
+    });
+  }
+  host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/sandbox-proxy-ready", params: {} }, HOST_ORIGIN);
+})();
+</script>
+</body>
+</html>

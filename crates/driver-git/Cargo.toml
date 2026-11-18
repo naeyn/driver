@@ -1,0 +1,14 @@
+[package]
+name = "driver-git"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Review engine for Agentic Driver: worktrees, snapshots, diffs, merges and retention refs via the git CLI"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

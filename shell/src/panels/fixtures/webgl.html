@@ -1,0 +1,156 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL scene</title>
+<style>
+  :root { --bg: #f6f6f4; --fg: #1d1d1b; --muted: #6b6b66; --accent: #3b6fd8; }
+  :root[data-theme="dark"] { --bg: #18181a; --fg: #e8e8e4; --muted: #96968f; --accent: #7aa2ff; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud { position: absolute; left: 10px; top: 8px; right: 10px; display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); pointer-events: none; }
+  #hud b { color: var(--fg); font-weight: 600; }
+  #gpu { position: absolute; left: 10px; bottom: 8px; right: 10px; color: var(--muted); font: 12px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><span><b>WebGL</b> torus knot</span><span id="fps">-- fps</span><span id="size"></span><span id="theme"></span><span id="speed">speed 1.0</span></div>
+<div id="gpu">WebGPU: probing...</div>
+<script>
+"use strict";
+// --- Minimal MCP Apps client (no SDK, no CDN) ---------------------------------------------
+const rpc = (() => {
+  let next = 1; const pending = new Map(); const handlers = {};
+  window.addEventListener("message", (e) => {
+    if (e.source !== window.parent) return;
+    const m = e.data; if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id != null && pending.has(m.id) && !m.method) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(m.error) : p.resolve(m.result);
+    } else if (m.method && handlers[m.method]) {
+      handlers[m.method](m.params || {});
+    }
+  });
+  return {
+    request(method, params) { const id = next++; window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*"); return new Promise((resolve, reject) => pending.set(id, { resolve, reject })); },
+    notify(method, params) { window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*"); },
+    on(method, fn) { handlers[method] = fn; },
+    log(level, data) { this.notify("notifications/message", { level, logger: "webgl-demo", data }); },
+  };
+})();
+
+let speed = 1, paused = false;
+function applyContext(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) { document.documentElement.dataset.theme = ctx.theme; document.getElementById("theme").textContent = ctx.theme; }
+  if (ctx.driver && ctx.driver.static) paused = true;
+}
+rpc.on("ui/notifications/host-context-changed", applyContext);
+rpc.on("ui/notifications/tool-input", (p) => { if (p.arguments && typeof p.arguments.speed === "number") setSpeed(p.arguments.speed); });
+rpc.on("ui/notifications/tool-result", (p) => { const s = p.structuredContent && p.structuredContent.speed; if (typeof s === "number") setSpeed(s); });
+function setSpeed(s) { speed = s; document.getElementById("speed").textContent = "speed " + s.toFixed(1); }
+
+// --- WebGL: a lit torus knot, no libraries -------------------------------------------------
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl", { antialias: true });
+function knot(p, q, segs, sides, R, r) {
+  const pos = [], nrm = [], idx = [];
+  const at = (t) => { const c = Math.cos(q * t), s = Math.sin(q * t); const rr = R * (2 + c) * 0.5; return [rr * Math.cos(p * t), rr * Math.sin(p * t), R * s * 0.5]; };
+  for (let i = 0; i <= segs; i++) {
+    const t = (i / segs) * Math.PI * 2, a = at(t), b = at(t + 0.01);
+    const T = norm(sub(b, a)), N0 = norm(add(a, b)), B = norm(cross(T, N0)), N = cross(B, T);
+    for (let j = 0; j <= sides; j++) {
+      const u = (j / sides) * Math.PI * 2, cu = Math.cos(u), su = Math.sin(u);
+      const n = add(scale(N, cu), scale(B, su));
+      pos.push(...add(a, scale(n, r))); nrm.push(...n);
+    }
+  }
+  for (let i = 0; i < segs; i++) for (let j = 0; j < sides; j++) {
+    const a = i * (sides + 1) + j, b = a + sides + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  return { pos: new Float32Array(pos), nrm: new Float32Array(nrm), idx: new Uint16Array(idx) };
+}
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function add(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function scale(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function norm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+function persp(f, asp, n, fa) { const t = 1 / Math.tan(f / 2); return [t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (fa + n) / (n - fa), -1, 0, 0, (2 * fa * n) / (n - fa), 0]; }
+function mul(a, b) { const o = new Array(16).fill(0); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) o[j * 4 + i] += a[k * 4 + i] * b[j * 4 + k]; return o; }
+function rotY(t) { const c = Math.cos(t), s = Math.sin(t); return [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]; }
+function rotX(t) { const c = Math.cos(t), s = Math.sin(t); return [1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]; }
+function trans(z) { return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, z, 1]; }
+
+let frames = 0, last = performance.now(), fps = 0;
+if (!gl) {
+  document.getElementById("fps").textContent = "WebGL unavailable";
+  rpc.log("error", { webgl: false });
+} else {
+  const vs = `attribute vec3 p; attribute vec3 n; uniform mat4 m, v; varying vec3 vn; varying vec3 vp;
+    void main(){ vec4 w = m * vec4(p,1.0); vp = w.xyz; vn = mat3(m) * n; gl_Position = v * w; }`;
+  const fs = `precision mediump float; varying vec3 vn; varying vec3 vp; uniform vec3 col; uniform vec3 bg;
+    void main(){ vec3 n = normalize(vn); vec3 l = normalize(vec3(0.4,0.8,1.0)); float d = max(dot(n,l),0.0);
+      vec3 h = normalize(l + vec3(0.0,0.0,1.0)); float s = pow(max(dot(n,h),0.0), 40.0);
+      vec3 c = col * (0.25 + 0.75*d) + vec3(s*0.6); float f = clamp((-vp.z-1.0)/6.0,0.0,1.0); gl_FragColor = vec4(mix(c,bg,f*0.3),1.0); }`;
+  const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog); gl.useProgram(prog);
+  const k = knot(2, 3, 220, 18, 1.0, 0.22);
+  const buf = (data, target) => { const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, gl.STATIC_DRAW); return b; };
+  const pb = buf(k.pos, gl.ARRAY_BUFFER), nb = buf(k.nrm, gl.ARRAY_BUFFER); buf(k.idx, gl.ELEMENT_ARRAY_BUFFER);
+  const ap = gl.getAttribLocation(prog, "p"), an = gl.getAttribLocation(prog, "n");
+  gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.enableVertexAttribArray(ap); gl.vertexAttribPointer(ap, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.enableVertexAttribArray(an); gl.vertexAttribPointer(an, 3, gl.FLOAT, false, 0, 0);
+  const um = gl.getUniformLocation(prog, "m"), uv = gl.getUniformLocation(prog, "v"), uc = gl.getUniformLocation(prog, "col"), ub = gl.getUniformLocation(prog, "bg");
+  gl.enable(gl.DEPTH_TEST);
+  let angle = 0, prev = performance.now();
+  function frame(now) {
+    const dpr = window.devicePixelRatio || 1, w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; document.getElementById("size").textContent = w + "x" + h + " @" + dpr; }
+    const dark = document.documentElement.dataset.theme === "dark";
+    const bg = dark ? [0.094, 0.094, 0.102] : [0.965, 0.965, 0.957];
+    gl.viewport(0, 0, w, h); gl.clearColor(bg[0], bg[1], bg[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!paused) angle += ((now - prev) / 1000) * speed; prev = now;
+    gl.uniformMatrix4fv(um, false, mul(trans(-4.2), mul(rotY(angle), rotX(angle * 0.6))));
+    gl.uniformMatrix4fv(uv, false, persp(0.9, w / h, 0.1, 50));
+    gl.uniform3fv(uc, dark ? [0.48, 0.64, 1.0] : [0.23, 0.44, 0.85]); gl.uniform3fv(ub, bg);
+    gl.drawElements(gl.TRIANGLES, k.idx.length, gl.UNSIGNED_SHORT, 0);
+    frames++;
+    if (now - last > 1000) { fps = Math.round((frames * 1000) / (now - last)); frames = 0; last = now; document.getElementById("fps").textContent = fps + " fps"; }
+    if (!paused) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  window.addEventListener("keydown", (e) => { if (e.key === " ") { paused = !paused; if (!paused) { prev = performance.now(); requestAnimationFrame(frame); } } });
+  const r = gl.getExtension("WEBGL_debug_renderer_info");
+  rpc.log("info", { webgl: true, renderer: r ? gl.getParameter(r.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) });
+}
+
+// --- WebGPU probe --------------------------------------------------------------------------
+async function probeGpu() {
+  const out = document.getElementById("gpu");
+  if (!("gpu" in navigator)) { out.textContent = "WebGPU: navigator.gpu missing"; return { webgpu: false, reason: "navigator.gpu missing" }; }
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) { out.textContent = "WebGPU: no adapter"; return { webgpu: false, reason: "no adapter" }; }
+    const info = adapter.info || {};
+    const device = await adapter.requestDevice();
+    const ok = !!device; if (device) device.destroy();
+    out.textContent = "WebGPU: " + (ok ? "device ok" : "no device") + " - " + [info.vendor, info.architecture, info.description].filter(Boolean).join(" / ");
+    return { webgpu: ok, vendor: info.vendor || "", architecture: info.architecture || "", description: info.description || "" };
+  } catch (e) { out.textContent = "WebGPU: " + e; return { webgpu: false, reason: String(e) }; }
+}
+
+(async () => {
+  try {
+    const init = await rpc.request("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "webgl-demo", version: "1.0.0" }, appCapabilities: {} });
+    applyContext(init.hostContext);
+    rpc.notify("ui/notifications/initialized", {});
+  } catch (e) { rpc.log("error", { initialize: String(e && e.message || e) }); }
+  const gpu = await probeGpu();
+  rpc.log("info", Object.assign({ probe: "webgpu" }, gpu));
+  setTimeout(() => rpc.log("info", { probe: "fps", fps }), 2500);
+})();
+</script>
+</body>
+</html>

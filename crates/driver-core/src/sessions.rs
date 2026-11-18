@@ -1,0 +1,1908 @@
+//! Session manager: start (on a card or free-standing), send, interrupt, stop,
+//! resume, take over / hand back, handoff brief, restart recovery.
+//!
+//! A session owns at most one live backend process at a time ("generation"). Each
+//! generation has a pump task that appends the adapter's events to the log and
+//! derives the session's state from them. Stop / take over / core exit first detach
+//! the generation (so its late events no longer change state and its exit is not an
+//! error), then shut the process down. Stop and take over reply before that, with
+//! `stopping: true`, and finish in a background task that holds `proc_lock`.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use driver_proto::methods::{BridgePermissionResult, SessionListParams, SessionStartParams};
+use driver_proto::notifications::SessionUpdated;
+use driver_proto::{
+    Behavior, CardState, CardsMode, CompiledAgreement, ErrorCode, EventData, HandoffBrief,
+    MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
+    SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind,
+};
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
+
+use crate::adapter::{AdapterEvent, BackendSession, BridgeSpec, SessionSpec};
+use crate::agreement;
+use crate::app::{App, ProjectCtx, EXIT_GRACE};
+use crate::board;
+use crate::diffutil;
+use crate::error::{CoreError, CoreResult};
+use crate::permissions;
+use crate::review::{blocking, flow};
+use crate::store::{kind, MAX_LIMIT};
+use crate::util;
+
+/// How long take-over waits for an interrupted turn to end.
+pub const INTERRUPT_WAIT: Duration = Duration::from_secs(10);
+/// Hand-back messages include at most this much diff text.
+pub const HANDBACK_DIFF_CHARS: usize = 12_000;
+
+#[derive(Clone)]
+struct Live {
+    gen: u64,
+    handle: Arc<dyn BackendSession>,
+}
+
+pub struct SessionEntry {
+    pub id: SessionId,
+    pub project: Arc<ProjectCtx>,
+    rec: Mutex<Session>,
+    live: Mutex<Option<Live>>,
+    gen: AtomicU64,
+    compiled: Mutex<CompiledAgreement>,
+    rules: Mutex<Vec<PermissionRule>>,
+    state_tx: watch::Sender<SessionState>,
+    /// Serializes process start / stop. Shared so a background stop can hold it.
+    proc_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn kv_compiled(sid: &SessionId) -> String {
+    format!("compiled:{sid}")
+}
+fn kv_rules(sid: &SessionId) -> String {
+    format!("rules:{sid}")
+}
+fn kv_takeover(sid: &SessionId) -> String {
+    format!("takeover:{sid}")
+}
+/// Usage the backend reported for the running turn so far (removed when the turn
+/// ends); left behind when the core died during a turn.
+fn kv_turn_usage(sid: &SessionId) -> String {
+    format!("turnusage:{sid}")
+}
+/// Message `session.resume` sends when called without text: the first prompt that
+/// never reached the backend, or [`CONTINUE_PROMPT`] after a cut-off turn. Removed by
+/// the next delivered message.
+fn kv_pending_prompt(sid: &SessionId) -> String {
+    format!("pendingprompt:{sid}")
+}
+
+/// Sent by `session.resume` (without text) when the last turn was cut off.
+pub const CONTINUE_PROMPT: &str =
+    "Continue where you left off; your previous turn was cut off before it finished.";
+
+/// Commit message for the user's edits during a take-over (committed as the user).
+pub const USER_EDITS_MESSAGE: &str = "Manual edits during take over";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingPrompt {
+    text: String,
+    origin: MessageOrigin,
+}
+
+fn set_pending_prompt(s: &SessionEntry, text: &str, origin: MessageOrigin, replace: bool) {
+    let key = kv_pending_prompt(&s.id);
+    if !replace && matches!(s.project.store.kv_get(&key), Ok(Some(_))) {
+        return;
+    }
+    let p = PendingPrompt {
+        text: text.to_string(),
+        origin,
+    };
+    if let Ok(j) = serde_json::to_string(&p) {
+        if let Err(e) = s.project.store.kv_set(&key, &j) {
+            tracing::warn!("session {}: cannot remember the pending prompt: {e}", s.id);
+        }
+    }
+}
+
+fn pending_prompt(s: &SessionEntry) -> Option<PendingPrompt> {
+    s.project
+        .store
+        .kv_get(&kv_pending_prompt(&s.id))
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str(&j).ok())
+}
+
+/// The last turn was cut off with no process left: `session.resume` continues it.
+fn mark_cut_off(s: &SessionEntry) {
+    set_pending_prompt(s, CONTINUE_PROMPT, MessageOrigin::Core, false);
+}
+
+impl SessionEntry {
+    fn new(
+        project: Arc<ProjectCtx>,
+        rec: Session,
+        compiled: CompiledAgreement,
+        rules: Vec<PermissionRule>,
+    ) -> Arc<Self> {
+        let (state_tx, _) = watch::channel(rec.state);
+        Arc::new(SessionEntry {
+            id: rec.id.clone(),
+            project,
+            rec: Mutex::new(rec),
+            live: Mutex::new(None),
+            gen: AtomicU64::new(0),
+            compiled: Mutex::new(compiled),
+            rules: Mutex::new(rules),
+            state_tx,
+            proc_lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    pub fn snapshot(&self) -> Session {
+        self.rec.lock().unwrap().clone()
+    }
+
+    pub fn compiled(&self) -> CompiledAgreement {
+        self.compiled.lock().unwrap().clone()
+    }
+
+    pub fn session_rules(&self) -> Vec<PermissionRule> {
+        self.rules.lock().unwrap().clone()
+    }
+
+    /// "Always allow" for the rest of the session.
+    pub fn add_session_rule(&self, r: PermissionRule) {
+        let rules = {
+            let mut g = self.rules.lock().unwrap();
+            if !g.contains(&r) {
+                g.push(r);
+            }
+            g.clone()
+        };
+        if let Ok(j) = serde_json::to_string(&rules) {
+            let _ = self.project.store.kv_set(&kv_rules(&self.id), &j);
+        }
+    }
+
+    fn set_compiled(&self, c: CompiledAgreement) {
+        if let Ok(j) = serde_json::to_string(&c) {
+            let _ = self.project.store.kv_set(&kv_compiled(&self.id), &j);
+        }
+        *self.compiled.lock().unwrap() = c;
+    }
+
+    /// Change the record, persist it and publish `session.updated`.
+    pub fn update(&self, app: &App, f: impl FnOnce(&mut Session)) -> Session {
+        let mut g = self.rec.lock().unwrap();
+        f(&mut g);
+        self.commit(app, &mut g)
+    }
+
+    /// Persist and publish while holding the record lock, so concurrent updates reach
+    /// the store and the clients in the order they were made.
+    fn commit(&self, app: &App, g: &mut Session) -> Session {
+        g.updated = util::now();
+        let rec = g.clone();
+        if rec.state == SessionState::Finished {
+            // A finished session never starts again: its generated MCP config (which
+            // holds the bridge secret) and CLI settings are not needed any more.
+            let dir = app.paths.session_dir(&self.project.id, self.id.as_str());
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            // Nor are its spilled gateway results.
+            crate::gateway::remove_spill(app, &self.project, self.id.as_str());
+        }
+        self.state_tx.send_replace(rec.state);
+        if let Err(e) = self
+            .project
+            .store
+            .put(kind::SESSION, self.id.as_str(), &rec)
+        {
+            tracing::error!("cannot store session {}: {e}", self.id);
+        }
+        app.bus
+            .publish::<SessionUpdated>(Some(&self.project.id), Some(&self.id), &rec);
+        rec
+    }
+
+    /// Change the state (no-op when unchanged); records `session_state_changed`.
+    pub fn set_state(&self, app: &App, to: SessionState, reason: Option<String>) {
+        self.set_state_if(app, |_| true, to, reason);
+    }
+
+    /// Change the state only when the current state passes `from`; check and change
+    /// are atomic. Returns whether the state changed.
+    pub fn set_state_if(
+        &self,
+        app: &App,
+        from_ok: impl FnOnce(SessionState) -> bool,
+        to: SessionState,
+        reason: Option<String>,
+    ) -> bool {
+        let mut g = self.rec.lock().unwrap();
+        let from = g.state;
+        if from == to || !from_ok(from) {
+            return false;
+        }
+        app.record(
+            &self.project,
+            Some(&self.id),
+            EventData::SessionStateChanged { from, to, reason },
+        );
+        g.state = to;
+        if to == SessionState::Running {
+            g.error = None;
+        }
+        self.commit(app, &mut g);
+        true
+    }
+
+    /// Change the state (recording `session_state_changed` when it differs) and other
+    /// fields in one commit, so clients see one `session.updated`.
+    fn transition(
+        &self,
+        app: &App,
+        to: SessionState,
+        reason: Option<String>,
+        f: impl FnOnce(&mut Session),
+    ) {
+        let mut g = self.rec.lock().unwrap();
+        let from = g.state;
+        if from != to {
+            app.record(
+                &self.project,
+                Some(&self.id),
+                EventData::SessionStateChanged { from, to, reason },
+            );
+            g.state = to;
+        }
+        f(&mut g);
+        self.commit(app, &mut g);
+    }
+
+    fn handle(&self) -> Option<Arc<dyn BackendSession>> {
+        self.live.lock().unwrap().as_ref().map(|l| l.handle.clone())
+    }
+
+    fn is_current(&self, gen: u64) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|l| l.gen == gen)
+    }
+
+    fn take_live(&self) -> Option<Live> {
+        self.live.lock().unwrap().take()
+    }
+
+    fn take_live_if(&self, gen: u64) -> Option<Live> {
+        let mut g = self.live.lock().unwrap();
+        if g.as_ref().is_some_and(|l| l.gen == gen) {
+            g.take()
+        } else {
+            None
+        }
+    }
+
+    /// Wait until the session is not busy (or `timeout`).
+    pub async fn wait_not_busy(&self, timeout: Duration) -> bool {
+        let mut rx = self.state_tx.subscribe();
+        let wait = async {
+            loop {
+                if !rx.borrow_and_update().is_busy() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------- start
+
+fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
+    let w = &rec.workspace;
+    let mut s = String::from("You are running inside Agentic Driver, a desktop app in which a developer supervises coding agents.\n");
+    match w.kind {
+        WorkspaceKind::Worktree => s.push_str(&format!(
+            "Your workspace is a git worktree at {} on branch {} (cut from {}). Work only inside it. Committing, and merging or rebasing onto the base branch when asked to update, is fine; do not switch to other branches, push, fetch or delete the branch. When your turn ends, Agentic Driver commits any uncommitted changes and puts the branch in the user's review queue; you may also commit yourself.\n",
+            w.path,
+            w.branch.as_deref().unwrap_or("?"),
+            w.base_branch.as_deref().unwrap_or("?"),
+        )),
+        WorkspaceKind::Checkout => s.push_str(&format!(
+            "Your workspace is the user's own checkout at {}. Do not commit, stash, reset or switch branches unless the user asks.\n",
+            w.path
+        )),
+    }
+    s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\nWorking agreement:\n");
+    for line in &c.summary {
+        s.push_str("- ");
+        s.push_str(line);
+        s.push('\n');
+    }
+    s
+}
+
+/// Core-side options for [`start_with`] (audit and init sessions).
+#[derive(Clone, Debug, Default)]
+pub struct StartOpts {
+    /// Session title instead of the one derived from card or prompt.
+    pub title: Option<String>,
+    /// Origin of the first message (default: `card` with a card, else `user`).
+    pub origin: Option<MessageOrigin>,
+    /// Project kv entries written right after the session exists, before its first
+    /// message: each key gets `.<session id>` appended.
+    pub kv: Vec<(String, String)>,
+}
+
+/// `session.start`. `extra` holds the optional fields of the params object that are
+/// not in [`SessionStartParams`] (reverse mode, tool scope).
+pub async fn start(
+    app: &Arc<App>,
+    params: SessionStartParams,
+    extra: SessionStartExtra,
+) -> CoreResult<Session> {
+    start_with(app, params, extra, StartOpts::default()).await
+}
+
+/// [`start`] with core-side options. A session whose tool scope is not `work` (audit,
+/// init) must run under a read-only preset (advisor or reviewer).
+pub async fn start_with(
+    app: &Arc<App>,
+    params: SessionStartParams,
+    extra: SessionStartExtra,
+    opts: StartOpts,
+) -> CoreResult<Session> {
+    if app.is_shutting_down() {
+        return Err(CoreError::new(
+            ErrorCode::ShuttingDown,
+            "the core is shutting down",
+        ));
+    }
+    let p = app.project(&params.project_id)?;
+    app.check_agreement(&p);
+    let settings = p.settings();
+    let agreement_now = p.agreement();
+    let card = match &params.card_id {
+        Some(id) => Some(p.board.get(id)?),
+        None => None,
+    };
+    let prompt = params.prompt.clone().filter(|t| !t.trim().is_empty());
+    if card.is_none() && prompt.is_none() && params.review_changeset.is_none() {
+        return Err(CoreError::invalid_params(
+            "a session without a card needs a prompt",
+        ));
+    }
+    let cards = extra.cards;
+    if cards.is_some() && (card.is_some() || params.review_changeset.is_some()) {
+        return Err(CoreError::invalid_params(
+            "cards: \"create\" is for a session started without a card",
+        ));
+    }
+    if cards.is_some() && prompt.is_none() {
+        return Err(CoreError::invalid_params(
+            "cards: \"create\" needs a prompt",
+        ));
+    }
+    let preset = agreement::session_preset(
+        &agreement_now,
+        settings.default_preset,
+        params.preset,
+        card.as_ref().map(|c| &c.id),
+    );
+    if !extra.tool_scope.unwrap_or_default().is_work()
+        && matches!(preset, Preset::Pair | Preset::Implementer)
+    {
+        return Err(CoreError::invalid_params(
+            "an audit or init session runs read-only: use the advisor preset",
+        ));
+    }
+    let review_cs = match &params.review_changeset {
+        Some(cid) => {
+            if preset != Preset::Reviewer {
+                return Err(CoreError::invalid_params(
+                    "review_changeset needs the reviewer preset",
+                ));
+            }
+            let cs = flow::get(&p, cid)?;
+            if cs.state.is_final() || cs.worktree.is_none() {
+                return Err(CoreError::invalid_state(format!(
+                    "changeset {cid} is {}",
+                    cs.state.as_str()
+                )));
+            }
+            Some(cs)
+        }
+        None => None,
+    };
+    let backend = params
+        .backend
+        .clone()
+        .unwrap_or_else(|| settings.default_backend.clone());
+    let adapter = app.adapter(&backend)?;
+    if !adapter.info().available {
+        // Installed since the core started?
+        adapter.probe().await;
+    }
+    if !adapter.info().available {
+        let why = adapter.unavailable_reason();
+        tracing::info!(project = %p.id, backend = %backend, "session not started: {why}");
+        return Err(CoreError::backend(why));
+    }
+    // Installed but not usable (Claude Code not logged in): refuse before anything is
+    // created, instead of a session whose first turn fails.
+    if let Some(why) = adapter.check_ready().await {
+        tracing::info!(project = %p.id, backend = %backend, "session not started: {why}");
+        return Err(CoreError::backend(why));
+    }
+    let others = app.sessions_of(Some(&p.id));
+    if let Some(cap) = settings.session_cap {
+        let active = others
+            .iter()
+            .map(|s| s.snapshot())
+            .filter(|r| r.live || r.state.is_busy())
+            .count();
+        if active as u32 >= cap {
+            return Err(CoreError::new(
+                ErrorCode::SessionCapReached,
+                format!("{active} sessions are running; the project's cap is {cap}"),
+            ));
+        }
+    }
+    let kind = if review_cs.is_some() {
+        WorkspaceKind::Worktree
+    } else {
+        preset.workspace_kind()
+    };
+    if kind == WorkspaceKind::Checkout && preset == Preset::Pair {
+        if let Some(o) = others.iter().map(|s| s.snapshot()).find(|r| {
+            r.preset == Preset::Pair
+                && !r.state.is_final()
+                && r.state != SessionState::TakenOver
+                && r.workspace.kind == WorkspaceKind::Checkout
+        }) {
+            return Err(CoreError::new(
+                ErrorCode::CheckoutBusy,
+                format!(
+                    "session {} already pairs in the checkout; stop it first",
+                    o.id
+                ),
+            ));
+        }
+    }
+
+    let sid = SessionId::new(util::uuid());
+    let git = p.git.clone();
+    let workspace = match (&review_cs, kind) {
+        (Some(cs), _) => Workspace {
+            kind: WorkspaceKind::Worktree,
+            path: cs.worktree.clone().unwrap_or_default(),
+            branch: Some(cs.branch.clone()),
+            base_branch: Some(cs.base_branch.clone()),
+            base_commit: Some(cs.base_commit.clone()),
+        },
+        (None, WorkspaceKind::Worktree) => {
+            let dir = app.paths.worktree(&p.id, sid.as_str());
+            let s = sid.to_string();
+            let (branch, nw) = blocking(move || {
+                let branch = git.current_branch()?.ok_or_else(|| {
+                    CoreError::invalid_state("the checkout has no current branch (detached HEAD); check out a branch first")
+                })?;
+                if !git.has_commits()? {
+                    return Err(CoreError::invalid_state(
+                        "the repository has no commits yet; commit once before starting a session in a worktree",
+                    ));
+                }
+                let nw = git.create_worktree(&s, &branch, &dir)?;
+                Ok((branch, nw))
+            })
+            .await?;
+            Workspace {
+                kind: WorkspaceKind::Worktree,
+                path: util::slash(&nw.path),
+                branch: Some(nw.branch),
+                base_branch: Some(branch),
+                base_commit: Some(nw.base_commit),
+            }
+        }
+        (None, WorkspaceKind::Checkout) => {
+            let (branch, head) = blocking(move || {
+                let b = git.current_branch()?;
+                let h = match &b {
+                    Some(b) => git.branch_tip(b)?,
+                    None => None,
+                };
+                Ok((b, h))
+            })
+            .await?;
+            Workspace {
+                kind: WorkspaceKind::Checkout,
+                path: util::slash(&p.root),
+                branch: None,
+                base_branch: branch,
+                base_commit: head,
+            }
+        }
+    };
+    let compiled = agreement::compile(
+        &agreement_now,
+        Some(preset),
+        card.as_ref().map(|c| &c.id),
+        Some(kind),
+    );
+    let title = match (&opts.title, &card, &review_cs, &prompt) {
+        (Some(t), _, _, _) => t.clone(),
+        (None, Some(c), _, _) => c.title.clone(),
+        (None, None, Some(cs), _) => format!("Review: {}", cs.title),
+        (None, None, None, Some(t)) => util::one_line(t, 80),
+        _ => "Session".into(),
+    };
+    let now = util::now();
+    let rec = Session {
+        id: sid.clone(),
+        project_id: p.id.clone(),
+        card_id: card.as_ref().map(|c| c.id.clone()),
+        title,
+        backend: backend.clone(),
+        preset,
+        model: params
+            .model
+            .clone()
+            .or_else(|| settings.default_model.clone()),
+        state: SessionState::Starting,
+        live: false,
+        workspace: workspace.clone(),
+        backend_session_id: None,
+        changeset_id: None,
+        usage: Default::default(),
+        reported_model: None,
+        background_tasks: 0,
+        stalled_until: None,
+        error: None,
+        created: now.clone(),
+        updated: now,
+        stopping: false,
+        tool_scope: extra.tool_scope.unwrap_or_default(),
+        cards,
+        token_gate: None,
+    };
+    let s = SessionEntry::new(p.clone(), rec.clone(), compiled.clone(), Vec::new());
+    s.set_compiled(compiled);
+    app.add_session(s.clone());
+    for (k, v) in &opts.kv {
+        if let Err(e) = p.store.kv_set(&format!("{k}.{sid}"), v) {
+            tracing::warn!("session {sid}: cannot store {k}: {e}");
+        }
+    }
+    app.record(
+        &p,
+        Some(&sid),
+        EventData::SessionStarted {
+            backend,
+            preset,
+            model: rec.model.clone(),
+            card_id: rec.card_id.clone(),
+            workspace,
+            tool_scope: rec.tool_scope,
+        },
+    );
+    s.update(app, |_| {});
+    if let Some(c) = &card {
+        {
+            let _g = p.board_lock.lock().unwrap();
+            if let Ok(c) = p.board.add_session(&c.id, &sid) {
+                app.publish_card(&p, &c);
+            }
+        }
+        if preset != Preset::Reviewer {
+            app.move_card_quiet(&p, Some(&c.id), CardState::InProgress, "session started");
+        }
+    }
+    tracing::info!(
+        session = %sid,
+        project = %p.id,
+        card = ?rec.card_id.as_ref().map(|c| c.to_string()),
+        preset = ?preset,
+        backend = %rec.backend,
+        model = ?rec.model,
+        workspace = %rec.workspace.path,
+        "session started"
+    );
+
+    let mut first = String::new();
+    if let Some(c) = &card {
+        first.push_str(&board::card_prompt(c));
+    }
+    if let Some(cs) = &review_cs {
+        first.push_str(&format!(
+            "Review the changes on branch {} against {} (changeset {}, revision {}). Report problems with file and line; do not edit files.\n",
+            cs.branch, cs.base_branch, cs.id, cs.revision
+        ));
+    }
+    if cards == Some(CardsMode::Create) {
+        first.push_str(crate::gateway::REVERSE_MODE_INSTRUCTION);
+        first.push('\n');
+        // For the fallback card when the agent creates none in its first turn.
+        crate::gateway::builtins::remember_reverse_prompt(
+            &p,
+            &sid,
+            prompt.as_deref().unwrap_or_default(),
+        );
+    }
+    if let Some(t) = &prompt {
+        if !first.is_empty() {
+            first.push('\n');
+        }
+        first.push_str(t);
+    }
+    let origin = match (opts.origin, &card) {
+        (Some(o), _) => o,
+        (None, Some(_)) => MessageOrigin::Card,
+        (None, None) => MessageOrigin::User,
+    };
+    // Kept until it reaches the backend, so a resume after a failed start sends it.
+    set_pending_prompt(&s, &first, origin, true);
+
+    {
+        let _g = s.proc_lock.lock().await;
+        if let Err(e) = spawn(app, &s, None).await {
+            fail(app, &s, &format!("could not start the backend: {e}"));
+            if kind == WorkspaceKind::Worktree && review_cs.is_none() {
+                let git = p.git.clone();
+                let sid = sid.to_string();
+                let target = s.snapshot().workspace.base_branch.unwrap_or_default();
+                let _ = blocking(move || git.remove_session(&sid, &target, false)).await;
+            }
+            return Err(e);
+        }
+    }
+    send(app, &s, &first, origin).await
+}
+
+fn fail(app: &App, s: &SessionEntry, error: &str) {
+    tracing::warn!(session = %s.id, project = %s.project.id, "session failed: {error}");
+    if s.snapshot().state.is_busy() {
+        mark_cut_off(s);
+    }
+    app.record(
+        &s.project,
+        Some(&s.id),
+        EventData::Error {
+            message: error.to_string(),
+        },
+    );
+    s.update(app, |r| r.error = Some(error.to_string()));
+    s.set_state(app, SessionState::Failed, Some(util::one_line(error, 200)));
+    let rec = s.snapshot();
+    app.add_inbox_failure(&s.project, &s.id, rec.card_id.as_ref(), error);
+    // Nothing runs any more; an implementer's card keeps its place for the failure's
+    // review or a resume, a non-implementing session's card goes back to ready.
+    if rec.preset != Preset::Implementer {
+        release_card(app, s);
+    }
+}
+
+/// Start (or resume) the backend process. Caller holds `proc_lock`.
+async fn spawn(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    resume: Option<String>,
+) -> CoreResult<Arc<dyn BackendSession>> {
+    let rec = s.snapshot();
+    let p = &s.project;
+    if !PathBuf::from(&rec.workspace.path).is_dir() {
+        return Err(CoreError::invalid_state(format!(
+            "the workspace {} no longer exists",
+            rec.workspace.path
+        )));
+    }
+    // The agreement may have changed since the last start.
+    let compiled = agreement::compile(
+        &p.agreement(),
+        Some(rec.preset),
+        rec.card_id.as_ref(),
+        Some(rec.workspace.kind),
+    );
+    s.set_compiled(compiled.clone());
+    let adapter = app.adapter(&rec.backend)?;
+    let session_dir = app.paths.session_dir(&p.id, s.id.as_str());
+    std::fs::create_dir_all(&session_dir)?;
+    let spec = SessionSpec {
+        session_id: s.id.clone(),
+        project_id: p.id.clone(),
+        workspace: PathBuf::from(&rec.workspace.path),
+        model: rec.model.clone(),
+        append_system_prompt: Some(system_prompt(&rec, &compiled)),
+        compiled,
+        bridge: BridgeSpec {
+            exe: app.cfg.core_exe.clone(),
+            socket: app.cfg.socket.clone(),
+            secret: app.auth.register_bridge(&s.id),
+        },
+        session_dir,
+        app_data: app.paths.root.clone(),
+        resume: None,
+        inherit_user_mcp: p.settings().inherit_user_mcp,
+    };
+    let started = match &resume {
+        Some(id) => adapter.resume(spec, id).await?,
+        None => adapter.start(spec).await?,
+    };
+    let gen = s.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    tracing::info!(
+        session = %s.id,
+        project = %p.id,
+        backend = %rec.backend,
+        pid = ?started.pid,
+        resumed = resume.is_some(),
+        "backend started"
+    );
+    let handle: Arc<dyn BackendSession> = Arc::from(started.handle);
+    *s.live.lock().unwrap() = Some(Live {
+        gen,
+        handle: handle.clone(),
+    });
+    app.record(
+        p,
+        Some(&s.id),
+        EventData::BackendStarted {
+            pid: started.pid,
+            resumed: resume.is_some(),
+            args: started.args,
+        },
+    );
+    s.update(app, |r| r.live = true);
+    pump(app.clone(), s.clone(), gen, started.events);
+    Ok(handle)
+}
+
+async fn ensure_live(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Arc<dyn BackendSession>> {
+    if let Some(h) = s.handle() {
+        return Ok(h);
+    }
+    let _g = s.proc_lock.lock().await;
+    if let Some(h) = s.handle() {
+        return Ok(h);
+    }
+    // A stop or take-over may have run while this waited for the lock.
+    let rec = s.snapshot();
+    if rec.stopping || matches!(rec.state, SessionState::Finished | SessionState::TakenOver) {
+        return Err(CoreError::invalid_state(format!(
+            "the session is {}",
+            if rec.stopping {
+                "stopping"
+            } else {
+                rec.state.as_str()
+            }
+        )));
+    }
+    spawn(app, s, rec.backend_session_id).await
+}
+
+// ---------------------------------------------------------------------- pump
+
+fn pump(
+    app: Arc<App>,
+    s: Arc<SessionEntry>,
+    gen: u64,
+    mut rx: mpsc::UnboundedReceiver<AdapterEvent>,
+) {
+    tokio::spawn(async move {
+        // Usage the backend reported for the running turn so far.
+        let mut running: Option<Usage> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AdapterEvent::TurnUsage(u) => {
+                    if let Ok(j) = serde_json::to_string(&u) {
+                        let _ = s.project.store.kv_set(&kv_turn_usage(&s.id), &j);
+                    }
+                    running = Some(u);
+                }
+                AdapterEvent::Record(mut data) => {
+                    if let EventData::TurnEnded {
+                        outcome,
+                        usage,
+                        partial,
+                        ..
+                    } = &mut data
+                    {
+                        let _ = s.project.store.kv_delete(&kv_turn_usage(&s.id));
+                        // An interrupted turn reports no usage (Claude: zeros with
+                        // `aborted_streaming`); keep what the stream showed instead.
+                        if let Some(r) = running.take() {
+                            if *outcome == TurnOutcome::Interrupted
+                                && tokens(usage) == 0
+                                && tokens(&r) > 0
+                            {
+                                *usage = as_partial(r, usage.cost_usd);
+                                *partial = true;
+                            }
+                        }
+                    }
+                    on_record(&app, &s, gen, data)
+                }
+                AdapterEvent::PermissionAsked {
+                    key,
+                    tool_name,
+                    input,
+                    tool_use_id,
+                } => {
+                    let (app, s) = (app.clone(), s.clone());
+                    tokio::spawn(async move {
+                        let d =
+                            permissions::request(&app, &s, &tool_name, input.clone(), tool_use_id)
+                                .await;
+                        let answer = BridgePermissionResult {
+                            behavior: d.behavior,
+                            message: d.message,
+                            updated_input: (d.behavior == Behavior::Allow)
+                                .then(|| d.updated_input.unwrap_or(input)),
+                        };
+                        if let Some(h) = s.handle() {
+                            if let Err(e) = h.answer_permission(&key, &answer).await {
+                                tracing::warn!("session {}: cannot answer permission: {e}", s.id);
+                            }
+                        }
+                    });
+                }
+                AdapterEvent::Stderr(line) => tracing::debug!(session = %s.id, "backend: {line}"),
+                AdapterEvent::Exited { code, error } => {
+                    if let Some(u) = running.take() {
+                        record_cut_off_turn(&app, &s, u, "the backend process ended mid-turn");
+                    }
+                    on_exit(&app, &s, gen, code, error);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn tokens(u: &Usage) -> u64 {
+    u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens
+}
+
+/// Running usage of a cut-off turn as a turn's usage: counted under `partial_turns`.
+fn as_partial(u: Usage, cost_usd: f64) -> Usage {
+    Usage {
+        cost_usd,
+        turns: 0,
+        partial_turns: 1,
+        ..u
+    }
+}
+
+/// Record a turn that ended without the backend's final report (process killed or
+/// crashed, core died): `turn_ended` with `partial: true`, `terminal_reason: cut_off`
+/// and the usage seen so far, added to the session's totals. Does not change state.
+fn record_cut_off_turn(app: &App, s: &SessionEntry, running: Usage, why: &str) {
+    let _ = s.project.store.kv_delete(&kv_turn_usage(&s.id));
+    let usage = as_partial(running, 0.0);
+    tracing::info!(
+        session = %s.id,
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        "recorded the partial usage of a cut-off turn ({why})"
+    );
+    app.record(
+        &s.project,
+        Some(&s.id),
+        EventData::TurnEnded {
+            outcome: TurnOutcome::Interrupted,
+            result: None,
+            usage,
+            duration_ms: None,
+            stop_reason: None,
+            terminal_reason: Some("cut_off".into()),
+            denials: 0,
+            background_pending: 0,
+            error: None,
+            partial: true,
+        },
+    );
+    s.update(app, |r| add_usage(&mut r.usage, &usage));
+}
+
+fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
+    app.record(&s.project, Some(&s.id), data.clone());
+    if !s.is_current(gen) {
+        // A detached process (stop, take-over, close): log only, but count what its
+        // last turn cost.
+        if let EventData::TurnEnded { usage, .. } = &data {
+            s.update(app, |r| add_usage(&mut r.usage, usage));
+        }
+        return;
+    }
+    let state = s.snapshot().state;
+    let settled = state.is_final() || state == SessionState::TakenOver;
+    match data {
+        EventData::BackendInit {
+            backend_session_id,
+            model,
+            ..
+        } => {
+            s.update(app, |r| {
+                r.backend_session_id = Some(backend_session_id);
+                if model.is_some() {
+                    r.reported_model = model;
+                }
+            });
+            if !settled && !state.is_busy() {
+                s.set_state(app, SessionState::Running, None);
+            }
+        }
+        EventData::TaskStarted {
+            background: true, ..
+        } => {
+            s.update(app, |r| r.background_tasks += 1);
+        }
+        EventData::TaskFinished { .. } => {
+            s.update(app, |r| {
+                r.background_tasks = r.background_tasks.saturating_sub(1)
+            });
+        }
+        EventData::RateLimit {
+            status, resets_at, ..
+        } => {
+            let stalled = status != "allowed" && status != "allowed_warning";
+            s.update(app, |r| {
+                r.stalled_until = if stalled { resets_at } else { None }
+            });
+        }
+        EventData::TurnEnded {
+            outcome,
+            usage,
+            background_pending,
+            error,
+            result,
+            ..
+        } => {
+            s.update(app, |r| {
+                add_usage(&mut r.usage, &usage);
+                r.stalled_until = None;
+                r.error = match outcome {
+                    TurnOutcome::Error => error
+                        .clone()
+                        .or(result.clone())
+                        .or(Some("the turn failed".into())),
+                    _ => None,
+                };
+            });
+            // Reverse mode: no card after the first turn means the core makes one,
+            // before anything is queued for review.
+            crate::gateway::builtins::ensure_card(app, s);
+            if settled {
+                return;
+            }
+            // The process is live (this is its current generation), so an interrupted
+            // turn leaves the session idle: `interrupted` means "cut off, no process".
+            let (to, reason) = match outcome {
+                TurnOutcome::Completed => (SessionState::Idle, None),
+                TurnOutcome::Interrupted => (SessionState::Idle, Some("interrupted".to_string())),
+                TurnOutcome::Error => (
+                    SessionState::Idle,
+                    Some(util::one_line(
+                        error.as_deref().unwrap_or("turn failed"),
+                        200,
+                    )),
+                ),
+            };
+            s.set_state(app, to, reason);
+            let rec = s.snapshot();
+            if !rec.tool_scope.is_work() {
+                // Audit / init: token gate, audit bookkeeping.
+                crate::audit::on_turn_end(app, s, outcome);
+            }
+            if outcome == TurnOutcome::Completed
+                && background_pending == 0
+                && rec.preset == Preset::Implementer
+                && rec.workspace.kind == WorkspaceKind::Worktree
+            {
+                let (app, s) = (app.clone(), s.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = flow::on_turn_end(&app, &s).await {
+                        tracing::warn!("session {}: queueing the changeset failed: {e}", s.id);
+                        app.record(
+                            &s.project,
+                            Some(&s.id),
+                            EventData::Error {
+                                message: format!("could not queue the changes for review: {e}"),
+                            },
+                        );
+                    }
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn add_usage(total: &mut Usage, turn: &Usage) {
+    total.input_tokens += turn.input_tokens;
+    total.output_tokens += turn.output_tokens;
+    total.cache_read_tokens += turn.cache_read_tokens;
+    total.cache_creation_tokens += turn.cache_creation_tokens;
+    total.cost_usd += turn.cost_usd;
+    total.turns += turn.turns;
+    total.partial_turns += turn.partial_turns;
+}
+
+fn on_exit(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    gen: u64,
+    code: Option<i32>,
+    error: Option<String>,
+) {
+    if s.take_live_if(gen).is_none() {
+        // Stopped, taken over or detached on purpose: the core ended the process, so
+        // its exit status (often 1 after a kill) is not an error. The transcript gets
+        // a plain `backend_exited`; the status goes to the log only.
+        tracing::info!(
+            session = %s.id,
+            code = ?code,
+            "backend ended by the core{}",
+            error
+                .as_deref()
+                .map(|e| format!(": {}", util::one_line(e, 300)))
+                .unwrap_or_default()
+        );
+        app.record(
+            &s.project,
+            Some(&s.id),
+            EventData::BackendExited {
+                code: None,
+                error: None,
+            },
+        );
+        return;
+    }
+    if code == Some(0) && error.is_none() {
+        tracing::info!(session = %s.id, "backend exited");
+    } else {
+        tracing::warn!(
+            session = %s.id,
+            code = ?code,
+            "backend exited unexpectedly: {}",
+            error.as_deref().unwrap_or("")
+        );
+    }
+    app.record(
+        &s.project,
+        Some(&s.id),
+        EventData::BackendExited {
+            code,
+            error: error.clone(),
+        },
+    );
+    permissions::cancel_session(app, &s.project, &s.id, "the backend exited");
+    s.update(app, |r| {
+        r.live = false;
+        r.background_tasks = 0;
+    });
+    let state = s.snapshot().state;
+    if state.is_final() || state == SessionState::TakenOver {
+        return;
+    }
+    if code == Some(0) && error.is_none() {
+        s.set_state(app, SessionState::Idle, Some("the backend exited".into()));
+        // A clean exit can end a turn without `TurnEnded`: queue what it left behind.
+        let rec = s.snapshot();
+        if rec.preset == Preset::Implementer && rec.workspace.kind == WorkspaceKind::Worktree {
+            let (app, s) = (app.clone(), s.clone());
+            tokio::spawn(async move {
+                if let Err(e) = flow::on_turn_end(&app, &s).await {
+                    tracing::warn!("session {}: queueing after exit failed: {e}", s.id);
+                }
+            });
+        }
+    } else {
+        let msg = error.unwrap_or_else(|| {
+            format!(
+                "the backend exited with code {}",
+                code.map(|c| c.to_string()).unwrap_or("?".into())
+            )
+        });
+        fail(app, s, &msg);
+    }
+}
+
+// ---------------------------------------------------------------------- control
+
+/// Send a user message (starting or resuming the backend if needed).
+pub async fn send(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    text: &str,
+    origin: MessageOrigin,
+) -> CoreResult<Session> {
+    if app.is_shutting_down() {
+        return Err(CoreError::new(
+            ErrorCode::ShuttingDown,
+            "the core is shutting down",
+        ));
+    }
+    let rec = s.snapshot();
+    match rec.state {
+        SessionState::TakenOver => {
+            return Err(CoreError::invalid_state(
+                "the user has taken over this session; hand it back first",
+            ))
+        }
+        SessionState::Finished => return Err(CoreError::invalid_state("the session has finished")),
+        _ => {}
+    }
+    if rec.stopping {
+        return Err(CoreError::invalid_state("the session is stopping"));
+    }
+    if rec.token_gate.is_some_and(|g| g.pause) {
+        return Err(CoreError::invalid_state(
+            "the session paused at its token limit; continue it with audit.continue or stop it",
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err(CoreError::invalid_params("empty message"));
+    }
+    let h = match ensure_live(app, s).await {
+        Ok(h) => h,
+        Err(e) => {
+            if s.snapshot().state == SessionState::Starting {
+                fail(app, s, &e.to_string());
+            }
+            return Err(e);
+        }
+    };
+    app.record(
+        &s.project,
+        Some(&s.id),
+        EventData::UserMessage {
+            text: text.to_string(),
+            origin,
+        },
+    );
+    s.set_state(app, SessionState::Running, None);
+    if let Err(e) = h.send(text).await {
+        s.set_state(app, SessionState::Idle, Some(format!("send failed: {e}")));
+        return Err(e);
+    }
+    // A delivered message supersedes the first prompt or continue note `resume` kept.
+    let _ = s.project.store.kv_delete(&kv_pending_prompt(&s.id));
+    Ok(s.snapshot())
+}
+
+/// End the running turn; the session stays resumable.
+pub async fn interrupt(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Session> {
+    let rec = s.snapshot();
+    if let (Some(h), true) = (s.handle(), rec.state.is_busy()) {
+        h.interrupt().await?;
+        permissions::cancel_session(app, &s.project, &s.id, "interrupted by the user");
+    }
+    Ok(s.snapshot())
+}
+
+/// Shut the process down without changing the session's state (core exit, project
+/// close). Busy sessions become `interrupted`.
+pub async fn detach(app: &Arc<App>, s: &Arc<SessionEntry>) {
+    let _g = s.proc_lock.lock().await;
+    let live = s.take_live();
+    permissions::cancel_session(app, &s.project, &s.id, "the core is stopping");
+    if let Some(l) = live {
+        l.handle.shutdown(EXIT_GRACE).await;
+        s.update(app, |r| r.live = false);
+    }
+    if s.snapshot().state.is_busy() {
+        mark_cut_off(s);
+        s.set_state(
+            app,
+            SessionState::Interrupted,
+            Some("the core stopped".into()),
+        );
+    }
+}
+
+/// Stop the process and set `to` (Finished, or Idle when review work remains).
+pub async fn halt(app: &Arc<App>, s: &Arc<SessionEntry>, to: SessionState, reason: &str) {
+    let _g = s.proc_lock.lock().await;
+    let live = s.take_live();
+    permissions::cancel_session(app, &s.project, &s.id, reason);
+    if let Some(l) = live {
+        l.handle.shutdown(EXIT_GRACE).await;
+    }
+    s.update(app, |r| {
+        r.live = false;
+        r.background_tasks = 0;
+    });
+    s.set_state(app, to, Some(reason.to_string()));
+    if to.is_final() {
+        crate::gateway::builtins::forget_reverse_prompt(&s.project, &s.id);
+    }
+    if to == SessionState::Finished {
+        crate::audit::session_finished(app, s);
+    }
+}
+
+/// End a detached process: interrupt a running turn (so the agent stops editing), then
+/// close its input and wait up to [`EXIT_GRACE`] before killing it.
+async fn end_process(live: Option<Live>, busy: bool) {
+    if let Some(l) = live {
+        if busy {
+            let _ = l.handle.interrupt().await;
+        }
+        l.handle.shutdown(EXIT_GRACE).await;
+    }
+}
+
+/// `session.stop`: replies at once with `stopping: true`; the rest runs in the
+/// background, each step publishing `session.updated`. The process is ended; then an
+/// implementer's captured work is queued for review (the session stays `idle` until
+/// the review decides), and a session without work finishes and loses its worktree and
+/// branch at once. If queueing fails the session stays `idle` with the error, and the
+/// worktree is kept. The last update has `stopping: false`.
+pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Session> {
+    let rec = s.snapshot();
+    if rec.state == SessionState::Finished || (rec.stopping && rec.state != SessionState::TakenOver)
+    {
+        return Ok(rec);
+    }
+    // Waits only while a backend start (or a take-over) is in progress.
+    let guard = s.proc_lock.clone().lock_owned().await;
+    let rec = s.snapshot();
+    if rec.state == SessionState::Finished {
+        return Ok(rec);
+    }
+    // Detach now: late events of the running turn no longer change the state, and the
+    // exit is not reported as an error.
+    let live = s.take_live();
+    permissions::cancel_session(app, &s.project, &s.id, "stopped by the user");
+    let now = s.update(app, |r| r.stopping = true);
+    tracing::info!(session = %s.id, state = rec.state.as_str(), "stopping");
+    let (app, s) = (app.clone(), s.clone());
+    tokio::spawn(async move {
+        let _g = guard;
+        finish_stop(&app, &s, live, rec).await;
+    });
+    Ok(now)
+}
+
+async fn finish_stop(app: &Arc<App>, s: &Arc<SessionEntry>, live: Option<Live>, rec: Session) {
+    const REASON: &str = "stopped by the user";
+    end_process(live, rec.state.is_busy()).await;
+    s.update(app, |r| {
+        r.live = false;
+        r.background_tasks = 0;
+    });
+    let implementer =
+        rec.preset == Preset::Implementer && rec.workspace.kind == WorkspaceKind::Worktree;
+    if implementer {
+        match flow::on_turn_end(app, s).await {
+            Ok(Some(cs)) if !cs.state.is_final() => {
+                let _ = s.project.store.kv_delete(&kv_pending_prompt(&s.id));
+                s.transition(app, SessionState::Idle, Some(REASON.into()), |r| {
+                    r.stopping = false
+                });
+                tracing::info!(session = %s.id, changeset = %cs.id, "stopped; work queued for review");
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("session {}: queueing on stop failed: {e}", s.id);
+                let msg = format!("could not queue the changes for review: {e}");
+                app.record(
+                    &s.project,
+                    Some(&s.id),
+                    EventData::Error {
+                        message: msg.clone(),
+                    },
+                );
+                s.transition(
+                    app,
+                    SessionState::Idle,
+                    Some(util::one_line(&msg, 200)),
+                    |r| {
+                        r.error = Some(msg.clone());
+                        r.stopping = false;
+                    },
+                );
+                return;
+            }
+        }
+        if let Some(target) = rec.workspace.base_branch.as_deref() {
+            crate::cleanup::release_session(app, &s.project, &s.id, target).await;
+        }
+    }
+    s.transition(app, SessionState::Finished, Some(REASON.into()), |r| {
+        r.stopping = false
+    });
+    app.auth.forget_bridge(&s.id);
+    forget_session_kv(s);
+    tracing::info!(session = %s.id, project = %s.project.id, "stopped; finished");
+    release_card(app, s);
+    crate::audit::session_finished(app, s);
+}
+
+fn forget_session_kv(s: &SessionEntry) {
+    let _ = s.project.store.kv_delete(&kv_pending_prompt(&s.id));
+    let _ = s.project.store.kv_delete(&kv_turn_usage(&s.id));
+    crate::gateway::builtins::forget_reverse_prompt(&s.project, &s.id);
+}
+
+/// A card is `in_progress` only while a session works on it: when its last open
+/// session finished (stopped without leaving work for review), it goes back to
+/// `ready`. Cards in review, done or elsewhere are left alone.
+pub fn release_card(app: &App, s: &SessionEntry) {
+    let Some(cid) = s.snapshot().card_id else {
+        return;
+    };
+    let p = &s.project;
+    match p.board.get(&cid) {
+        Ok(c) if c.state == CardState::InProgress => {}
+        _ => return,
+    }
+    let open = app.sessions_of(Some(&p.id)).iter().any(|o| {
+        let r = o.snapshot();
+        o.id != s.id && r.card_id.as_ref() == Some(&cid) && !r.state.is_final()
+    });
+    if !open {
+        tracing::info!(card = %cid, session = %s.id, "card back to ready: no session is working on it");
+        app.move_card_quiet(p, Some(&cid), CardState::Ready, "no session is working on the card");
+    }
+}
+
+/// The reverse of [`release_card`] on resume: a ready card whose session works again
+/// is `in_progress` (reviewers never move cards).
+fn reclaim_card(app: &App, s: &SessionEntry) {
+    let rec = s.snapshot();
+    let Some(cid) = rec.card_id else {
+        return;
+    };
+    if rec.preset == Preset::Reviewer {
+        return;
+    }
+    if matches!(s.project.board.get(&cid), Ok(c) if c.state == CardState::Ready) {
+        app.move_card_quiet(&s.project, Some(&cid), CardState::InProgress, "session resumed");
+    }
+}
+
+/// `session.resume`: start the backend again (after a restart, a failure or an
+/// interrupt), optionally with a message.
+pub async fn resume(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    text: Option<String>,
+) -> CoreResult<Session> {
+    let rec = s.snapshot();
+    match rec.state {
+        SessionState::TakenOver => {
+            return Err(CoreError::invalid_state("hand the session back instead"))
+        }
+        SessionState::Finished => return Err(CoreError::invalid_state("the session has finished")),
+        _ => {}
+    }
+    if rec.stopping {
+        return Err(CoreError::invalid_state("the session is stopping"));
+    }
+    // Not logged in (any more): say so instead of another failed turn.
+    if let Some(why) = app.adapter(&rec.backend)?.check_ready().await {
+        tracing::info!(session = %s.id, "session not resumed: {why}");
+        return Err(CoreError::backend(why));
+    }
+    let sid = s.id.clone();
+    let resolve_inbox = || {
+        crate::inbox::resolve_where(app, &s.project, "resumed", |i| {
+            i.kind == driver_proto::InboxKind::SessionFailed && i.session_id.as_ref() == Some(&sid)
+        });
+        reclaim_card(app, s);
+    };
+    if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+        let r = send(app, s, &t, MessageOrigin::User).await?;
+        resolve_inbox();
+        return Ok(r);
+    }
+    // Without text the work continues: the first prompt if it never reached the
+    // backend, else a short continue note after a cut-off turn.
+    if let Some(p) = pending_prompt(s) {
+        tracing::info!(session = %s.id, origin = ?p.origin, "resuming with the pending prompt");
+        let r = send(app, s, &p.text, p.origin).await?;
+        resolve_inbox();
+        return Ok(r);
+    }
+    ensure_live(app, s).await?;
+    if matches!(
+        rec.state,
+        SessionState::Failed | SessionState::Starting | SessionState::Interrupted
+    ) {
+        s.set_state_if(
+            app,
+            |st| matches!(st, SessionState::Failed | SessionState::Starting | SessionState::Interrupted),
+            SessionState::Idle,
+            Some("resumed".into()),
+        );
+    }
+    resolve_inbox();
+    tracing::info!(session = %s.id, "resumed");
+    Ok(s.snapshot())
+}
+
+fn check_take_over(rec: &Session) -> CoreResult<()> {
+    if rec.state == SessionState::TakenOver {
+        return Err(CoreError::invalid_state(
+            "the session is already taken over",
+        ));
+    }
+    if rec.stopping {
+        return Err(CoreError::invalid_state("the session is stopping"));
+    }
+    if rec.state.is_final() {
+        return Err(CoreError::invalid_state(format!(
+            "the session is {}",
+            rec.state.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// `session.take_over`: replies at once with the handoff brief (built from the log and
+/// git, no model call); the session is `taken_over` with `stopping: true`. In the
+/// background the turn is interrupted, the process ended and the workspace state
+/// remembered for the hand-back; then `stopping` clears. `session.hand_back` waits
+/// for that.
+pub async fn take_over(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<HandoffBrief> {
+    check_take_over(&s.snapshot())?;
+    // Waits only while a backend start is in progress.
+    let guard = s.proc_lock.clone().lock_owned().await;
+    let rec = s.snapshot();
+    check_take_over(&rec)?;
+    let live = s.take_live();
+    permissions::cancel_session(app, &s.project, &s.id, "the user took over");
+    s.transition(
+        app,
+        SessionState::TakenOver,
+        Some("taken over by the user".into()),
+        |r| r.stopping = true,
+    );
+    tracing::info!(session = %s.id, "taken over");
+    let (app2, s2) = (app.clone(), s.clone());
+    tokio::spawn(async move {
+        let _g = guard;
+        finish_take_over(&app2, &s2, live, rec.state.is_busy()).await;
+    });
+    brief(app, s).await
+}
+
+async fn finish_take_over(app: &Arc<App>, s: &Arc<SessionEntry>, live: Option<Live>, busy: bool) {
+    end_process(live, busy).await;
+    let rec = s.snapshot();
+    let git = s.project.git.clone();
+    let (k, sid) = (rec.workspace.kind, s.id.to_string());
+    // In a worktree the agent's work so far is committed first (as the driver), so
+    // the user's edits during the take-over can be committed separately as the user.
+    let cap = flow::agent_work_message(
+        &s.project,
+        rec.card_id.as_ref(),
+        &rec.title,
+        &sid,
+    );
+    match blocking(move || {
+        if k == WorkspaceKind::Worktree && git.has_session_worktree(&sid)? {
+            git.capture_with(&sid, &cap)?;
+        }
+        git.workspace_tree(k, &sid)
+    })
+    .await
+    {
+        Ok(tree) => {
+            if let Err(e) = s.project.store.kv_set(&kv_takeover(&s.id), &tree) {
+                tracing::warn!("session {}: cannot store the take-over state: {e}", s.id);
+            }
+            app.record(
+                &s.project,
+                Some(&s.id),
+                EventData::TakenOver { snapshot: tree },
+            );
+        }
+        Err(e) => {
+            tracing::warn!("session {}: no workspace snapshot at take-over: {e}", s.id);
+            app.record(
+                &s.project,
+                Some(&s.id),
+                EventData::Error {
+                    message: format!("could not record the workspace state for the hand-back: {e}"),
+                },
+            );
+        }
+    }
+    s.update(app, |r| {
+        r.live = false;
+        r.background_tasks = 0;
+        r.stopping = false;
+    });
+}
+
+/// `session.hand_back`: describe what the user changed and continue the backend
+/// conversation with it.
+pub async fn hand_back(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    note: Option<String>,
+) -> CoreResult<Session> {
+    // A take-over that is still ending the backend finishes first.
+    drop(s.proc_lock.lock().await);
+    let rec = s.snapshot();
+    if rec.state != SessionState::TakenOver {
+        return Err(CoreError::invalid_state("the session is not taken over"));
+    }
+    let tree = s.project.store.kv_get(&kv_takeover(&s.id))?;
+    let diff = match tree {
+        Some(tree) => {
+            let git = s.project.git.clone();
+            let (k, sid) = (rec.workspace.kind, s.id.to_string());
+            Some(blocking(move || git.changes_since(&tree, k, &sid)).await?)
+        }
+        None => None,
+    };
+    // In a worktree the user's edits are committed as the user, apart from the
+    // agent's work (captured at take-over).
+    if rec.workspace.kind == WorkspaceKind::Worktree
+        && diff.as_ref().is_some_and(|d| !d.files.is_empty())
+    {
+        let git = s.project.git.clone();
+        let sid = s.id.to_string();
+        match blocking(move || git.capture_as_user(&sid, USER_EDITS_MESSAGE)).await {
+            Ok(true) => tracing::info!(session = %s.id, "committed the user's take-over edits"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("session {}: cannot commit the user's edits: {e}", s.id),
+        }
+    }
+    let mut msg = String::from(
+        "The user took over this session for a while and is handing it back to you.\n",
+    );
+    let summary = match &diff {
+        Some(d) if !d.files.is_empty() => {
+            let mut list = String::new();
+            for f in &d.files {
+                list.push_str(&format!(
+                    "- {:?} {} (+{} -{})\n",
+                    f.status,
+                    f.path(),
+                    f.additions,
+                    f.deletions
+                ));
+            }
+            msg.push_str(&format!(
+                "Changes the user made in the workspace:\n{list}\n```diff\n{}```\n",
+                diffutil::render_unified(d, HANDBACK_DIFF_CHARS)
+            ));
+            format!(
+                "{} file(s) changed by the user: +{} -{}",
+                d.stats.files, d.stats.additions, d.stats.deletions
+            )
+        }
+        Some(_) => {
+            msg.push_str("The user made no changes to the files.\n");
+            "no changes by the user".to_string()
+        }
+        None => {
+            msg.push_str(
+                "(The state before the take-over is unknown; check the workspace with git.)\n",
+            );
+            "unknown changes".to_string()
+        }
+    };
+    if let Some(n) = note.as_deref().filter(|n| !n.trim().is_empty()) {
+        msg.push_str(&format!("\nNote from the user: {}\n", n.trim()));
+    }
+    msg.push_str("\nContinue the task from here. Keep the user's changes unless they conflict with the task.");
+    let files: Vec<String> = diff
+        .as_ref()
+        .map(|d| d.files.iter().map(|f| f.path().to_string()).collect())
+        .unwrap_or_default();
+    app.record(
+        &s.project,
+        Some(&s.id),
+        EventData::HandedBack { summary, files },
+    );
+    let _ = s.project.store.kv_delete(&kv_takeover(&s.id));
+    s.set_state(app, SessionState::Idle, Some("handed back".into()));
+    send(app, s, &msg, MessageOrigin::HandBack).await
+}
+
+// ---------------------------------------------------------------------- brief
+
+fn todos_markdown(input: &Value) -> Option<String> {
+    let todos = input.get("todos")?.as_array()?;
+    let mut s = String::new();
+    for t in todos {
+        let content = t.get("content").and_then(Value::as_str).unwrap_or("");
+        let status = t.get("status").and_then(Value::as_str).unwrap_or("pending");
+        let mark = if status == "completed" { "x" } else { " " };
+        let extra = if status == "in_progress" {
+            " (in progress)"
+        } else {
+            ""
+        };
+        s.push_str(&format!("- [{mark}] {content}{extra}\n"));
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// `session.brief`.
+pub async fn brief(_app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<HandoffBrief> {
+    let rec = s.snapshot();
+    let p = &s.project;
+    let mut task: Option<String> = rec
+        .card_id
+        .as_ref()
+        .and_then(|c| p.board.get(c).ok())
+        .map(|c| board::card_prompt(&c));
+    let mut plan: (PlanSource, Option<String>) = (PlanSource::None, None);
+    let mut last_text: Option<String> = None;
+    let mut edited: Vec<String> = Vec::new();
+    let workspace = PathBuf::from(&rec.workspace.path);
+    let mut after = None;
+    loop {
+        let page = p.store.query(Some(&s.id), after, Some(MAX_LIMIT), None)?;
+        for ev in &page.events {
+            match &ev.data {
+                EventData::UserMessage { text, .. } if task.is_none() => task = Some(text.clone()),
+                EventData::AssistantText {
+                    text,
+                    parent_tool_use_id: None,
+                } if !text.trim().is_empty() => last_text = Some(text.clone()),
+                EventData::ToolCall {
+                    name,
+                    input,
+                    parent_tool_use_id: None,
+                    ..
+                } => {
+                    if name == "TodoWrite" {
+                        if let Some(md) = todos_markdown(input) {
+                            plan = (PlanSource::Todos, Some(md));
+                        }
+                    } else if name == "ExitPlanMode" {
+                        if let Some(pl) = input.get("plan").and_then(Value::as_str) {
+                            plan = (PlanSource::Plan, Some(pl.to_string()));
+                        }
+                    } else if agreement::is_edit_tool(name) {
+                        if let Some(abs) = agreement::target_path(name, input, &workspace) {
+                            let rel = util::relative_to(&util::slash(&abs), &rec.workspace.path)
+                                .unwrap_or_else(|| util::slash(&abs));
+                            if !edited.contains(&rel) {
+                                edited.push(rel);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        after = page.events.last().map(|e| e.seq);
+        if !page.more {
+            break;
+        }
+    }
+    if plan.1.is_none() {
+        if let Some(t) = last_text {
+            plan = (PlanSource::LastMessage, Some(t));
+        }
+    }
+    let git = p.git.clone();
+    let (k, sid, from) = (
+        rec.workspace.kind,
+        s.id.to_string(),
+        match rec.workspace.kind {
+            WorkspaceKind::Worktree => rec.workspace.base_commit.clone(),
+            WorkspaceKind::Checkout => None,
+        },
+    );
+    let diff = blocking(move || git.diff_workspace(from.as_deref(), k, &sid)).await;
+    let mut files: Vec<TouchedFile> = match &diff {
+        Ok(d) => d
+            .files
+            .iter()
+            .map(|f| TouchedFile {
+                path: f.path().to_string(),
+                status: Some(f.status),
+                additions: f.additions,
+                deletions: f.deletions,
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("brief of {}: no git diff: {e}", s.id);
+            Vec::new()
+        }
+    };
+    for e in edited {
+        if !files.iter().any(|f| f.path == e) {
+            files.push(TouchedFile {
+                path: e,
+                status: None,
+                additions: 0,
+                deletions: 0,
+            });
+        }
+    }
+    let open = permissions::list(p, Some(&s.id), false);
+    let task = task.unwrap_or_default();
+
+    let mut md = format!("# Handoff: {}\n\n", rec.title);
+    md.push_str(&format!(
+        "- Session `{}` ({}, preset {}, {})\n- Workspace: `{}`{}\n\n",
+        rec.id,
+        rec.backend,
+        rec.preset.as_str(),
+        rec.state.as_str(),
+        rec.workspace.path,
+        rec.workspace
+            .branch
+            .as_ref()
+            .map(|b| format!(" on `{b}`"))
+            .unwrap_or_default()
+    ));
+    md.push_str("## Task\n\n");
+    md.push_str(task.trim());
+    md.push_str("\n\n## Files touched\n\n");
+    if files.is_empty() {
+        md.push_str("None.\n");
+    }
+    for f in &files {
+        let st = f
+            .status
+            .map(|s| format!("{s:?}").to_lowercase())
+            .unwrap_or_else(|| "edited".into());
+        md.push_str(&format!(
+            "- `{}` ({st}, +{} -{})\n",
+            f.path, f.additions, f.deletions
+        ));
+    }
+    md.push_str("\n## Plan\n\n");
+    match &plan.1 {
+        Some(t) => {
+            if plan.0 == PlanSource::LastMessage {
+                md.push_str("Last message from the agent:\n\n");
+            }
+            md.push_str(t.trim());
+            md.push('\n');
+        }
+        None => md.push_str("No plan recorded.\n"),
+    }
+    md.push_str("\n## Checks\n\nNo checks configured.\n");
+    if !open.is_empty() {
+        md.push_str("\n## Open permission requests\n\n");
+        for r in &open {
+            md.push_str(&format!("- {}\n", r.summary));
+        }
+    }
+    Ok(HandoffBrief {
+        session_id: rec.id.clone(),
+        task,
+        card_id: rec.card_id.clone(),
+        workspace: rec.workspace.clone(),
+        files_touched: files,
+        last_plan: plan.1,
+        plan_source: plan.0,
+        failing_checks: Vec::new(),
+        checks_available: false,
+        open_permission_requests: open,
+        markdown: md,
+    })
+}
+
+// ---------------------------------------------------------------------- list / recovery
+
+pub fn list(app: &App, q: &SessionListParams) -> Vec<Session> {
+    app.sessions_of(q.project_id.as_ref())
+        .into_iter()
+        .map(|s| s.snapshot())
+        .filter(|r| q.include_final || !r.state.is_final())
+        .filter(|r| q.card_id.is_none() || r.card_id == q.card_id)
+        .collect()
+}
+
+/// Recompile the agreement of the project's sessions (after `agreement.set`). Rules
+/// apply to the next permission prompt; backend flags on the next start.
+pub fn recompile(app: &App, p: &ProjectCtx) {
+    let a = p.agreement();
+    for s in app.sessions_of(Some(&p.id)) {
+        let r = s.snapshot();
+        if !r.state.is_final() {
+            s.set_compiled(agreement::compile(
+                &a,
+                Some(r.preset),
+                r.card_id.as_ref(),
+                Some(r.workspace.kind),
+            ));
+        }
+    }
+}
+
+/// Load the project's sessions after (re)opening it. Nothing runs yet: sessions that
+/// were busy become `interrupted` and can be resumed (the backend conversation id
+/// was persisted).
+pub fn recover(app: &Arc<App>, p: &Arc<ProjectCtx>) {
+    let sessions: Vec<Session> = match p.store.all(kind::SESSION) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("cannot load sessions of {}: {e}", p.id);
+            return;
+        }
+    };
+    let a = p.agreement();
+    for rec in sessions {
+        let compiled = p
+            .store
+            .kv_get(&kv_compiled(&rec.id))
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_else(|| {
+                agreement::compile(
+                    &a,
+                    Some(rec.preset),
+                    rec.card_id.as_ref(),
+                    Some(rec.workspace.kind),
+                )
+            });
+        let rules = p
+            .store
+            .kv_get(&kv_rules(&rec.id))
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        let was_live = rec.live;
+        let busy = rec.state.is_busy();
+        let stopping = rec.stopping;
+        let s = SessionEntry::new(p.clone(), rec, compiled, rules);
+        app.add_session(s.clone());
+        if was_live || busy || stopping {
+            // A stop cut short by the restart: the process is gone; `session.stop`
+            // can be called again.
+            s.update(app, |r| {
+                r.live = false;
+                r.background_tasks = 0;
+                r.stopping = false;
+            });
+        }
+        // A turn the core died in: record what the stream had reported.
+        let left: Option<Usage> = p
+            .store
+            .kv_get(&kv_turn_usage(&s.id))
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str(&j).ok());
+        if let Some(u) = left {
+            record_cut_off_turn(app, &s, u, "the core stopped mid-turn");
+        }
+        if busy {
+            mark_cut_off(&s);
+            s.set_state(
+                app,
+                SessionState::Interrupted,
+                Some("the core restarted".into()),
+            );
+            tracing::info!(session = %s.id, project = %p.id, "session interrupted by the core restart");
+        }
+    }
+}
+
+/// Whether a session id is still in use (worktree must be kept).
+pub fn in_use(app: &App, p: &ProjectCtx, sid: &str) -> bool {
+    let changesets = flow::all(p);
+    app.sessions_of(Some(&p.id))
+        .iter()
+        .any(|s| s.id.as_str() == sid && s.snapshot().state != SessionState::Finished)
+        || changesets.iter().any(|c| {
+            !c.state.is_final() && c.session_id.as_ref().is_some_and(|s| s.as_str() == sid)
+        })
+}

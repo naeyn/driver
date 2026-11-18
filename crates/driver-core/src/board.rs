@@ -1,0 +1,637 @@
+//! File-backed board: one Markdown file per card in `.driver/board/<id>.md`.
+//!
+//! ```text
+//! ---
+//! id: card-1a2b3c4d
+//! title: "Add a --verbose flag"
+//! state: ready
+//! created: 2026-11-16T10:00:00.000Z
+//! updated: 2026-11-16T10:05:00.000Z
+//! author: user
+//! sessions: [s-0f1e2d3c4b5a]
+//! order: 2048
+//! ---
+//! Free-form description.
+//!
+//! ## Acceptance
+//! - prints debug output
+//! ```
+//!
+//! The header is a tiny `key: value` format (not full YAML): values are bare words,
+//! JSON strings, or `[a, b]` lists. Unknown keys are kept when the core rewrites a
+//! file, so hand-added metadata survives. Everything before a `## Acceptance`
+//! heading is the description, everything after it the acceptance notes.
+
+use std::path::{Path, PathBuf};
+
+use driver_proto::{Author, Card, CardId, CardState, SessionId};
+
+use crate::error::{CoreError, CoreResult};
+
+/// Heading that separates description and acceptance notes.
+pub const ACCEPTANCE_HEADING: &str = "## Acceptance";
+
+/// Distance between consecutive `order` values, so a move usually rewrites one file.
+pub const ORDER_GAP: i64 = 1024;
+
+/// Board order: `order` ascending, cards without one last (by creation time).
+pub fn board_order(a: &Card, b: &Card) -> std::cmp::Ordering {
+    let key = |c: &Card| (c.order.is_none(), c.order.unwrap_or(0));
+    key(a)
+        .cmp(&key(b))
+        .then(a.created.cmp(&b.created))
+        .then(a.id.cmp(&b.id))
+}
+
+/// The cards of one project.
+pub struct Board {
+    root: PathBuf,
+    dir: PathBuf,
+}
+
+/// A parsed card file: the card plus header keys the core does not know.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardFile {
+    pub card: Card,
+    pub extra: Vec<(String, String)>,
+}
+
+impl Board {
+    /// `root` is the checkout root; cards live in `root/.driver/board`.
+    pub fn new(root: &Path) -> Board {
+        Board {
+            root: root.to_path_buf(),
+            dir: root.join(".driver").join("board"),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_of(&self, id: &CardId) -> CoreResult<PathBuf> {
+        let s = id.as_str();
+        if s.is_empty()
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(CoreError::invalid_params(format!("invalid card id {s:?}")));
+        }
+        Ok(self.dir.join(format!("{s}.md")))
+    }
+
+    /// All cards in board order (`order`, then cards without one by creation time).
+    /// Files that do not parse are skipped with a warning (a hand-edited file must not
+    /// break the board).
+    pub fn list(&self) -> CoreResult<Vec<Card>> {
+        let mut out = Vec::new();
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            match std::fs::read_to_string(&p)
+                .map_err(CoreError::from)
+                .and_then(|t| self.parse_at(&p, &t))
+            {
+                Ok(cf) => out.push(cf.card),
+                Err(e) => tracing::warn!("board: skipping {}: {e}", p.display()),
+            }
+        }
+        out.sort_by(board_order);
+        Ok(out)
+    }
+
+    pub fn get(&self, id: &CardId) -> CoreResult<Card> {
+        Ok(self.load(id)?.card)
+    }
+
+    pub fn load(&self, id: &CardId) -> CoreResult<CardFile> {
+        let p = self.path_of(id)?;
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::not_found(format!("card {id}")))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.parse_at(&p, &text)
+    }
+
+    fn parse_at(&self, path: &Path, text: &str) -> CoreResult<CardFile> {
+        let mut cf = parse(text)
+            .map_err(|e| CoreError::invalid_state(format!("{}: {e}", path.display())))?;
+        if cf.card.id.as_str().is_empty() {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                cf.card.id = CardId::new(stem);
+            }
+        }
+        cf.card.file =
+            crate::util::relative_to(&path.to_string_lossy(), &self.root.to_string_lossy())
+                .unwrap_or_else(|| crate::util::slash(path));
+        Ok(cf)
+    }
+
+    /// Create a new card. `done` is refused: only a merge or `card.move` sets it.
+    pub fn create(
+        &self,
+        title: &str,
+        description: &str,
+        acceptance: &str,
+        state: Option<CardState>,
+        author: Author,
+    ) -> CoreResult<Card> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CoreError::invalid_params("card title is empty"));
+        }
+        let state = state.unwrap_or(CardState::Backlog);
+        if state == CardState::Done {
+            return Err(CoreError::invalid_params("a new card cannot start in done"));
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let mut id;
+        loop {
+            id = CardId::new(crate::util::short_id("card"));
+            if !self.path_of(&id)?.exists() {
+                break;
+            }
+        }
+        let card = Card {
+            id,
+            title: title.to_string(),
+            state,
+            created: crate::util::now(),
+            updated: None,
+            author,
+            sessions: Vec::new(),
+            description: description.trim_end().to_string(),
+            acceptance: acceptance.trim_end().to_string(),
+            file: String::new(),
+            order: Some(self.end_of(state, None)?),
+        };
+        self.write(&CardFile {
+            card,
+            extra: Vec::new(),
+        })
+    }
+
+    /// Rewrite a card, keeping unknown header keys from the file on disk. Sets
+    /// `updated`.
+    pub fn save(&self, card: &Card) -> CoreResult<Card> {
+        let extra = self.load(&card.id).map(|cf| cf.extra).unwrap_or_default();
+        let mut card = card.clone();
+        card.updated = Some(crate::util::now());
+        self.write(&CardFile { card, extra })
+    }
+
+    fn write(&self, cf: &CardFile) -> CoreResult<Card> {
+        let p = self.path_of(&cf.card.id)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let tmp = p.with_extension("md.tmp");
+        std::fs::write(&tmp, render(cf))?;
+        std::fs::rename(&tmp, &p)?;
+        let mut card = cf.card.clone();
+        card.file = crate::util::relative_to(&p.to_string_lossy(), &self.root.to_string_lossy())
+            .unwrap_or_else(|| crate::util::slash(&p));
+        Ok(card)
+    }
+
+    /// Change a card through `f` and save it.
+    pub fn update(&self, id: &CardId, f: impl FnOnce(&mut Card)) -> CoreResult<Card> {
+        let mut card = self.get(id)?;
+        f(&mut card);
+        self.save(&card)
+    }
+
+    /// Record a session on the card (no duplicates).
+    pub fn add_session(&self, id: &CardId, session: &SessionId) -> CoreResult<Card> {
+        self.update(id, |c| {
+            if !c.sessions.contains(session) {
+                c.sessions.push(session.clone());
+            }
+        })
+    }
+
+    /// `order` for a card appended to `column` (ignoring `except`).
+    fn end_of(&self, column: CardState, except: Option<&CardId>) -> CoreResult<i64> {
+        let max = self
+            .list()?
+            .into_iter()
+            .filter(|c| c.state == column && Some(&c.id) != except)
+            .filter_map(|c| c.order)
+            .max();
+        Ok(max.map_or(ORDER_GAP, |m| m + ORDER_GAP))
+    }
+
+    /// Move a card to `to` at `index` (0-based among the column's other cards; `None`:
+    /// the end when the column changes, unchanged otherwise). Rewrites only the moved
+    /// card unless the column has to be renumbered (no gap left, or cards without an
+    /// order). Returns the moved card.
+    pub fn move_to(&self, id: &CardId, to: CardState, index: Option<usize>) -> CoreResult<Card> {
+        Ok(self.move_and_renumber(id, to, index)?.0)
+    }
+
+    /// [`Board::move_to`], also returning the other cards it rewrote (renumbering).
+    pub fn move_and_renumber(
+        &self,
+        id: &CardId,
+        to: CardState,
+        index: Option<usize>,
+    ) -> CoreResult<(Card, Vec<Card>)> {
+        let mut card = self.get(id)?;
+        let Some(index) = index else {
+            if card.state == to {
+                return Ok((card, Vec::new()));
+            }
+            card.order = Some(self.end_of(to, Some(id))?);
+            card.state = to;
+            return Ok((self.save(&card)?, Vec::new()));
+        };
+        let siblings: Vec<Card> = self
+            .list()?
+            .into_iter()
+            .filter(|c| c.state == to && &c.id != id)
+            .collect();
+        let idx = index.min(siblings.len());
+        let prev = idx.checked_sub(1).map(|i| siblings[i].order);
+        let next = siblings.get(idx).map(|c| c.order);
+        let order = match (prev, next) {
+            (None, None) => Some(ORDER_GAP),
+            (Some(Some(p)), None) => Some(p + ORDER_GAP),
+            (None, Some(Some(n))) => Some(n - ORDER_GAP),
+            (Some(Some(p)), Some(Some(n))) if n - p >= 2 => Some(p + (n - p) / 2),
+            _ => None, // no gap left, or a neighbour without order: renumber
+        };
+        card.state = to;
+        if let Some(o) = order {
+            card.order = Some(o);
+            return Ok((self.save(&card)?, Vec::new()));
+        }
+        let mut column = siblings;
+        column.insert(idx, card);
+        let mut moved = None;
+        let mut others = Vec::new();
+        for (i, mut c) in column.into_iter().enumerate() {
+            let o = Some((i as i64 + 1) * ORDER_GAP);
+            let is_moved = &c.id == id;
+            if c.order != o || is_moved {
+                c.order = o;
+                let saved = self.save(&c)?;
+                if is_moved {
+                    moved = Some(saved);
+                } else {
+                    others.push(saved);
+                }
+            }
+        }
+        let moved = moved.ok_or_else(|| CoreError::not_found(format!("card {id}")))?;
+        Ok((moved, others))
+    }
+
+    pub fn delete(&self, id: &CardId) -> CoreResult<()> {
+        let p = self.path_of(id)?;
+        match std::fs::remove_file(&p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(CoreError::not_found(format!("card {id}")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// The text sent to an agent for a card.
+pub fn card_prompt(card: &Card) -> String {
+    let mut s = format!("Task: {}\n", card.title);
+    if !card.description.trim().is_empty() {
+        s.push('\n');
+        s.push_str(card.description.trim());
+        s.push('\n');
+    }
+    if !card.acceptance.trim().is_empty() {
+        s.push_str("\nAcceptance criteria:\n");
+        s.push_str(card.acceptance.trim());
+        s.push('\n');
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// format
+
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+}
+
+fn unquote(v: &str) -> String {
+    let v = v.trim();
+    if v.starts_with('"') {
+        if let Ok(s) = serde_json::from_str::<String>(v) {
+            return s;
+        }
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return v[1..v.len() - 1].replace("''", "'");
+    }
+    v.to_string()
+}
+
+fn parse_list(v: &str) -> Vec<String> {
+    let v = v.trim();
+    let inner = v
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(v);
+    inner
+        .split(',')
+        .map(unquote)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_state(v: &str) -> Result<CardState, String> {
+    let v = unquote(v).to_ascii_lowercase().replace(['-', ' '], "_");
+    CardState::ALL
+        .into_iter()
+        .find(|s| s.as_str() == v)
+        .ok_or_else(|| format!("unknown state {v:?}"))
+}
+
+/// Parse a card file.
+pub fn parse(text: &str) -> Result<CardFile, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Err("missing front matter (first line must be ---)".into());
+    }
+    let mut header = Vec::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| format!("bad header line {line:?}"))?;
+        header.push((k.trim().to_string(), v.trim().to_string()));
+    }
+    if !closed {
+        return Err("unterminated front matter".into());
+    }
+    let body: Vec<&str> = lines.collect();
+    let body = body.join("\n");
+
+    let mut card = Card {
+        id: CardId::new(""),
+        title: String::new(),
+        state: CardState::Backlog,
+        created: String::new(),
+        updated: None,
+        author: Author::User,
+        sessions: Vec::new(),
+        description: String::new(),
+        acceptance: String::new(),
+        file: String::new(),
+        order: None,
+    };
+    let mut extra = Vec::new();
+    for (k, v) in header {
+        match k.as_str() {
+            "id" => card.id = CardId::new(unquote(&v)),
+            "title" => card.title = unquote(&v),
+            "state" => card.state = parse_state(&v)?,
+            "created" => card.created = unquote(&v),
+            "updated" => {
+                let u = unquote(&v);
+                card.updated = if u.is_empty() { None } else { Some(u) };
+            }
+            "author" => {
+                card.author = match unquote(&v).to_ascii_lowercase().as_str() {
+                    "agent" => Author::Agent,
+                    _ => Author::User,
+                }
+            }
+            "sessions" => card.sessions = parse_list(&v).into_iter().map(SessionId::new).collect(),
+            "order" => match unquote(&v).parse::<i64>() {
+                Ok(o) => card.order = Some(o),
+                Err(_) => extra.push((k, v)), // keep a hand-written value we cannot read
+            },
+            _ => extra.push((k, v)),
+        }
+    }
+    let (desc, acc) = split_body(&body);
+    card.description = desc;
+    card.acceptance = acc;
+    Ok(CardFile { card, extra })
+}
+
+fn split_body(body: &str) -> (String, String) {
+    let mut desc = Vec::new();
+    let mut acc = Vec::new();
+    let mut in_acc = false;
+    for line in body.lines() {
+        if !in_acc && line.trim().eq_ignore_ascii_case(ACCEPTANCE_HEADING) {
+            in_acc = true;
+            continue;
+        }
+        if in_acc {
+            acc.push(line);
+        } else {
+            desc.push(line);
+        }
+    }
+    (
+        desc.join("\n").trim().to_string(),
+        acc.join("\n").trim().to_string(),
+    )
+}
+
+/// Render a card file.
+pub fn render(cf: &CardFile) -> String {
+    let c = &cf.card;
+    let mut s = String::from("---\n");
+    s.push_str(&format!("id: {}\n", c.id));
+    s.push_str(&format!("title: {}\n", quote(&c.title)));
+    s.push_str(&format!("state: {}\n", c.state.as_str()));
+    s.push_str(&format!("created: {}\n", c.created));
+    if let Some(u) = &c.updated {
+        s.push_str(&format!("updated: {u}\n"));
+    }
+    s.push_str(&format!(
+        "author: {}\n",
+        match c.author {
+            Author::User => "user",
+            Author::Agent => "agent",
+        }
+    ));
+    let sessions: Vec<&str> = c.sessions.iter().map(|s| s.as_str()).collect();
+    s.push_str(&format!("sessions: [{}]\n", sessions.join(", ")));
+    if let Some(o) = c.order {
+        s.push_str(&format!("order: {o}\n"));
+    }
+    for (k, v) in &cf.extra {
+        s.push_str(&format!("{k}: {v}\n"));
+    }
+    s.push_str("---\n");
+    if !c.description.trim().is_empty() {
+        s.push_str(c.description.trim());
+        s.push('\n');
+    }
+    if !c.acceptance.trim().is_empty() {
+        if !c.description.trim().is_empty() {
+            s.push('\n');
+        }
+        s.push_str(ACCEPTANCE_HEADING);
+        s.push('\n');
+        s.push_str(c.acceptance.trim());
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_keeps_unknown_keys() {
+        let text = "---\nid: card-1\ntitle: \"Fix: the \\\"login\\\" bug\"\nstate: in_progress\ncreated: 2026-01-01T00:00:00.000Z\nauthor: agent\nsessions: [s-1, s-2]\npriority: high\n---\nSome text\n\nmore\n\n## Acceptance\n- works\n";
+        let cf = parse(text).unwrap();
+        assert_eq!(cf.card.title, "Fix: the \"login\" bug");
+        assert_eq!(cf.card.state, CardState::InProgress);
+        assert_eq!(cf.card.author, Author::Agent);
+        assert_eq!(
+            cf.card.sessions,
+            vec![SessionId::new("s-1"), SessionId::new("s-2")]
+        );
+        assert_eq!(cf.card.description, "Some text\n\nmore");
+        assert_eq!(cf.card.acceptance, "- works");
+        assert_eq!(cf.extra, vec![("priority".to_string(), "high".to_string())]);
+        let again = parse(&render(&cf)).unwrap();
+        assert_eq!(again, cf);
+    }
+
+    #[test]
+    fn hand_written_file() {
+        let text = "---\ntitle: plain title\nstate: Ready\ncreated: x\n---\nbody only\n";
+        let cf = parse(text).unwrap();
+        assert_eq!(cf.card.title, "plain title");
+        assert_eq!(cf.card.state, CardState::Ready);
+        assert_eq!(cf.card.acceptance, "");
+        assert!(parse("no header").is_err());
+        assert!(parse("---\nstate: weird\n---\n").is_err());
+    }
+
+    #[test]
+    fn board_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new(dir.path());
+        assert!(board.list().unwrap().is_empty());
+        assert!(board
+            .create("x", "", "", Some(CardState::Done), Author::User)
+            .is_err());
+        let c = board
+            .create("First", "desc", "acc", None, Author::User)
+            .unwrap();
+        assert_eq!(c.state, CardState::Backlog);
+        assert!(c.file.starts_with(".driver/board/card-"));
+        let c2 = board
+            .create("Second", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let moved = board.update(&c.id, |c| c.state = CardState::Ready).unwrap();
+        assert_eq!(moved.state, CardState::Ready);
+        assert!(moved.updated.is_some());
+        board.add_session(&c.id, &SessionId::new("s-1")).unwrap();
+        board.add_session(&c.id, &SessionId::new("s-1")).unwrap();
+        assert_eq!(board.get(&c.id).unwrap().sessions.len(), 1);
+        let list = board.list().unwrap();
+        assert_eq!(list.len(), 2);
+        board.delete(&c2.id).unwrap();
+        assert!(board.get(&c2.id).is_err());
+        assert!(board.get(&CardId::new("../evil")).is_err());
+        let p = card_prompt(&board.get(&c.id).unwrap());
+        assert!(p.contains("Task: First") && p.contains("Acceptance criteria:\nacc"));
+    }
+
+    fn column(board: &Board, s: CardState) -> Vec<String> {
+        board
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.state == s)
+            .map(|c| c.title)
+            .collect()
+    }
+
+    #[test]
+    fn ordering_within_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new(dir.path());
+        let a = board
+            .create("A", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let b = board
+            .create("B", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let c = board
+            .create("C", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["A", "B", "C"]);
+        // Reorder within the column: only the moved file changes.
+        let before_a = std::fs::read_to_string(dir.path().join(&a.file)).unwrap();
+        board.move_to(&c.id, CardState::Ready, Some(0)).unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["C", "A", "B"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&a.file)).unwrap(),
+            before_a
+        );
+        board.move_to(&c.id, CardState::Ready, Some(1)).unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["A", "C", "B"]);
+        board.move_to(&a.id, CardState::Ready, Some(99)).unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["C", "B", "A"]);
+        // Without index: unchanged within the column, the end of another column.
+        board.move_to(&c.id, CardState::Ready, None).unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["C", "B", "A"]);
+        board.move_to(&b.id, CardState::Backlog, None).unwrap();
+        board.move_to(&a.id, CardState::Backlog, Some(0)).unwrap();
+        assert_eq!(column(&board, CardState::Backlog), ["A", "B"]);
+        assert_eq!(column(&board, CardState::Ready), ["C"]);
+        // Halving the gap between A and B again and again ends in a renumbering.
+        let mut titles = vec!["A".to_string(), "B".to_string()];
+        for i in 0..12 {
+            let t = format!("X{i}");
+            let x = board
+                .create(&t, "", "", Some(CardState::Backlog), Author::User)
+                .unwrap();
+            board.move_to(&x.id, CardState::Backlog, Some(1)).unwrap();
+            titles.insert(1, t);
+            assert_eq!(column(&board, CardState::Backlog), titles);
+        }
+        // A hand-written card without order sorts last, then joins the order on a move.
+        std::fs::write(
+            board.dir().join("card-hand.md"),
+            "---\ntitle: Hand\nstate: ready\ncreated: 2000-01-01\n---\n",
+        )
+        .unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["C", "Hand"]);
+        board.move_to(&c.id, CardState::Ready, Some(1)).unwrap();
+        assert_eq!(column(&board, CardState::Ready), ["Hand", "C"]);
+        assert!(board
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|c| c.state == CardState::Ready)
+            .all(|c| c.order.is_some()));
+    }
+}

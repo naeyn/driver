@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>panel host</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: __BG__; }
+  iframe { display: block; border: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<iframe id="proxy" sandbox="allow-scripts allow-same-origin allow-forms" src="__PROXY_URL__" title="panel"></iframe>
+<script>
+"use strict";
+// Agentic Driver panel host page (https://drv.host). It relays JSON-RPC between the native host
+// and ONE proxy frame on its own origin, and reports anything else it receives as rejected.
+(() => {
+  const TOKEN = "__TOKEN__";
+  const PROXY_ORIGIN = "__PROXY_ORIGIN__";
+  const ipc = window.ipc;
+  const frame = document.getElementById("proxy");
+  const send = (o) => { o.token = TOKEN; ipc.postMessage(JSON.stringify(o)); };
+  const summary = (d) => { try { return JSON.stringify(d).slice(0, 300); } catch (_) { return String(d).slice(0, 300); } };
+  window.addEventListener("message", (e) => {
+    if (e.source === frame.contentWindow && e.origin === PROXY_ORIGIN) {
+      send({ kind: "rpc", msg: e.data });
+    } else {
+      send({ kind: "rejected", origin: String(e.origin), fromProxyWindow: e.source === frame.contentWindow, data: summary(e.data) });
+    }
+  });
+  Object.defineProperty(window, "__drv", {
+    value: Object.freeze({ deliver: (m) => { if (frame.contentWindow) frame.contentWindow.postMessage(m, PROXY_ORIGIN); } }),
+  });
+  frame.addEventListener("load", () => send({ kind: "proxy-load" }));
+  let tz = null;
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) {}
+  send({ kind: "hello", locale: navigator.language, timeZone: tz, webgpu: "gpu" in navigator });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,262 @@
+# Agentic Driver
+
+A native desktop app that sits above coding agents. It drives Claude Code sessions for the
+cards on a project's board and keeps you in the loop:
+
+- Implementers work in their own git worktree and branch.
+- Advisors (read-only) and Pairs work in your checkout.
+- Permission requests reach an inbox and the session view.
+- Nothing an agent writes reaches your branch until you approve it in the review queue.
+- Agents reach the board, plugins and session info through a single small tool
+  (`driver`), so the tools behind it cost context only when used.
+
+It covers the spec's daily core (M1), the agent tool gateway, plugins with web panels (M3)
+and the audit loop (M4), plus prompt-first sessions, a one-time import of your Claude Code
+history, and a Skills view. The spec is in [docs/spec.md](docs/spec.md), the design
+in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the core's protocol in [docs/RPC.md](docs/RPC.md).
+
+The app runs as two processes:
+
+| Part | Where | What |
+|---|---|---|
+| core | `crates/` (root workspace) | `driver-core`: the long-running core (sessions, event log, git, review, permission bridge). `driverctl`: a command line client for the core's RPC. |
+| shell | `shell/` (its own workspace) | `driver-shell`: the window (Rust + GPUI). It connects to a running core, or starts one. |
+
+The core outlives the window: closing the shell leaves sessions running, and reopening it
+replays what happened in the meantime.
+
+## Requirements
+
+- Windows 11. The M1 gate ran there. The Linux and macOS code paths exist but are untested.
+- Rust stable (built with 1.99) and git on `PATH`.
+- Claude Code (`claude`) on `PATH` and logged in, or `DRIVER_CLAUDE_BIN` set to its path.
+  Before a session starts or resumes, the core checks this. If `claude` is missing or not
+  logged in, the Start dialog says what to do, and the session is not started. The check runs
+  again each time you open the Start dialog, so a login done meanwhile is picked up.
+
+## Build
+
+The quickest way builds both workspaces in release and gathers the binaries in `dist\`:
+
+```powershell
+.\run.ps1 -NoLaunch
+```
+
+By hand (each workspace has its own target directory):
+
+```powershell
+$env:CARGO_TARGET_DIR = "$PWD\target-core"; cargo build --release -p driver-core
+$env:CARGO_TARGET_DIR = "$PWD\shell\target"; cargo build --release --manifest-path shell\Cargo.toml
+```
+
+Tests: `cargo test --workspace` (with `target-core`) and `cargo test` in
+`shell\`. The tests against a real Claude Code are ignored by default, because they need a
+logged-in `claude` and cost a little. To run them:
+`cargo test -p driver-core --test e2e_claude -- --ignored --test-threads 1`.
+
+## Run
+
+```powershell
+.\run.ps1                 # build, copy to dist\, start the shell
+.\run.ps1 -NoBuild        # start the shell from dist\ as it is
+```
+
+The shell looks for `driver-core.exe` next to itself (then `DRIVER_CORE`, then
+`target-core`). If no core is listening, it starts one. When you rebuild while a core is
+running, `run.ps1` renames the in-use binary to `*.old`. The old core keeps running until you
+stop it with `dist\driverctl.exe call shutdown`.
+
+To run an isolated instance (its own core, data and sessions), for example to try something
+on a throwaway repo:
+
+```powershell
+.\run.ps1 -Socket driver-test -DataDir $env:TEMP\driver-test
+dist\driver-shell.exe --socket driver-test --data-dir $env:TEMP\driver-test
+dist\driverctl.exe --socket driver-test --data-dir $env:TEMP\driver-test call session.list "{}"
+```
+
+`driver-shell --help` lists the everyday options, including `--theme` and `--mock` (a
+built-in fake core for UI work).
+
+On the first start there is no project yet: the welcome view offers to open a folder. If the
+folder is not a git repository, it offers "Initialize git here" (`git init`), and then shows
+the empty board. Until the repository has a first commit, the board notes that Implementer
+sessions need one. Advisor and Pair sessions work without a commit.
+
+The shell restarts the core if it goes away, then reconnects and catches up. The window
+remembers its size, position and last view in `<data dir>\shell-ui.json`.
+
+### Probes for development
+
+| What | How |
+|---|---|
+| A very long transcript (mock) | `driver-shell --mock --long-transcript 30000 --view session:<id> --scroll-test` prints load and frame timings |
+| Diff scrolling | `--scroll-test` on `--view review:<id>` |
+| Window size | `--size 1000x800` |
+| Reconnect and resync | Set `DRIVER_SHELL_DEBUG=1`. The command palette then has "Debug: drop the core connection". It drops the connection while the core stays up. |
+
+## Where things live
+
+| What | Where |
+|---|---|
+| App data | `%LOCALAPPDATA%\agentic-driver` (or `DRIVER_DATA_DIR`, or `--data-dir`) |
+| Core log | `<data dir>\logs\core.log`; set `DRIVER_LOG=debug` for more, rotated at 10 MB |
+| Core stderr (core started by the shell) | `%TEMP%\agentic-driver\core-<time>.log` |
+| Event log and state | `<data dir>\projects\<project-id>\events.db` (SQLite) |
+| Working agreement | `<data dir>\projects\<project-id>\agreement.toml` |
+| Per-session backend files | `<data dir>\projects\<project-id>\sessions\<session-id>\`, removed when the session finishes |
+| Implementer worktrees | `<data dir>\wt\<project-id>\<short id>`, branch `driver/<session-id>` |
+| Board and project settings | `.driver\` in your repository (`project.toml`, `board\*.md`); meant to be committed by you, see Settings |
+| Window size, position and last view | `<data dir>\shell-ui.json` |
+| Project plugins | `.driver\plugins\<name>\` in your repository (`plugin.toml` + code), see [docs/plugins.md](docs/plugins.md) |
+| Plugin approvals | `<data dir>\projects\<project-id>\plugin-approvals.toml` (written by the core, never by an agent) |
+| Plugin server logs | `<data dir>\projects\<project-id>\plugin-logs\<name>.log` |
+| Removed plugins | `<data dir>\projects\<project-id>\removed-plugins\` (moved there by Remove, not cleaned up) |
+| Plugin library (yours, across projects) | `<data dir>\library\plugins\<name>\`, index in `<data dir>\library\index.json` |
+| Large tool results | `<data dir>\projects\<project-id>\spill\<short id>\`, removed with the session |
+| Discarded work | `refs/driver/discarded/...` in your repository |
+| Pair snapshots | `refs/driver/snapshots/...` in your repository |
+| Socket | named pipe `\\.\pipe\agentic-driver-core-<user>` (or `DRIVER_SOCKET`, or `--socket`) |
+
+## Daily workflow
+
+1. Open your repository (Ctrl+Alt+O). It becomes a project with a board.
+2. Press N on the board to write a card: a title and what you want done.
+3. Press S to start a session on it, and you land in the session's view. Pick the preset:
+   - Implementer: works in its own worktree.
+   - Advisor: answers questions and cannot edit.
+   - Reviewer: reviews your uncommitted changes and cannot edit.
+   - Pair: edits your checkout, asking first.
+
+   When an Advisor, Reviewer or Pair session finishes and no other session is working on the
+   card, the card goes back to Ready.
+4. Watch the session, or leave it. Permission requests show inline and in the Inbox:
+   - A allows once.
+   - Shift+A allows for the rest of the session.
+   - D denies; whatever is in the message field goes to the agent with the answer.
+5. When an Implementer's turn ends, its changes land in the Review queue as a changeset, and the card moves to Review. The agent's work is committed as "<card title> (agent work, session <short id>)".
+6. Read the diff file by file (Alt+Up/Down) and hunk by hunk (Alt+J/K).
+7. To fix a line yourself, edit it in place; it is recorded as your commit.
+8. Comment on a hunk (Alt+C) and Request changes (Ctrl+Enter). The same session picks the comments up, and the next revision replaces the diff. Each comment reaches the agent as `path:line`, with the quoted line.
+9. Approve & merge (Ctrl+Shift+Enter) squashes the changeset onto the target branch. The card goes to Done, and the worktree, branch and agent process are removed. The squash commit message is filled in with the card title and a summary of its description; you can edit it before merging.
+10. Discard (Ctrl+Shift+Backspace) throws a changeset away, and the card goes back to Ready. Its commits stay reachable under `refs/driver/discarded`.
+11. To work by hand in an Implementer's or Pair's workspace, Take over (Ctrl+Shift+O). It opens a terminal there. Advisor and Reviewer sessions have no Take over. Hand back (Ctrl+Shift+H) tells the agent what you changed. In an Implementer's worktree, your edits are committed separately from the agent's work, under your own git identity, as "Manual edits during take over". A Pair works in your checkout, where nothing is committed for you.
+12. If a turn was cut off, for example because the core stopped in the middle of it, the session shows Interrupted. Resume continues the work: without a note, the core tells the agent to continue where it left off.
+13. Two sessions on the same file can both queue. After one merges, the other shows "needs update"; Resume rebases it. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
+
+### Settings
+
+Settings (Ctrl+,) has the defaults for Start session (backend, model, preset) and two
+per-project switches:
+
+- **Keep .driver/ out of this repo's commits (local exclude).** `.driver\` holds the board and project settings. It is meant to be committed with your code, so the board travels with the repository. With this switch on, it is listed in `.git\info\exclude` instead, which applies only on this machine.
+- **Also start your global Claude Code MCP servers** (on by default). Sessions then have the MCP servers from your user-level Claude Code config. Turned off, sessions start with `--strict-mcp-config`, which means faster starts and less context used, but no global MCP servers.
+
+### Agent tools, plugins and panels
+
+- **One tool for the agent.** Besides its own permission hook, a session's agent gets one
+  extra tool, `driver`, with the verbs `find`, `describe` and `call`. Behind it are the board
+  tools (list, get, create, update, move, focus), `plugin.scaffold`, `plugin.list`,
+  `plugin.status`, `session.info`, and the tools of your active plugins. The agent can
+  create, edit and move the cards it authored, but never set a card Done. The working
+  agreement can deny a tool, or have it ask, with rules on `driver:<tool>` names. Results
+  above the project setting `max_tool_result_tokens` (default 10000) are written to a file,
+  and the agent gets a preview and the path.
+- **Sessions that write their own cards.** A session started from a prompt with
+  `cards: "create"` first records its work as cards through the board tool; the first one
+  becomes the session's card. If it creates none in its first turn, the core creates one
+  from the prompt. An Implementer still produces one changeset, which belongs to its
+  focused card; other cards it creates wait in Ready.
+- **Plugins.** A plugin is a small stdio MCP server in `.driver\plugins\<name>\` with a
+  `plugin.toml`. The agent can scaffold one (Node or Python, no dependencies). A new
+  plugin, or one whose declared capabilities changed, waits as Pending with a request in
+  the Inbox until you activate it; only you can activate, disable or remove a plugin. Code
+  edits to an active plugin restart it without asking again. Plugins you like can be kept
+  in your library and added to other projects.
+- **Panels.** A plugin can ship `ui://` HTML panels. The core serves them to the shell with
+  a content security policy built from what you approved. A panel can call its plugin's
+  tools and draft a message for you, but never sends anything to an agent on its own.
+
+The details are in [docs/plugins.md](docs/plugins.md) and the RPC sections of
+[docs/RPC.md](docs/RPC.md).
+
+### Prompt-first sessions, import and skills
+
+- **New session from a prompt.** "New session" (command palette) starts a session from a
+  prompt alone. The agent writes the card or cards the work needs; the first becomes the
+  session's card.
+- **Import from Claude Code.** The Import view reads this project's Claude Code history
+  under `~\.claude\projects` (read-only). The preview costs nothing and lets you leave
+  sessions out. A read-only session then suggests cards, skills and plugins, each with the
+  lines of history it is based on, and secrets redacted. Nothing is created until you tick
+  what you want and confirm. Work that looks finished is listed separately. A plugin
+  suggestion becomes a "Build plugin …" card. A later run only offers new history.
+- **Skills.** The Skills view lists the project's skills (`.driver\skills\<name>\SKILL.md`)
+  and those in your library, with their context cost, how often sessions used them, and
+  whether the library copy is older or newer. You can add, edit, promote and remove skills;
+  agents can only propose changes.
+
+### Audit loop
+
+- **Checks.** Scripts in `.driver\checks\` run when a changeset enters review and on each
+  new revision. Results show at the top of the review. A failing check asks before a
+  merge; it does not block it. Checks always run from your checkout's copy, so an agent
+  cannot change the checks that judge its own work.
+- **Hints.** Every 10 finished sessions (a setting) the core looks for patterns: your
+  corrections, repeated commands and instructions, unused skills, references to files that
+  no longer exist, recurring failures. What it finds arrives as a hint in the Inbox.
+- **Audits.** An audit ("Run an audit…", or from a hint) is a read-only session over the
+  event log. It can also read a reference repository and derive rules from it, citing its
+  files. It pauses at 150,000 tokens (a setting) and asks whether to continue.
+- **Proposals.** Skills, guidelines, checks, the manual guide (`.driver\manual.md`) and the
+  working agreement change only through proposals, each with evidence and context cost.
+  You accept (optionally after editing), or reject with a reason. Accepted guidelines are
+  rendered into a marked block in `CLAUDE.md`. Accepted changes are written to your
+  checkout uncommitted.
+
+## Keyboard shortcuts
+
+| Where | Keys |
+|---|---|
+| Anywhere | Ctrl+Shift+P command palette, Ctrl+1/2/3/4 Board/Sessions/Review queue/Inbox, Ctrl+, settings, Ctrl+Alt+O open project, Ctrl+` terminal, Ctrl+Shift+` new terminal tab |
+| Board | N new card, Enter or E edit, S start session, O open the card's session, arrows or H/J/K/L select, Alt+arrows or Shift+H/J/K/L move card, Delete delete |
+| Lists (sessions, queue) | Up/Down or J/K select, Enter open |
+| Session | Ctrl+L focus the prompt, Ctrl+. interrupt, Ctrl+Shift+O take over, Ctrl+Shift+H hand back, Ctrl+E open in editor, Ctrl+Shift+] / [ expand / collapse all |
+| Review | Alt+Down/Up next/previous file, Alt+J/K next/previous hunk, Alt+C comment on hunk, Alt+Z wrap long lines, Esc cancel edit, Ctrl+Enter request changes, Ctrl+Shift+Enter approve & merge, Ctrl+Shift+Backspace discard |
+| Inbox | A allow, Shift+A allow for session, D deny, Up/Down or J/K select, Enter open |
+| Terminal | Ctrl+Shift+C / V copy / paste, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs |
+
+The terminal key is the key left of 1, so on a German layout it is Ctrl+Ö. The status bar
+shows the right name for your layout.
+
+## Known limitations
+
+**Platform and backend**
+- Windows only so far: the M1 gate ran there, and the Linux and macOS paths are untested. Claude Code is the only backend.
+
+**Context and cost**
+- By default each session's `claude` also starts the MCP servers from your global Claude Code config. This makes starts slower and uses context. Turn it off per project in Settings.
+- For a turn that is cut off (core killed, Stop), usage shows the tokens reported up to the cut, marked partial, but no cost. Claude Code reports cost only when a turn ends, so the cost totals leave such turns out.
+- Claude Code keeps one transcript folder per worktree under `~\.claude\projects`. The app does not remove them.
+
+**Plugins**
+- Plugins are not sandboxed: an active plugin runs with your user rights, with a minimal environment and inside a job object. Activate only code you have read.
+- An active plugin restarts on code edits without a new approval; only a change to its declared capabilities needs one.
+- Plugins are detected in your checkout only. A plugin an Implementer writes in its worktree is picked up once its changeset is merged.
+
+**Audit loop and import**
+- The audit token limit is checked when a turn ends, so one turn can overshoot it.
+- Checks warn; they never block a merge.
+- An import session stays idle after you apply its results; stop it from the session view.
+- Accepted skills are copied into place; worktrees that already exist do not get them.
+- Skills are edited in your editor or the terminal; there is no in-app SKILL.md editor.
+- Web panels use WebView2, which adds about 370 MB of memory while a panel is open.
+
+**Repository**
+- Implementer sessions need at least one commit in the repository. A freshly initialized repository has to be committed to once by hand; the board says so.
+- `.driver\` is left untracked until you commit it, unless the local-exclude switch is on.
+
+**Window**
+- The folder picker asks the OS for a dialog, which needs the window in the foreground.
+- A remembered window position is used only while it is still on a connected display. Fullscreen is not restored.
+- `driver-shell --help` lists only the everyday options. The development probes are described under Run.

@@ -1,0 +1,189 @@
+//! Backend adapters: one trait in front of every coding agent.
+//!
+//! # Design
+//!
+//! The core talks to a backend through two objects:
+//!
+//! * [`BackendAdapter`]: a factory, one per installed backend. It reports what the
+//!   backend can do ([`BackendInfo`] / capabilities) and starts or resumes a
+//!   [`BackendSession`].
+//! * [`BackendSession`]: one live process (or connection) for one core session. It
+//!   accepts user messages ([`BackendSession::send`]), interrupts the running turn,
+//!   answers in-band permission requests, and shuts down. Everything the backend does
+//!   comes back as a stream of [`AdapterEvent`]s, ending with [`AdapterEvent::Exited`].
+//!
+//! The event stream carries backend-neutral [`EventData`] (assistant text, tool calls
+//! and results, turn ends with usage, rate limits, subagent tasks). The session manager
+//! records them in the event log and derives the session state from them; it never
+//! looks at a backend's wire format.
+//!
+//! ## Compared with ACP and the Codex app-server
+//!
+//! * **ACP** (Agent Client Protocol, JSON-RPC over stdio): `initialize` →
+//!   `session/new` / `session/load` → `session/prompt` (one request per turn; its
+//!   response carries the stop reason) with `session/update` notifications for message
+//!   chunks, tool calls and plans, `session/cancel` to interrupt, and the agent calling
+//!   back `session/request_permission` on the client. This trait maps one to one:
+//!   `start`/`resume` ≈ `session/new`/`session/load`, `send` ≈ `session/prompt`,
+//!   `interrupt` ≈ `session/cancel`, the event stream ≈ `session/update` plus the prompt
+//!   response as [`EventData::TurnEnded`], and `request_permission` becomes
+//!   [`AdapterEvent::PermissionAsked`] answered through
+//!   [`BackendSession::answer_permission`].
+//! * **Codex app-server** (JSON-RPC over stdio, thread/turn model): `thread/start` /
+//!   `thread/resume`, `turn/start`, `turn/interrupt`, item notifications
+//!   (`item/started`, `item/completed`, agent message deltas) and server-initiated
+//!   approval requests for commands and patches. Same mapping: threads are sessions,
+//!   turns end with [`EventData::TurnEnded`], approvals are
+//!   [`AdapterEvent::PermissionAsked`].
+//! * **Claude Code** has no client-side permission callback in its stream-json mode;
+//!   it calls an MCP tool named by `--permission-prompt-tool`. The Claude adapter
+//!   therefore routes permissions *out of band*: the CLI starts `driver-core mcp-bridge`
+//!   as an MCP server, the bridge calls `bridge.permission` on the core's socket, and
+//!   the core's permission broker answers. Its `answer_permission` is never called.
+//!
+//! What the trait deliberately does not model: streaming partial text (the core
+//! records whole messages), per-turn model switching, and backend-specific slash
+//! commands. Permission rules are passed as a compiled agreement; an adapter turns
+//! them into whatever its backend supports (Claude: `--permission-mode`,
+//! `--allowedTools`, `--disallowedTools`, `--settings`), and the core still checks
+//! every request that reaches it.
+
+pub mod claude;
+pub mod fake;
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use driver_proto::methods::BridgePermissionResult;
+use driver_proto::{BackendId, BackendInfo, CompiledAgreement, EventData, ProjectId, SessionId};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::error::{CoreError, CoreResult};
+
+/// How a backend reaches the core for permission prompts.
+#[derive(Clone, Debug)]
+pub struct BridgeSpec {
+    /// `driver-core` executable (started as `driver-core mcp-bridge`).
+    pub exe: PathBuf,
+    /// Socket of this core.
+    pub socket: String,
+    /// Per-session secret the bridge authenticates with (handed over in the
+    /// environment of the bridge process, see `crate::auth`).
+    pub secret: crate::auth::Secret,
+}
+
+/// Everything needed to start (or resume) one backend process.
+#[derive(Clone, Debug)]
+pub struct SessionSpec {
+    pub session_id: SessionId,
+    pub project_id: ProjectId,
+    /// Directory the backend runs in.
+    pub workspace: PathBuf,
+    pub model: Option<String>,
+    pub compiled: CompiledAgreement,
+    /// Extra system-prompt text (workspace and review rules).
+    pub append_system_prompt: Option<String>,
+    pub bridge: BridgeSpec,
+    /// Per-session directory in app data for generated config files.
+    pub session_dir: PathBuf,
+    /// App-data root (protected paths in the backend's own rules).
+    pub app_data: PathBuf,
+    /// Backend session id to resume; `None` starts a new conversation.
+    pub resume: Option<String>,
+    /// Also start the MCP servers from the user's own backend configuration
+    /// (project setting `inherit_user_mcp`).
+    pub inherit_user_mcp: bool,
+}
+
+/// Something a backend did.
+#[derive(Clone, Debug)]
+pub enum AdapterEvent {
+    /// Record in the event log (and derive state from it).
+    Record(EventData),
+    /// The backend asks for permission in-band (ACP / Codex style). Answer with
+    /// [`BackendSession::answer_permission`] and `key`.
+    PermissionAsked {
+        key: String,
+        tool_name: String,
+        input: Value,
+        tool_use_id: Option<String>,
+    },
+    /// Usage of the running turn so far (not recorded). The core keeps the latest one
+    /// and records it as a partial turn if the turn is cut off before its
+    /// [`EventData::TurnEnded`].
+    TurnUsage(driver_proto::Usage),
+    /// A line on the backend's stderr (logged, not recorded).
+    Stderr(String),
+    /// The process ended. Always the last event.
+    Exited {
+        code: Option<i32>,
+        error: Option<String>,
+    },
+}
+
+/// A started backend process.
+pub struct StartedSession {
+    pub handle: Box<dyn BackendSession>,
+    pub events: mpsc::UnboundedReceiver<AdapterEvent>,
+    pub pid: Option<u32>,
+    /// Command line for the `backend_started` event.
+    pub args: Vec<String>,
+}
+
+/// One installed backend.
+#[async_trait]
+pub trait BackendAdapter: Send + Sync {
+    fn id(&self) -> BackendId;
+    /// Name, availability, version and capabilities.
+    fn info(&self) -> BackendInfo;
+    /// Look for the executable and its version (called at startup, and again before a
+    /// session start while the backend is unavailable).
+    async fn probe(&self) {}
+    /// What the user should do while [`BackendInfo::available`] is false.
+    fn unavailable_reason(&self) -> String {
+        format!("{} is not available on this machine", self.info().name)
+    }
+    /// Whether an installed backend can run a session now (for Claude Code: logged in).
+    /// Returns what the user should do when it cannot, `None` when it can or when that
+    /// cannot be told. Called before every session start and resume and by
+    /// `backend.list`; the answer also lands in [`BackendInfo::problem`].
+    async fn check_ready(&self) -> Option<String> {
+        None
+    }
+    /// Start a new conversation.
+    async fn start(&self, spec: SessionSpec) -> CoreResult<StartedSession>;
+    /// Continue the backend conversation `backend_session_id`.
+    async fn resume(
+        &self,
+        mut spec: SessionSpec,
+        backend_session_id: &str,
+    ) -> CoreResult<StartedSession> {
+        spec.resume = Some(backend_session_id.to_string());
+        self.start(spec).await
+    }
+}
+
+/// One live backend process.
+#[async_trait]
+pub trait BackendSession: Send + Sync {
+    /// Send a user message. While a turn runs the backend queues it.
+    async fn send(&self, text: &str) -> CoreResult<()>;
+    /// End the running turn. The process stays alive and resumable.
+    async fn interrupt(&self) -> CoreResult<()>;
+    /// Answer an [`AdapterEvent::PermissionAsked`].
+    async fn answer_permission(
+        &self,
+        key: &str,
+        answer: &BridgePermissionResult,
+    ) -> CoreResult<()> {
+        let _ = (key, answer);
+        Err(CoreError::backend(
+            "this backend routes permissions through the MCP bridge",
+        ))
+    }
+    /// Close the input and give the process `grace` to exit, then kill its tree.
+    async fn shutdown(&self, grace: std::time::Duration);
+    /// Kill the process tree now.
+    fn kill(&self);
+}
