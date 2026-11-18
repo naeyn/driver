@@ -94,6 +94,11 @@ pub struct SessionSpec {
     /// Also start the MCP servers from the user's own backend configuration
     /// (project setting `inherit_user_mcp`).
     pub inherit_user_mcp: bool,
+    /// Let the backend's own classifier decide default asks (`permission_classifier`;
+    /// Claude Code: `--permission-mode auto`). Deny and ask rules stay in force.
+    pub permission_classifier: bool,
+    /// The project's checkout (relative agreement patterns also apply there).
+    pub project_root: PathBuf,
 }
 
 /// Something a backend did.
@@ -129,6 +134,11 @@ pub struct StartedSession {
     pub pid: Option<u32>,
     /// Command line for the `backend_started` event.
     pub args: Vec<String>,
+    /// The process runs with the classifier option (the spec asked for it and the
+    /// agreement could be expressed for it).
+    pub classifier: bool,
+    /// Events to record right after `backend_started` (e.g. `classifier_inactive`).
+    pub notices: Vec<EventData>,
 }
 
 /// One installed backend.

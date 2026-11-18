@@ -73,6 +73,10 @@ pub struct SessionStartExtra {
     /// Default `work`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_scope: Option<ToolScope>,
+    /// Overrides the project's `permission_classifier` for this session. Only Pair and
+    /// Implementer work sessions use it; other sessions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_classifier: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

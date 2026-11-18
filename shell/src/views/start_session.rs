@@ -7,6 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
@@ -39,6 +40,9 @@ pub struct StartSessionForm {
     backend_problem: Option<String>,
     /// "New session" (reverse mode): the prompt is the task, and the session creates its cards.
     reverse: bool,
+    /// Let Claude Code's classifier decide instead of asking (Pair / Implementer only); starts
+    /// at the project setting.
+    classifier: bool,
     /// Enter in the prompt (reverse mode) or the dialog's own OK; the dialog closes on success.
     _subs: Vec<Subscription>,
 }
@@ -47,6 +51,7 @@ impl StartSessionForm {
     fn new(store: Entity<Store>, card: Option<Card>, on_started: Started, reverse: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = store.read(cx).project.as_ref().map(|p| p.settings.clone());
         let preset = settings.as_ref().map_or(Preset::Implementer, |s| s.default_preset);
+        let classifier = settings.as_ref().is_some_and(|s| s.permission_classifier);
         let model_ix = settings.as_ref().and_then(|s| MODELS.iter().position(|m| *m == s.default_model)).unwrap_or(0);
         let backends: Vec<SharedString> = Backend::ALL.iter().map(|b| b.label().into()).collect();
         let backend_ix = settings.as_ref().and_then(|s| Backend::ALL.iter().position(|b| *b == s.default_backend)).unwrap_or(0);
@@ -91,7 +96,7 @@ impl StartSessionForm {
         })
         .detach();
         let backend_problem = store.read(cx).backend_problem.clone();
-        Self { store, card, backend, model, preset, prompt, starting: false, on_started, backend_problem, reverse, _subs: subs }
+        Self { store, card, backend, model, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
     }
 
     /// "New session" (reverse mode): the prompt is required; the session creates its own cards.
@@ -167,6 +172,7 @@ impl StartSessionForm {
             model: MODELS.get(model).unwrap_or(&"default").to_string(),
             extra_prompt: (!extra.is_empty()).then_some(extra),
             create_cards: self.reverse,
+            permission_classifier: classifier_preset(self.preset).then_some(self.classifier),
         };
         // Enter can reach both the prompt's submit and the dialog's OK in one key press: start once.
         self.starting = true;
@@ -265,7 +271,34 @@ impl Render for StartSessionForm {
                         ),
                 ),
             )
+            .when(classifier_preset(self.preset), |d| {
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("start-classifier")
+                                .checked(self.classifier)
+                                .label("Let Claude Code's classifier decide instead of asking")
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.classifier = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Deny rules still apply and review is unchanged; edits still follow the working agreement."),
+                        ),
+                )
+            })
             .when(!self.reverse, |d| d.child(v_flex().gap_1p5().child(section_label("Extra prompt", cx)).child(Textarea::new(&self.prompt).h(px(96.)))))
 
     }
+}
+
+/// Presets that can let Claude Code's classifier decide (the core ignores the option for others).
+fn classifier_preset(p: Preset) -> bool {
+    matches!(p, Preset::Pair | Preset::Implementer)
 }

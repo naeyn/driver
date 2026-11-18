@@ -334,6 +334,7 @@ pub async fn dispatch(
         ReviewApprove => |p| flow::approve(app, p),
         ReviewDiscard => |p| flow::discard(app, p),
         ReviewRequestUpdate => |p| flow::request_update(app, p),
+        ReviewResolveConflicts => |p| flow::resolve_conflicts(app, p),
 
         InboxList => |p: InboxListParams| async move {
             let mut items = Vec::new();
@@ -726,6 +727,9 @@ mod tests {
             "init.status",
             "init.outcome",
             "init.apply",
+            // Sends a prepared message to a session: the user's decision, never an agent's.
+            "review.resolve_conflicts",
+            "review.request_update",
         ] {
             assert!(forbidden(authorize(dir, bridge.clone(), user_only)), "{user_only}");
             assert!(authorize(dir, Role::User, user_only).is_ok());

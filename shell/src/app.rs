@@ -294,7 +294,7 @@ impl Workspace {
                 };
                 window.push_notification(n, cx);
             }
-            StoreEvent::GitRefusal { what, message, refusal } => self.show_refusal(what, message, refusal, window, cx),
+            StoreEvent::GitRefusal { what, message, refusal, changeset } => self.show_refusal(what, message, refusal, changeset.clone(), window, cx),
             // Shown on the welcome view, which offers `git init`.
             StoreEvent::NotAGitRepo => self.go(Route::Welcome, window, cx),
             StoreEvent::SessionDraft { session_id, plugin, panel, text } => self.place_draft(session_id.clone(), plugin, panel.as_deref(), text, window, cx),
@@ -373,9 +373,17 @@ impl Workspace {
         window.push_notification(Notification::info(format!("{from} put a draft in the message field. It is not sent until you send it.")), cx);
     }
 
-    /// A git operation the core refused: what was refused, why, and the paths in the way.
-    fn show_refusal(&mut self, what: &str, message: &str, r: &GitRefusal, window: &mut Window, cx: &mut Context<Self>) {
+    /// A git operation the core refused: what was refused, why, and the paths in the way. A
+    /// changeset that conflicts with the base branch gets "Resolve in session" as the primary
+    /// button.
+    fn show_refusal(&mut self, what: &str, message: &str, r: &GitRefusal, changeset: Option<ChangesetId>, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{what} was refused");
+        let resolve = changeset.filter(|_| r.kind == "conflicts").filter(|id| {
+            let store = self.store.read(cx);
+            store.changeset(id).is_some_and(|cs| cs.session_id.is_some() && !store.resolving.contains(id) && !store.is_resolving(cs))
+        });
+        let base = self.store.read(cx).project.as_ref().map(|p| p.base_branch.clone()).unwrap_or_else(|| "the base branch".into());
+        let weak = cx.entity().downgrade();
         // The core's sentence carries the full worktree path, which the dialog shows on its
         // own line; name it instead so the sentence stays readable.
         let message = match r.worktree.as_deref() {
@@ -444,8 +452,31 @@ impl Workspace {
                         .child(div().text_color(muted).child("In"))
                         .child(div().min_w_0().truncate().font_family(mono.clone()).child(w))
                 }))
-                .children(r.detail.clone().map(|d| code_block(d, cx)));
-            alert.title(title.clone()).description(body).ok_text("Close").centered()
+                .children(r.detail.clone().map(|d| code_block(d, cx)))
+                .when(resolve.is_some(), |d| {
+                    d.child(div().text_xs().text_color(muted).child(format!(
+                        "Resolve in session sends these files to the session: it merges {base} into its branch, resolves the conflicts keeping both sides' intent, runs the checks and ends its turn with a new revision."
+                    )))
+                });
+            let alert = alert.title(title.clone()).description(body).centered();
+            match resolve.clone() {
+                Some(id) => {
+                    let weak = weak.clone();
+                    alert.ok_text("Resolve in session").show_cancel(true).cancel_text("Close").on_ok(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.resolve_in_session(id.clone(), window, cx)).ok();
+                        true
+                    })
+                }
+                None => alert.ok_text("Close"),
+            }
+        });
+    }
+
+    /// "Resolve in session" from a refusal dialog: lands in the session once the core took it.
+    fn resolve_in_session(&mut self, changeset: ChangesetId, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.route.clone();
+        crate::store::resolve_in_session(&self.store, changeset, window, cx, move |this, session, window, cx| {
+            this.handle_nav(Nav::GoFrom { from, to: Route::Session(session) }, window, cx)
         });
     }
 
@@ -492,14 +523,14 @@ impl Workspace {
                     code: 1033,
                     message: "The branch conflicts with main in 3 file(s); nothing was merged.".into(),
                     refusal: Some(GitRefusal {
-                        kind: "merge_conflicts".into(),
+                        kind: "conflicts".into(),
                         message: "The branch conflicts with main in 3 file(s); nothing was merged.".into(),
                         paths: vec!["crates/driver-core/src/session.rs".into(), "crates/driver-core/src/rpc.rs".into(), "docs/RPC.md".into()],
                         worktree: Some(r"C:\Users\nikla\AppData\Local\agentic-driver\worktrees\cs-5".into()),
                         detail: None,
                     }),
                 });
-                self.store.update(cx, |s, cx| s.report("Approve & merge", &e, cx));
+                self.store.update(cx, |s, cx| s.report_for("Approve & merge", &e, Some("cs-5".into()), cx));
             }
             _ => {}
         }

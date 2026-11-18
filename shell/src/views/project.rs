@@ -684,6 +684,25 @@ impl Render for SettingsView {
                                 "On: sessions can use them, but each one starts slower and their tools take up context. Off: only Agentic Driver's own server (--strict-mcp-config). Applies to sessions started from now on.",
                             )),
                         cx,
+                    ))
+                    .child(Self::row(
+                        "Permission asks",
+                        Some("Pair and Implementer sessions.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                Switch::new("settings-classifier")
+                                    .checked(s.permission_classifier)
+                                    .label("Let Claude Code's classifier decide instead of asking")
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, move |s| s.permission_classifier = on);
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "Deny rules still apply and review is unchanged; edits still follow the working agreement. Can be changed per session in Start session.",
+                            )),
+                        cx,
                     )),
             )
             .child(

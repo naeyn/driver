@@ -106,6 +106,12 @@ pub fn mergeable_pill(m: Mergeable, cx: &App) -> Div {
     }
 }
 
+/// [`mergeable_pill`], or "Resolving…" while the changeset's session brings it up to date
+/// ("Resolve in session").
+pub fn merge_pill(m: Mergeable, resolving: bool, cx: &App) -> Div {
+    if resolving { pill("Resolving…", cx.theme().blue, cx) } else { mergeable_pill(m, cx) }
+}
+
 pub fn check_color(s: CheckStatus, cx: &App) -> Hsla {
     let t = cx.theme();
     match s {

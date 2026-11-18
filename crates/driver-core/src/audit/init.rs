@@ -339,6 +339,7 @@ pub async fn start(app: &Arc<App>, params: InitStartParams) -> CoreResult<Sessio
         SessionStartExtra {
             cards: None,
             tool_scope: Some(ToolScope::Init),
+            permission_classifier: None,
         },
         StartOpts {
             title: Some("Init: project history".to_string()),

@@ -178,6 +178,11 @@ pub struct Session {
     /// `audit.continue` (or `session.stop`); messages are refused meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_gate: Option<TokenGateStatus>,
+    /// The session was started with the classifier option (`permission_classifier`):
+    /// the backend's classifier decides default asks. Whether a running process
+    /// actually uses it shows in `classifier_inactive` events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_classifier: bool,
 }
 
 /// Brief shown on Take over, assembled from recorded data without a model call.

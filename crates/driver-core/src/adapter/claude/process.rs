@@ -187,7 +187,7 @@ pub async fn spawn(
                     Some(if t.is_empty() {
                         format!("exited with {s}")
                     } else {
-                        t.join("\n")
+                        explain_exit(t.join("\n"))
                     })
                 };
                 (code, error)
@@ -209,7 +209,22 @@ pub async fn spawn(
         events: ev_rx,
         pid,
         args,
+        classifier: false,
+        notices: Vec::new(),
     })
+}
+
+/// The stderr tail of a failed CLI, with a plain explanation in front for failures the
+/// user can fix. CLI 2.1.302 rejects an unknown mode with
+/// `Error: option '--permission-mode <mode>' argument 'x' is invalid. Allowed choices are …`.
+pub fn explain_exit(stderr: String) -> String {
+    let l = stderr.to_lowercase();
+    if l.contains("--permission-mode") && l.contains("'auto' is invalid") {
+        return format!(
+            "This Claude Code version does not offer auto mode, which the classifier option needs. Update Claude Code, or turn the option off for this session or in the project settings.\n{stderr}"
+        );
+    }
+    stderr
 }
 
 impl ClaudeProcess {

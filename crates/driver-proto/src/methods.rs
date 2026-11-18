@@ -224,6 +224,11 @@ methods! {
     ReviewDiscard = "review.discard" (ReviewDiscardParams) -> Changeset;
     /// Resume the changeset's session and ask it to rebase onto the base branch.
     ReviewRequestUpdate = "review.request_update" (ReviewRequestUpdateParams) -> Session;
+    /// For a changeset that no longer merges cleanly: re-test it, then resume its
+    /// session (as `session.resume` with a message) asking it to merge the base branch
+    /// in, resolve the conflicting files keeping both sides' intent, run the project's
+    /// checks or tests and end its turn, so a new revision lands in review.
+    ReviewResolveConflicts = "review.resolve_conflicts" (ReviewResolveConflictsParams) -> Session;
 
     InboxList = "inbox.list" (InboxListParams) -> InboxListResult;
     InboxResolve = "inbox.resolve" (InboxResolveParams) -> InboxItem;
@@ -774,6 +779,14 @@ pub struct ReviewDiscardParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReviewRequestUpdateParams {
     pub changeset_id: ChangesetId,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewResolveConflictsParams {
+    pub changeset_id: ChangesetId,
+    /// Appended to the prepared message as a note from the user.
     #[serde(default)]
     pub note: Option<String>,
 }

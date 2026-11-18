@@ -497,6 +497,7 @@ impl Inner {
             tool_scope: scope,
             reverse: false,
             token_gate: Some(audit::TokenGateStatus { used_tokens: 0, limit_tokens: limit, pause: false }),
+            permission_classifier: false,
         };
         self.state.lock().sessions.push(session.clone());
         self.emit(CoreEvent::SessionUpserted(session.clone()));
@@ -981,6 +982,10 @@ impl CoreClient for MockCore {
             root
         };
         let reverse = request.create_cards && card.is_none();
+        // Like the core: only Pair and Implementer sessions use the classifier option.
+        let project_classifier = inner.state.lock().project.as_ref().is_some_and(|p| p.settings.permission_classifier);
+        let permission_classifier = request.permission_classifier.unwrap_or(project_classifier)
+            && matches!(request.preset, Preset::Pair | Preset::Implementer);
         let title = match (&card, reverse) {
             (Some(c), _) => c.title.clone(),
             (None, true) => request.extra_prompt.as_deref().and_then(|p| p.lines().next()).map(|l| l.chars().take(60).collect()).unwrap_or_else(|| "New session".into()),
@@ -1006,6 +1011,7 @@ impl CoreClient for MockCore {
             tool_scope: ToolScope::Work,
             reverse,
             token_gate: None,
+            permission_classifier,
         };
         inner.state.lock().sessions.push(session.clone());
         inner.emit(CoreEvent::SessionUpserted(session));
@@ -1241,10 +1247,12 @@ impl CoreClient for MockCore {
             return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));
         };
         if matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts) {
+            // As the core refuses it: `MergeConflicts` with the files.
+            let message = format!("{} conflicts with main in {} file(s); nothing was merged.", cs.branch, cs.conflicts.len());
             return ready(Err(CoreError {
-                code: 1030,
-                message: format!("{} no longer merges cleanly; resume to rebase first", cs.branch),
-                refusal: None,
+                code: 1033,
+                message: message.clone(),
+                refusal: Some(GitRefusal { kind: "conflicts".into(), message, paths: cs.conflicts.clone(), worktree: None, detail: None }),
             }
             .into()));
         }
@@ -1286,51 +1294,79 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn resume_to_rebase(&self, changeset: ChangesetId) -> CoreResult<()> {
+    fn resolve_conflicts(&self, changeset: ChangesetId, note: Option<String>) -> CoreResult<SessionId> {
         let inner = self.inner.clone();
         let Some(mut cs) = inner.state.lock().changesets.iter().find(|c| c.id == changeset).cloned() else {
             return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));
         };
-        cs.mergeable = Mergeable::Unknown;
-        for check in &mut cs.checks {
-            check.status = CheckStatus::Running;
-            check.summary = "running after rebase".into();
+        if !matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts) {
+            return ready(Err(CoreError { code: 1020, message: format!("{} merges cleanly into main now; there is nothing to resolve", cs.branch), refusal: None }.into()));
         }
-        let set = |inner: &Inner, cs: &Changeset| {
-            if let Some(slot) = inner.state.lock().changesets.iter_mut().find(|c| c.id == cs.id) {
-                *slot = cs.clone();
-            }
-            inner.emit(CoreEvent::ChangesetUpserted(cs.clone()));
+        let Some(session) = cs.session_id.clone() else {
+            return ready(Err(CoreError { code: 1020, message: format!("{} has no session; merge main into it by hand or discard it", cs.branch), refusal: None }.into()));
         };
-        set(&inner, &cs);
-        let session = cs.session_id.clone().unwrap_or_default();
+        // The prepared message, worded like the core's (`flow::resolve_conflicts_message`).
+        let mut text = format!("`main` has moved on since your branch `{}` was cut, and your changes no longer merge cleanly into it.", cs.branch);
+        if cs.conflicts.is_empty() {
+            text.push_str(" Git did not name the conflicting files.\n");
+        } else {
+            text.push_str(" Conflicting files:\n");
+            for p in &cs.conflicts {
+                text.push_str(&format!("- `{p}`\n"));
+            }
+        }
+        text.push_str("\nBring your branch up to date with `main`: in your worktree, run `git merge main`, resolve every conflict so that the intent of both sides is kept (your change and the change already on `main`), remove the conflict markers, then `git add` the files and commit the merge (`git commit --no-edit`). If the project has checks or tests, run them and fix what fails. Then end your turn: the updated branch goes back to review as a new revision.");
+        if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
+            text.push_str(&format!("\n\nNote from the user: {n}"));
+        }
+        let id = inner.next_id("u");
         inner.update_session(&session, |s| s.state = SessionState::Running);
-        inner.push_transcript(&session, TranscriptEvent::System { text: "Resumed to rebase onto main and rerun checks".into() });
+        inner.push_transcript(&session, TranscriptEvent::UserMessage { id, text });
+        // The needs-update notice is answered.
+        let notices: Vec<InboxId> = inner
+            .state
+            .lock()
+            .inbox
+            .iter()
+            .filter(|i| matches!(&i.kind, InboxKind::Notice(n) if n.needs_update && n.changeset_id.as_deref() == Some(cs.id.as_str())))
+            .map(|i| i.id.clone())
+            .collect();
+        for n in notices {
+            inner.remove_inbox(&n);
+        }
         let live = inner.options.live;
-        let mut finish = move || {
+        let finish_session = session.clone();
+        let finish = move || {
             if live {
                 thread::sleep(Duration::from_millis(2500));
             }
+            let session = finish_session;
+            let reply = inner.next_id("a");
+            inner.push_transcript(&session, TranscriptEvent::AssistantText { id: reply, parent: None, delta: "Merged main into the branch, kept both sides of each conflict, ran the tests (all pass) and committed the merge.".into() });
             cs.mergeable = Mergeable::Clean;
+            cs.conflicts.clear();
             for check in &mut cs.checks {
                 check.status = CheckStatus::Passed;
-                check.summary = "passed after rebase".into();
+                check.summary = "passed after the update".into();
             }
-            // The rebase rewrote the branch: the diff changed.
+            // The merge commit changed the branch: the diff changed.
             cs.revision += 1;
             if let Some(d) = inner.state.lock().diffs.get_mut(&cs.id) {
                 *d = fixtures::rebased(d);
             }
-            set(&inner, &cs);
+            if let Some(slot) = inner.state.lock().changesets.iter_mut().find(|c| c.id == cs.id) {
+                *slot = cs.clone();
+            }
+            inner.emit(CoreEvent::ChangesetUpserted(cs.clone()));
             inner.update_session(&session, |s| s.state = SessionState::InReview);
-            inner.notice(NoticeLevel::Success, format!("{} rebased; checks pass", cs.branch));
+            inner.notice(NoticeLevel::Success, format!("{} is up to date with main; revision {} is in review", cs.branch, cs.revision));
         };
         if live {
             thread::spawn(finish);
         } else {
             finish();
         }
-        ready(Ok(()))
+        ready(Ok(session))
     }
 
     fn answer_permission(&self, item: InboxId, decision: PermissionDecision, message: Option<String>) -> CoreResult<()> {
@@ -1433,6 +1469,7 @@ impl CoreClient for MockCore {
                     deletions: del,
                     checks: vec![CheckResult { name: "cargo test".into(), status: CheckStatus::NotRun, summary: "not run".into() }],
                     mergeable: Mergeable::Unknown,
+                    conflicts: Vec::new(),
                     created: "recovered".into(),
                     revision: 1,
                     changes_requested: false,
@@ -2469,8 +2506,21 @@ mod tests {
     fn merge_blocked_when_needs_update() {
         let core = core();
         open(&core);
-        assert!(smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None)).is_err());
-        smol::block_on(core.resume_to_rebase("cs-5".into())).unwrap();
+        let refused = smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None)).unwrap_err();
+        let refusal = refused.downcast_ref::<CoreError>().and_then(|e| e.refusal.clone()).unwrap();
+        assert_eq!(refusal.kind, "conflicts");
+        assert_eq!(refusal.paths.len(), 2);
+        let session = smol::block_on(core.resolve_conflicts("cs-5".into(), None)).unwrap();
+        assert_eq!(session, "s-5");
+        {
+            let st = core.inner.state.lock();
+            let cs = st.changesets.iter().find(|c| c.id == "cs-5").unwrap();
+            assert_eq!(cs.mergeable, Mergeable::Clean);
+            assert!(cs.conflicts.is_empty());
+            assert_eq!(cs.revision, 4);
+        }
+        // Nothing left to resolve.
+        assert!(smol::block_on(core.resolve_conflicts("cs-5".into(), None)).is_err());
         smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None)).unwrap();
         let st = core.inner.state.lock();
         assert!(!st.changesets.iter().any(|c| c.id == "cs-5"));

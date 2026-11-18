@@ -1102,10 +1102,16 @@ impl CoreClient for RealCore {
                 prompt: request.extra_prompt.filter(|p| !p.trim().is_empty()),
                 review_changeset: None,
             };
-            let s = if request.create_cards && params.card_id.is_none() {
-                // Reverse mode rides along in the params object (gateway::SessionStartExtra).
+            let reverse = request.create_cards && params.card_id.is_none();
+            let s = if reverse || request.permission_classifier.is_some() {
+                // Reverse mode and the classifier choice ride along in the params object
+                // (gateway::SessionStartExtra).
                 let mut v = serde_json::to_value(&params)?;
-                let extra = p::gateway::SessionStartExtra { cards: Some(p::gateway::CardsMode::Create), tool_scope: None };
+                let extra = p::gateway::SessionStartExtra {
+                    cards: reverse.then_some(p::gateway::CardsMode::Create),
+                    tool_scope: None,
+                    permission_classifier: request.permission_classifier,
+                };
                 if let (Some(obj), Value::Object(more)) = (v.as_object_mut(), serde_json::to_value(&extra)?) {
                     obj.extend(more);
                 }
@@ -1264,14 +1270,18 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn resume_to_rebase(&self, changeset: ChangesetId) -> CoreResult<()> {
+    fn resolve_conflicts(&self, changeset: ChangesetId, note: Option<String>) -> CoreResult<SessionId> {
         let inner = self.inner.clone();
         async move {
             let s = inner
-                .call::<m::ReviewRequestUpdate>(m::ReviewRequestUpdateParams { changeset_id: changeset.into(), note: None })
+                .call::<m::ReviewResolveConflicts>(m::ReviewResolveConflictsParams {
+                    changeset_id: changeset.into(),
+                    note: note.filter(|n| !n.trim().is_empty()),
+                })
                 .await?;
+            let id = s.id.0.clone();
             inner.upsert_session(s);
-            Ok(())
+            Ok(id)
         }
         .boxed()
     }

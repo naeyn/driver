@@ -75,9 +75,16 @@ pub struct Changeset {
     pub stats: DiffStats,
     pub mergeable: Mergeability,
     /// The base branch moved and the changeset no longer merges cleanly; the session
-    /// should rebase (`review.request_update`).
+    /// should bring its branch up to date (`review.resolve_conflicts`,
+    /// `review.request_update`).
     #[serde(default)]
     pub needs_update: bool,
+    /// Files that conflicted with `base_branch` at the last merge test, repository
+    /// relative with `/` separators. Empty when it merges cleanly, when it was never
+    /// tested, or when git could not name them. `review.resolve_conflicts` lists them
+    /// to the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
     /// Starts at 1 and only grows. Bumped whenever the branch tip (and so the
     /// `review.diff` result) changes: an agent turn that changed files, a user edit
     /// (`review.edit`, `review.edit_lines`), an update onto the moved base branch; also

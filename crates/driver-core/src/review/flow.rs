@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use driver_proto::methods::{
     ReviewApproveParams, ReviewCommentParams, ReviewDiscardParams, ReviewEditLinesParams,
-    ReviewEditParams, ReviewRequestUpdateParams,
+    ReviewEditParams, ReviewRequestUpdateParams, ReviewResolveConflictsParams,
 };
 use driver_proto::notifications::ChangesetUpdated;
 use driver_proto::{
@@ -271,6 +271,7 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
             cs.stats = bd.diff.stats;
             cs.mergeable = mc.mergeable;
             cs.needs_update = mc.mergeable == Mergeability::Conflicts;
+            cs.conflicts = mc.conflicts;
             save(app, &p, &mut cs)?;
             cs
         }
@@ -301,6 +302,7 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
                 stats: bd.diff.stats,
                 mergeable: mc.mergeable,
                 needs_update: mc.mergeable == Mergeability::Conflicts,
+                conflicts: mc.conflicts,
                 revision: 1,
                 reviews: Vec::new(),
                 merged_commit: None,
@@ -390,6 +392,7 @@ pub async fn open_leftover(
         stats: bd.diff.stats,
         mergeable: mc.mergeable,
         needs_update: mc.mergeable == Mergeability::Conflicts,
+        conflicts: mc.conflicts,
         revision: 1,
         reviews: Vec::new(),
         merged_commit: None,
@@ -728,6 +731,7 @@ async fn user_edit(
     cs.stats = bd.diff.stats;
     cs.mergeable = mc.mergeable;
     cs.needs_update = mc.mergeable == Mergeability::Conflicts;
+    cs.conflicts = mc.conflicts;
     save(app, &p, &mut cs)?;
     if changed {
         app.record(
@@ -812,6 +816,7 @@ pub async fn approve(app: &Arc<App>, params: ReviewApproveParams) -> CoreResult<
     cs.merged_commit = Some(merged.new_tip.clone());
     cs.worktree = None;
     cs.needs_update = false;
+    cs.conflicts.clear();
     cs.mergeable = Mergeability::Clean;
     save(app, &p, &mut cs)?;
     tracing::info!(
@@ -846,17 +851,23 @@ pub async fn retest(app: &Arc<App>, p: &Arc<ProjectCtx>, base: &str, except: Opt
             }
         };
         let needs = mc.mergeable == Mergeability::Conflicts;
-        if cs.mergeable == mc.mergeable && cs.needs_update == needs {
+        if cs.mergeable == mc.mergeable && cs.needs_update == needs && cs.conflicts == mc.conflicts {
             continue;
         }
+        let newly = needs && !cs.needs_update;
         cs.mergeable = mc.mergeable;
         cs.needs_update = needs;
+        cs.conflicts = mc.conflicts.clone();
         if let Err(e) = save(app, p, &mut cs) {
             tracing::warn!("cannot save {}: {e}", cs.id);
             continue;
         }
         let cid = cs.id.clone();
         if needs {
+            if !newly {
+                // Still conflicting, now in other files: the open item stays.
+                continue;
+            }
             let mut item = inbox::new_item(
                 p,
                 InboxKind::NeedsUpdate,
@@ -928,6 +939,7 @@ pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<
     cs.expires = Some(util::days_from_now((RETENTION.as_secs() / 86_400) as i64));
     cs.worktree = None;
     cs.needs_update = false;
+    cs.conflicts.clear();
     save(app, &p, &mut cs)?;
     tracing::info!(
         changeset = %cs.id,
@@ -985,4 +997,134 @@ pub async fn request_update(
         "update requested",
     );
     Ok(out)
+}
+
+/// The message `review.resolve_conflicts` sends: the base branch, the files that
+/// conflict, what to do, and how the turn should end.
+pub fn resolve_conflicts_message(cs: &Changeset, note: Option<&str>) -> String {
+    let base = &cs.base_branch;
+    let mut m = format!(
+        "`{base}` has moved on since your branch `{branch}` was cut, and your changes no longer merge cleanly into it.",
+        branch = cs.branch,
+    );
+    if cs.conflicts.is_empty() {
+        m.push_str(" Git did not name the conflicting files.\n");
+    } else {
+        m.push_str(" Conflicting files:\n");
+        for p in &cs.conflicts {
+            m.push_str(&format!("- `{p}`\n"));
+        }
+    }
+    m.push_str(&format!(
+        "\nBring your branch up to date with `{base}`: in your worktree, run `git merge {base}`, \
+         resolve every conflict so that the intent of both sides is kept (your change and the \
+         change already on `{base}`), remove the conflict markers, then `git add` the files and \
+         commit the merge (`git commit --no-edit`). If the project has checks or tests, run them \
+         and fix what fails. Then end your turn: the updated branch goes back to review as a new \
+         revision."
+    ));
+    if let Some(n) = note.map(str::trim).filter(|n| !n.is_empty()) {
+        m.push_str(&format!("\n\nNote from the user: {n}"));
+    }
+    m
+}
+
+/// `review.resolve_conflicts`: send a changeset that no longer merges cleanly back to
+/// its session. Re-tests it first, so the message names the files that conflict now;
+/// then resumes the session the way `session.resume` with a message does (starting
+/// its process again when it is not running).
+pub async fn resolve_conflicts(
+    app: &Arc<App>,
+    params: ReviewResolveConflictsParams,
+) -> CoreResult<Session> {
+    let (p, cs) = find(app, &params.changeset_id)?;
+    open_or_fail(&cs)?;
+    let s = session_of(app, &cs).ok_or_else(|| {
+        CoreError::invalid_state(
+            "the changeset has no session to resolve its conflicts; merge the base branch into its branch by hand or discard it",
+        )
+    })?;
+    if s.snapshot().state == SessionState::TakenOver {
+        return Err(CoreError::invalid_state(
+            "you have taken over this session; hand it back first",
+        ));
+    }
+    not_busy(&Some(s.clone()))?;
+    let cs = {
+        let _g = p.op_lock.lock().await;
+        let mut cs = get(&p, &cs.id)?;
+        open_or_fail(&cs)?;
+        let git = p.git.clone();
+        let (branch, base) = (cs.branch.clone(), cs.base_branch.clone());
+        let mc = blocking(move || git.check_mergeable(&branch, &base)).await?;
+        let needs = mc.mergeable == Mergeability::Conflicts;
+        if cs.mergeable != mc.mergeable || cs.needs_update != needs || cs.conflicts != mc.conflicts
+        {
+            cs.mergeable = mc.mergeable;
+            cs.needs_update = needs;
+            cs.conflicts = mc.conflicts;
+            save(app, &p, &mut cs)?;
+        }
+        cs
+    };
+    let cid = cs.id.clone();
+    if !cs.needs_update {
+        inbox::resolve_where(app, &p, "merges cleanly again", |i| {
+            i.kind == InboxKind::NeedsUpdate && i.changeset_id.as_ref() == Some(&cid)
+        });
+        return Err(CoreError::invalid_state(format!(
+            "{} merges cleanly into {} now; there is nothing to resolve",
+            cs.branch, cs.base_branch
+        )));
+    }
+    let msg = resolve_conflicts_message(&cs, params.note.as_deref());
+    let out = sessions::resume_with(app, &s, &msg, MessageOrigin::UpdateRequest).await?;
+    tracing::info!(
+        changeset = %cs.id,
+        session = %s.id,
+        conflicts = cs.conflicts.len(),
+        "sent back to its session to resolve conflicts"
+    );
+    inbox::resolve_where(app, &p, "sent to the session to resolve", |i| {
+        i.kind == InboxKind::NeedsUpdate && i.changeset_id.as_ref() == Some(&cid)
+    });
+    app.move_card_quiet(
+        &p,
+        cs.card_id.as_ref(),
+        CardState::InProgress,
+        "resolving conflicts",
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conflicting(paths: &[&str]) -> Changeset {
+        serde_json::from_value(serde_json::json!({
+            "id": "cs-1", "project_id": "p-1", "title": "t", "backend": "claude",
+            "state": "queued", "branch": "driver/s-1", "base_branch": "main",
+            "base_commit": "a", "head_commit": "b",
+            "stats": {"files": 1, "additions": 1, "deletions": 0},
+            "mergeable": "conflicts", "needs_update": true, "conflicts": paths,
+            "revision": 1, "created": "2026-11-18T00:00:00Z", "updated": "2026-11-18T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_message_names_base_files_and_steps() {
+        let m = resolve_conflicts_message(&conflicting(&["src/a.rs", "docs/b.md"]), Some("  keep the new API  "));
+        assert!(m.starts_with("`main` has moved on since your branch `driver/s-1` was cut"), "{m}");
+        assert!(m.contains("- `src/a.rs`\n- `docs/b.md`\n"), "{m}");
+        assert!(m.contains("`git merge main`"), "{m}");
+        assert!(m.contains("intent of both sides"), "{m}");
+        assert!(m.contains("checks or tests"), "{m}");
+        assert!(m.contains("end your turn"), "{m}");
+        assert!(m.ends_with("Note from the user: keep the new API"), "{m}");
+        let m = resolve_conflicts_message(&conflicting(&[]), Some(" "));
+        assert!(m.contains("Git did not name the conflicting files."), "{m}");
+        assert!(!m.contains("Note from the user"), "{m}");
+    }
 }

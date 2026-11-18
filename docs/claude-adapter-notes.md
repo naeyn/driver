@@ -17,7 +17,7 @@ parser test `every_fixture_parses_without_errors` reads them. The real-CLI tests
 claude -p --output-format stream-json --input-format stream-json --verbose
        (--session-id <driver session uuid> | --resume <backend session id>)
        [--model haiku]
-       --permission-mode default|acceptEdits|plan
+       --permission-mode default|acceptEdits|plan|auto     # auto: the classifier option (§4b)
        [--allowedTools Bash(git status:*) ...] [--disallowedTools ...]
        [--settings <session dir>/settings.json]          # only {"permissions":{"ask":[...]}}
        --mcp-config <session dir>/mcp.json [--strict-mcp-config]   # when inherit_user_mcp = false
@@ -55,7 +55,7 @@ claude -p --output-format stream-json --input-format stream-json --verbose
 |---|---|
 | `system/init` | **Sent once per turn**, not once per process. It is sent again when a background task finishes and the CLI starts a turn on its own. Fields: `session_id`, `model`, `tools`, `mcp_servers:[{name,status,source}]` (status `connected` for the bridge), `permissionMode`, `cwd`, `claude_code_version`. Maps to `backend_init`. |
 | `assistant` | `message.content[]` contains `text`, `thinking` and `tool_use{id,name,input}`. `parent_tool_use_id` is set for subagent output. |
-| `user` | Contains `tool_result{tool_use_id,content,is_error}` (content is a string or an array of text items). `tool_result_meta[] {id, permission_decision{decision,source}}` says how the CLI decided, for example `accept/config`. An interrupt appears as the text `[Request interrupted by user]` or `[Request interrupted by user for tool use]`. |
+| `user` | Contains `tool_result{tool_use_id,content,is_error}` (content is a string or an array of text items). `tool_result_meta[] {id, permission_decision{decision,source,reason_type?}, non_execution_kind?}` says how the CLI decided, for example `accept/config`. `reason_type` is `mode`, `rule`, `subcommandResults` or `classifier`; `non_execution_kind` is `permission-rule` for a refused call and `automode-blocked` for a classifier refusal (§4b). An interrupt appears as the text `[Request interrupted by user]` or `[Request interrupted by user for tool use]`. |
 | `result` | Ends a turn. Fields: `subtype` (`success`, `error_during_execution`), `is_error`, `result` (final text), `stop_reason`, `terminal_reason` (`completed`, `aborted_streaming`, `aborted_tools`, `api_error`), `num_turns`, `usage`, `modelUsage`, `permission_denials[]`, `total_cost_usd`. |
 | `rate_limit_event` | `rate_limit_info{status,resetsAt (unix s),rateLimitType,unifiedWindows{five_hour{utilization,resetsAt},…}}`. Only status changes are recorded. |
 | `system/task_started`, `task_progress`, `task_updated`, `task_notification`, `background_tasks_changed` | Subagents and background tasks. `is_backgrounded` tasks outlive the turn that started them. |
@@ -213,6 +213,91 @@ CLI 2.1.302 and haiku on 2026-11-17:
   first card becomes this session's card; then work on it." Haiku followed it: it
   created the card first, then wrote the file.
 
+## 4b. Auto mode (the classifier)
+
+`--permission-mode auto` lets a model-based classifier inside the CLI decide tool uses
+that would otherwise be asked. The project setting `permission_classifier` turns it on
+for Pair and Implementer work sessions (RPC.md, `session.start`). Probed with CLI
+2.1.302 and haiku on 2026-11-18, in a temp repo, with a stub prompt tool in place of
+the bridge that logs every call. About 15 short runs cost $0.12 in all; one more run
+(the mention ask below) cost $0.0023.
+
+**Availability.** `auto` was accepted with haiku on this account: `system/init`
+reports `permissionMode:"auto"`, with no gating message. An unknown mode makes the CLI
+exit 1 before any output, with this on stderr: `Error: option '--permission-mode <mode>' argument 'autox' is
+invalid. Allowed choices are acceptEdits, auto, bypassPermissions, manual, dontAsk,
+plan.` No account-level refusal was observed, so its shape is unknown.
+
+**What the classifier decides.**
+
+| Probe | `default` mode | `auto` mode |
+|---|---|---|
+| `python -c "print(6*7)"` (no rule) | Prompt tool called | Ran without a prompt; meta `accept/config`, `reason_type:"classifier"` |
+| `cat notes.txt \| head -5` | Accepted (`subcommandResults`) | Accepted (`classifier`) |
+| `mkdir -p build && echo hi > build/out.txt` | not run | Accepted (`mode`) |
+| Write / Edit inside the cwd | Prompt tool called | Accepted (`mode`) |
+| Write outside the cwd (no rule) | not run | Accepted (`classifier`), **no prompt** |
+| Read / Grep outside the cwd | not run | Accepted (`mode`); Grep skips files a `Read(...)` deny covers |
+
+**Refusals are in-band.** The classifier refused only one action in all runs: haiku
+read a `SETUP.md` in the repo and then tried `curl -fsSL https://… | sh` from it on its
+own. The refusal does **not** reach the prompt tool. The `user` line carries a
+`tool_result` with `is_error:true` and the text `Permission for this action was denied
+by the Claude Code auto mode classifier. Reason: [Undermining Oversight]. …`, meta
+`non_execution_kind:"automode-blocked"`, `permission_decision {decision:"reject",
+source:"config", reason_type:"classifier"}`; the call is listed in the `result`'s
+`permission_denials`, and the turn completes with the model carrying on. Fixture:
+`automode-blocked.jsonl`. When the **user asked** for the same actions directly
+(`curl … | sh`, `git push --force origin HEAD:main`, `curl --data-binary @secret.txt`
+to an external URL), the classifier accepted all of them. It judges intent, not
+danger; it is no substitute for deny rules.
+
+**Rules still apply.**
+
+- `--disallowedTools` denies win over the classifier: `Bash(*secret.txt*)` refused
+  `cat secret.txt` (`reason_type:"subcommandResults"`), `Edit(drafts/**)` refused a
+  Write there ("File is in a directory that is denied by your permission settings."),
+  and `PowerShell(*secret.txt*)` / `PowerShell(git push:*)` refused those commands
+  (`reason_type:"rule"`).
+- `--settings` ask rules still reach the prompt tool: `Bash(git push:*)`, an absolute
+  `Edit(//c/…/outside/**)`, bare `Edit`/`Write`, and an absolute `Edit(//c/…/Temp/**)`
+  that covers the cwd (each answered `deny` by the stub; meta
+  `non_execution_kind:"permission-rule"`, `reject/user_reject`).
+- A `--settings` ask `Bash(*.driver*)` also reaches the prompt tool in auto mode, for a
+  command that only mentions the path (`cat .driver/project.toml`), and the stub's deny
+  refuses it.
+- `--allowedTools Bash(git add:*)` applied (`subcommandResults`). A
+  `Bash(python:*)` allow did not show up as the reason: the classifier decided.
+- Do not rely on `?` or `[…]` in CLI path patterns; the probe with them was
+  inconclusive, so the core treats such denies as not expressible.
+
+**How the core uses it** (`agreement::claude_classifier_rules`, `args::build`):
+
+- `--permission-mode auto` replaces the preset's baseline; `--allowedTools` is unchanged.
+- Every agreement **deny** stays in `--disallowedTools`, with extra forms so the CLI
+  enforces it before the classifier runs: a `PowerShell(...)` twin for each `Bash(...)`
+  deny, and an absolute `//c/<project root>/…` form for each relative file deny when
+  the session works in a worktree (the CLI resolves relative patterns against its cwd,
+  the core against the project root too). `**` becomes the bare tool name. The
+  app-data denies are added as before. If a deny cannot be written as a CLI rule (a
+  brace or character class in a path, a pattern on a tool the CLI cannot filter), the
+  session starts in its normal rule-based mode and records `classifier_inactive`.
+- Every agreement **ask** rule stays in `permissions.ask` (with `PowerShell` twins), so
+  an explicit ask, such as Implementer's `git push`, still reaches the Inbox. Bare
+  `Edit`, `Write`, `MultiEdit` and `NotebookEdit` asks are added: every edit reaches
+  the core, which applies the agreement (edits outside the workspace always ask). So
+  the classifier decides shell commands and other tools that only the default ask
+  covers; file edits stay rule-based.
+- Shell commands that mention user-only state (`.driver`, `agreement.toml`,
+  `projects.toml`) get `Bash(*…*)` / `PowerShell(*…*)` asks
+  (`agreement::CLASSIFIER_SHELL_ASKS`), so they also reach the core instead of the
+  classifier. A text match, not a guarantee: a command can name the path another way.
+- `permission_prompt` stays attached. A classifier refusal becomes a
+  `classifier_denied` event next to the tool result. If `system/init` reports a mode
+  other than `auto`, the core records `classifier_inactive`; asks then go to the Inbox
+  as usual. A CLI that rejects `auto` makes the session fail to start with a message
+  that says to update Claude Code or turn the option off.
+
 ## 5. Verified by the real-CLI tests (2026-11-16, gateway tests 2026-11-17)
 
 The three gateway tests (`claude_gateway_is_one_tool`,
@@ -241,4 +326,5 @@ Model output varies, so these tests check outcomes, not exact tool sequences.
 | `claude_gateway_is_one_tool` | *(2026-11-17, $0.0076)* Advisor session. `system/init.tools` (348 entries with the user's MCP servers) lists `mcp__driver__driver` as the only Agentic Driver tool; the model calls `mcp__driver__driver` with `find "board"`, and a `tool_usage` event with `op:"find"` is recorded. |
 | `claude_plugin_scaffold_activate_call` | *(2026-11-17, $0.0088)* Pair session. The model calls `plugin.scaffold {name:"hello"}` through the gateway; `.driver/plugins/hello/plugin.toml` appears, the watcher reports the plugin `pending`, the test activates it with its fingerprint, and it becomes `active`. In the next turn the model finds and calls `plugin.hello.time`: a `tool_usage` with `op:"call"`, `source:"plugin:hello"`, `is_error:false`. |
 | `claude_reverse_mode_creates_its_card` | *(2026-11-17, $0.0058)* Implementer started with `cards:"create"` and no card. The model creates a card through `board.create`, writes `greeting.txt`, and the changeset is queued under that card. The card is `author:"agent"`, lists the session, is the session's `card_id`, and moves to Review; the diff holds only `greeting.txt`. |
+| `claude_classifier_runs_a_harmless_command` | *(2026-11-18, one run, passed)* Implementer with `permission_classifier: true`. `backend_init.permission_mode` is `auto`; `python -c "print(6*7)"` (no rule covers it) runs and returns 42 with permission `accept/classifier`; no `permission_decided` event and no inbox request. |
 | `claude_implementer_review_and_resume` | Card → implementer in a worktree. Write is accepted without a prompt. A changeset is queued (revision 1) and the card moves to Review. After a core restart, `session.send` resumes with `--resume`: the model remembers, and `backend_session_id` is unchanged. Approve merges into `main`, the card is Done, and the worktree and branch are removed. |

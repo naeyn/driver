@@ -9,7 +9,7 @@
 //! `stopping: true`, and finish in a background task that holds `proc_lock`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +56,9 @@ pub struct SessionEntry {
     state_tx: watch::Sender<SessionState>,
     /// Serializes process start / stop. Shared so a background stop can hold it.
     proc_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The current process was started with the classifier option: check the mode
+    /// its first init reports.
+    classifier_check: AtomicBool,
 }
 
 fn kv_compiled(sid: &SessionId) -> String {
@@ -140,6 +143,7 @@ impl SessionEntry {
             rules: Mutex::new(rules),
             state_tx,
             proc_lock: Arc::new(tokio::sync::Mutex::new(())),
+            classifier_check: AtomicBool::new(false),
         })
     }
 
@@ -548,6 +552,15 @@ pub async fn start_with(
         (None, None, None, Some(t)) => util::one_line(t, 80),
         _ => "Session".into(),
     };
+    // The classifier option: Pair and Implementer work sessions only. Advisor,
+    // reviewer, audit and init sessions keep their rule-based modes.
+    let tool_scope = extra.tool_scope.unwrap_or_default();
+    let permission_classifier = extra
+        .permission_classifier
+        .unwrap_or(settings.permission_classifier)
+        && matches!(preset, Preset::Pair | Preset::Implementer)
+        && tool_scope.is_work()
+        && review_cs.is_none();
     let now = util::now();
     let rec = Session {
         id: sid.clone(),
@@ -573,9 +586,10 @@ pub async fn start_with(
         created: now.clone(),
         updated: now,
         stopping: false,
-        tool_scope: extra.tool_scope.unwrap_or_default(),
+        tool_scope,
         cards,
         token_gate: None,
+        permission_classifier,
     };
     let s = SessionEntry::new(p.clone(), rec.clone(), compiled.clone(), Vec::new());
     s.set_compiled(compiled);
@@ -734,11 +748,15 @@ async fn spawn(
         app_data: app.paths.root.clone(),
         resume: None,
         inherit_user_mcp: p.settings().inherit_user_mcp,
+        permission_classifier: rec.permission_classifier,
+        project_root: p.root.clone(),
     };
     let started = match &resume {
         Some(id) => adapter.resume(spec, id).await?,
         None => adapter.start(spec).await?,
     };
+    s.classifier_check
+        .store(started.classifier, Ordering::SeqCst);
     let gen = s.gen.fetch_add(1, Ordering::SeqCst) + 1;
     tracing::info!(
         session = %s.id,
@@ -762,6 +780,9 @@ async fn spawn(
             args: started.args,
         },
     );
+    for n in started.notices {
+        app.record(p, Some(&s.id), n);
+    }
     s.update(app, |r| r.live = true);
     pump(app.clone(), s.clone(), gen, started.events);
     Ok(handle)
@@ -930,8 +951,25 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
         EventData::BackendInit {
             backend_session_id,
             model,
+            permission_mode,
             ..
         } => {
+            // Started with the classifier option, but the backend runs another mode:
+            // say so once per process (asks then reach the inbox as usual).
+            if s.classifier_check.swap(false, Ordering::SeqCst)
+                && permission_mode.as_deref() != Some("auto")
+            {
+                app.record(
+                    &s.project,
+                    Some(&s.id),
+                    EventData::ClassifierInactive {
+                        reason: format!(
+                            "Claude Code reported permission mode {} instead of auto. Asks go to the Inbox as usual.",
+                            permission_mode.as_deref().unwrap_or("(none)")
+                        ),
+                    },
+                );
+            }
             s.update(app, |r| {
                 r.backend_session_id = Some(backend_session_id);
                 if model.is_some() {
@@ -1381,6 +1419,51 @@ pub async fn resume(
     s: &Arc<SessionEntry>,
     text: Option<String>,
 ) -> CoreResult<Session> {
+    if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+        return resume_with(app, s, &t, MessageOrigin::User).await;
+    }
+    let rec = check_resumable(app, s).await?;
+    // Without text the work continues: the first prompt if it never reached the
+    // backend, else a short continue note after a cut-off turn.
+    if let Some(p) = pending_prompt(s) {
+        tracing::info!(session = %s.id, origin = ?p.origin, "resuming with the pending prompt");
+        let r = send(app, s, &p.text, p.origin).await?;
+        resumed(app, s);
+        return Ok(r);
+    }
+    ensure_live(app, s).await?;
+    if matches!(
+        rec.state,
+        SessionState::Failed | SessionState::Starting | SessionState::Interrupted
+    ) {
+        s.set_state_if(
+            app,
+            |st| matches!(st, SessionState::Failed | SessionState::Starting | SessionState::Interrupted),
+            SessionState::Idle,
+            Some("resumed".into()),
+        );
+    }
+    resumed(app, s);
+    tracing::info!(session = %s.id, "resumed");
+    Ok(s.snapshot())
+}
+
+/// `session.resume` with a message (also `review.resolve_conflicts`): the same checks,
+/// then the message starts the next turn, starting the backend process again when it
+/// is not running.
+pub async fn resume_with(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    text: &str,
+    origin: MessageOrigin,
+) -> CoreResult<Session> {
+    check_resumable(app, s).await?;
+    let r = send(app, s, text, origin).await?;
+    resumed(app, s);
+    Ok(r)
+}
+
+async fn check_resumable(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Session> {
     let rec = s.snapshot();
     match rec.state {
         SessionState::TakenOver => {
@@ -1397,41 +1480,16 @@ pub async fn resume(
         tracing::info!(session = %s.id, "session not resumed: {why}");
         return Err(CoreError::backend(why));
     }
+    Ok(rec)
+}
+
+/// After a resume: a failed-session inbox item is answered, and the card is taken back.
+fn resumed(app: &Arc<App>, s: &Arc<SessionEntry>) {
     let sid = s.id.clone();
-    let resolve_inbox = || {
-        crate::inbox::resolve_where(app, &s.project, "resumed", |i| {
-            i.kind == driver_proto::InboxKind::SessionFailed && i.session_id.as_ref() == Some(&sid)
-        });
-        reclaim_card(app, s);
-    };
-    if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-        let r = send(app, s, &t, MessageOrigin::User).await?;
-        resolve_inbox();
-        return Ok(r);
-    }
-    // Without text the work continues: the first prompt if it never reached the
-    // backend, else a short continue note after a cut-off turn.
-    if let Some(p) = pending_prompt(s) {
-        tracing::info!(session = %s.id, origin = ?p.origin, "resuming with the pending prompt");
-        let r = send(app, s, &p.text, p.origin).await?;
-        resolve_inbox();
-        return Ok(r);
-    }
-    ensure_live(app, s).await?;
-    if matches!(
-        rec.state,
-        SessionState::Failed | SessionState::Starting | SessionState::Interrupted
-    ) {
-        s.set_state_if(
-            app,
-            |st| matches!(st, SessionState::Failed | SessionState::Starting | SessionState::Interrupted),
-            SessionState::Idle,
-            Some("resumed".into()),
-        );
-    }
-    resolve_inbox();
-    tracing::info!(session = %s.id, "resumed");
-    Ok(s.snapshot())
+    crate::inbox::resolve_where(app, &s.project, "resumed", |i| {
+        i.kind == driver_proto::InboxKind::SessionFailed && i.session_id.as_ref() == Some(&sid)
+    });
+    reclaim_card(app, s);
 }
 
 fn check_take_over(rec: &Session) -> CoreResult<()> {

@@ -278,7 +278,14 @@ impl BackendAdapter for ClaudeAdapter {
             .bin()
             .ok_or_else(|| CoreError::backend(not_found_message()))?;
         let inv = args::build(&spec)?;
-        process::spawn(&bin, inv.args, &spec.workspace, Vec::new()).await
+        let mut started = process::spawn(&bin, inv.args, &spec.workspace, Vec::new()).await?;
+        started.classifier = inv.classifier;
+        if let Some(reason) = inv.notice {
+            started
+                .notices
+                .push(driver_proto::EventData::ClassifierInactive { reason });
+        }
+        Ok(started)
     }
 }
 

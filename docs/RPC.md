@@ -17,6 +17,11 @@ struct literals. Since the first draft, `Card.order`, `CardMoveParams.index` and
 (plus new enum variants: `InboxKind::PluginActivation`, `EventData::{ToolUsage,
 DraftOffered, PluginChanged}`, error codes 1070–1073). The result type of `project.snapshot` is
 `ProjectSnapshotResult` (the marker type `methods::ProjectSnapshot` names the method).
+The classifier option added `ProjectSettings.permission_classifier`,
+`SessionStartExtra.permission_classifier`, `Session.permission_classifier` and
+`EventData::{ClassifierDenied, ClassifierInactive}`. "Resolve in session" added the
+method `review.resolve_conflicts` (`ReviewResolveConflictsParams`) and
+`Changeset.conflicts`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -249,7 +254,7 @@ fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
 | `project.init_git` | `{path}` → `Project` | `git init`, then open. |
 | `project.list` | `{}` → `{projects}` | Known projects with an `open` flag. |
 | `project.get` | `{project_id}` → `Project` | |
-| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). |
+| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). `permission_classifier` (default `false`, omitted while `false`) lets Claude Code's classifier decide what would otherwise be asked in Pair and Implementer work sessions (see "Classifier option" under Permissions); it applies to sessions started (or resumed) afterwards. |
 | `project.close` | `{project_id}` → `{}` | Stops the project's sessions. State stays on disk. |
 | **`project.snapshot`** | `{project_id?` *or* `path?, include_final?}` → `ProjectSnapshotResult` | `{project, cards, sessions, queue, inbox, permissions, last_seq}`. Pass exactly one of `project_id` / `path`, else -32602. With `path` the project is opened first, with the same errors as `project.open`. `include_final` also returns finished/failed sessions and merged/discarded changesets. Cards are in board order. `inbox` holds open items only, `permissions` pending requests only. |
 
@@ -318,8 +323,8 @@ notifications. What an agent may do:
 
 Every preset may run the read-only `git status`, `diff`, `log`, `show` and `blame`.
 The Implementer preset (in its own worktree) also runs `git add`, `commit`, `merge`,
-`rebase` and `checkout` without asking: what it needs to commit and to rebase onto a
-moved base (`review.request_update`). `git push`, `pull`, `fetch` and `remote` touch a
+`rebase` and `checkout` without asking: what it needs to commit and to bring its
+branch up to date with a moved base (`review.resolve_conflicts`, `review.request_update`). `git push`, `pull`, `fetch` and `remote` touch a
 remote and stay `ask` rules. These rules are part of `compiled.rules`, so the shell's
 agreement view lists them.
 
@@ -327,7 +332,7 @@ agreement view lists them.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `session.start` | `{project_id, card_id?, backend?, preset?, model?, prompt?, review_changeset?, cards?, tool_scope?}` → `Session` | `cards` and `tool_scope` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find. A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. |
+| `session.start` | `{project_id, card_id?, backend?, preset?, model?, prompt?, review_changeset?, cards?, tool_scope?, permission_classifier?}` → `Session` | `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find; `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. |
 | `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | |
 | `session.get` | `{session_id}` → `Session` | |
 | `session.send` | `{session_id, text}` → `Session` | Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
@@ -378,6 +383,26 @@ A `PermissionRequest` carries:
 - `tool_name`, `input` and a human `summary`;
 - `path`, plus a `preview` `Diff` for edit tools (Write/Edit/MultiEdit/NotebookEdit);
 - `matched_rule`, `suggestions`, `state` and `decision`.
+
+**Classifier option.** With `permission_classifier` on (project setting or the
+`session.start` override), a Pair or Implementer work session runs Claude Code with
+`--permission-mode auto`: a tool call that no rule decides is judged by Claude Code's
+own classifier instead of becoming a `permission_requested`. What does not change:
+
+- every agreement **deny** rule is passed as `--disallowedTools` (and still checked by
+  the core when a call reaches it), so the classifier can only relax asks;
+- explicit **ask** rules, every edit tool (Write/Edit/MultiEdit/NotebookEdit), and shell
+  commands that mention `.driver`, `agreement.toml` or `projects.toml` still reach the
+  core through the permission bridge, which decides as before;
+- gateway checks, review and merge are unchanged.
+
+A call the classifier refuses is recorded as `classifier_denied` (`tool_use_id`,
+`tool_name`, `summary`, `reason?`); the agent sees the refusal. When an agreement
+rule cannot be written as a Claude Code rule, or Claude Code reports another mode,
+the process runs without the classifier and `classifier_inactive` (`reason`) says so;
+asks then go to the Inbox as usual. A Claude Code version without auto mode makes
+the start fail (`session_failed`, with a message that says to update or turn the
+option off). Advisor, Reviewer, audit and init sessions never use the classifier.
 
 ### Gateway (bridge only)
 
@@ -730,13 +755,14 @@ or grown ones.
 | `review.approve` | `{changeset_id, merge_style?, message?}` → `Changeset` | Merges into the base branch in the user's checkout (squash by default; an empty or missing `message` means the queue entry's `merge_message`). Uncommitted work left in the worktree is committed first (`<card title> (agent work, session <short id>)`, or as the user while taken over). Then removes the worktree and branch, sets the session `finished` and the card `done`, and re-tests the rest of the queue (§5). Refuses with 1020 if the session is busy, with 1030 / 1032–1038 for git refusals (§7), and with 1033 on conflicts. |
 | `review.discard` | `{changeset_id, reason?}` → `Changeset` | Keeps the commits under `refs/driver/discarded/<session>/<ts>` for 7 days (`discarded_ref`, `expires`). Removes the worktree and branch, sets the session `finished` and the card `ready`. |
 | `review.request_update` | `{changeset_id, note?}` → `Session` | Resumes the changeset's session and asks it to rebase onto the moved base branch (`origin: update_request`). The resulting turn re-queues the changeset with a new revision. |
+| **`review.resolve_conflicts`** | `{changeset_id, note?}` → `Session` | User-only (like every non-`bridge.*` method; no gateway tool reaches it). For a changeset that no longer merges cleanly ("Resolve in session"). Re-tests it against `base_branch` first (`changeset.updated` when `mergeable`, `needs_update` or `conflicts` changed). If it merges cleanly now, the `needs_update` inbox item is resolved and the call fails with 1020 ("nothing to resolve"). Otherwise it resumes the session the way `session.resume` with a message does (the same refusals: `taken_over`, `finished`, stopping, not logged in; a session whose process is not running is started again with `--resume`) and sends a prepared message (`origin: update_request`): the base branch, the conflicting files (`conflicts`), and the steps — `git merge <base>` in its worktree, resolve every conflict keeping the intent of both sides, commit the merge, run the project's checks or tests if any, end the turn. `note` is appended as "Note from the user". The `needs_update` inbox item is resolved and the card moves to `in_progress`. The turn's end re-queues the changeset with a new revision (`needs_update: false` when the merge resolved it). 1020 also when the changeset has no session (a leftover branch), is merged or discarded, or its session is busy. The `needs_update` inbox item's `resume` action calls this. |
 
 ### Inbox and events
 
 | Method | Params → Result | Notes |
 |---|---|---|
 | `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
-| `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed or needs-update session), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
+| `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed session: `session.resume`; needs-update changeset: `review.resolve_conflicts`), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
 | `events.query` | `{project_id, session_id?, after_seq?, limit?, kinds?}` → `EventPage` | The raw log. |
 
 Event `data.type` values:
@@ -745,7 +771,7 @@ Event `data.type` values:
 |---|---|
 | Session lifecycle | `session_started`, `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
 | Turn content | `user_message` (`origin`), `assistant_text`, `thinking`, `tool_call`, `tool_result`, `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far), `rate_limit` |
-| Permissions | `permission_requested`, `permission_decided`, `permission_cancelled` |
+| Permissions | `permission_requested`, `permission_decided`, `permission_cancelled`, `classifier_denied` (`tool_use_id`, `tool_name`, `summary`, `reason?`), `classifier_inactive` (`reason`) |
 | Review and board | `changeset_updated`, `review_recorded`, `card_created`, `card_updated`, `card_moved`, `card_deleted` |
 | Gateway, plugins and panels | `tool_usage` (`op`, `tool`, `source`, sizes and token estimates, `spilled?`, `full_bytes?`; see Gateway), `draft_offered` (`plugin`, `panel?`, `text`), `plugin_changed` (`name`, `state`, `detail?`) |
 | Audit loop | `check_run` (`changeset_id?`, `revision?`, `check` (file), `name`, `rule?`, `status`, `exit_code?`, `duration_ms`, `message`), `instructions_rendered` (`target`, `est_tokens`, `changed`), `proposal_created` (`proposal_id`, `title`, `target`, `action`, `origin`), `proposal_decided` (`proposal_id`, `state`, `note?`), `proposal_applied` (`proposal_id`, `files`), `hint_raised` (`hint_id`, `trigger`, `title`) |
@@ -756,7 +782,8 @@ Event `data.type` values:
 - **Project**: `id` (stable, derived from the repo root), `name`, `root`,
   `data_dir`, `settings` (`default_backend`, `default_preset`, `default_model`,
   `merge_style`, `session_cap`, `commit_rule`, `inherit_user_mcp`,
-  `max_tool_result_tokens?`, `audit`), `current_branch`, `has_commits`, `open`.
+  `max_tool_result_tokens?`, `audit`, `permission_classifier?`), `current_branch`,
+  `has_commits`, `open`.
   - `settings.audit` (`[audit]` in `project.toml`; every field has a default):
     `hint_every_sessions` (10), `skill_unused_sessions` (30),
     `unused_signal_sessions` (10), `repetition_min_sessions` (3),
@@ -777,7 +804,8 @@ Event `data.type` values:
   `error`, `stopping`, `tool_scope` (`work|audit|init`; omitted when `work`),
   `cards` (`create` for a reverse-mode session; omitted otherwise), `token_gate`
   (`{used_tokens, limit_tokens, pause}`; audit and init sessions only, see Audit
-  loop).
+  loop), `permission_classifier` (`true` when Claude Code's classifier decides
+  what would otherwise be asked; omitted when `false`).
   - `busy` means `starting`, `running` or `waiting_permission`.
   - `live` and `state` agree: `interrupted` always has `live: false` (a user
     interrupt leaves a live session `idle`). A client counting running sessions
@@ -792,7 +820,8 @@ Event `data.type` values:
 - **Changeset**: `id`, `project_id`, `session_id`, `card_id`, `title`, `backend`,
   `state` (`queued|changes_requested|merged|discarded`), `branch`, `base_branch`,
   `base_commit`, `head_commit`, `worktree`, `stats`, `mergeable`
-  (`unknown|clean|conflicts`), `needs_update`, **`revision`**, `reviews`,
+  (`unknown|clean|conflicts`), `needs_update`, `conflicts` (files that conflicted
+  with `base_branch` at the last merge test; omitted when none), **`revision`**, `reviews`,
   `merged_commit`, `discarded_ref`, `expires`, `audit_checks` (`[CheckResult]` of
   the project checks, omitted until they ran), `checks_revision` (the revision they
   ran on; older than `revision` means stale), `checks_running`.
@@ -829,7 +858,8 @@ Event `data.type` values:
 `revision` starts at 1 and only grows. It is bumped whenever the branch tip, and so
 the `review.diff` result, changes:
 
-- an agent turn that changed files (also after `review.request_update`, i.e. the rebase);
+- an agent turn that changed files (also after `review.resolve_conflicts` or
+  `review.request_update`, i.e. the update onto the moved base);
 - `review.edit` and `review.edit_lines`;
 - re-entering the queue after review comments, even without file changes.
 
@@ -840,12 +870,12 @@ also send `changeset.updated`, but without a bump.
 
 After a merge the core re-tests every other open changeset with the same base:
 
-- `mergeable` and `needs_update` are updated (`changeset.updated`, no bump).
+- `mergeable`, `needs_update` and `conflicts` are updated (`changeset.updated`, no bump).
 - Changesets that now conflict get a `needs_update` inbox item (actions
   `resume`/`dismiss`).
 - `review.approve` on such a changeset fails with `MergeConflicts` 1033
   (`data.paths`).
-- The client offers `review.request_update`.
+- The client offers `review.resolve_conflicts` ("Resolve in session").
 
 Line edits carry their own staleness check (`expected_old_lines`). A client that
 edits from a diff of an older revision gets `StaleEdit` 1041, refetches
@@ -952,6 +982,9 @@ review.approve{changeset_id}                    → changeset.updated(merged), c
                                                   session.updated(finished); worktree+branch removed;
                                                   other changesets re-tested (changeset.updated,
                                                   inbox.updated(needs_update) on conflicts)
+review.resolve_conflicts{changeset_id}          → (conflicting changeset) session.updated(running),
+                                                  card.updated(in_progress); turn merges the base →
+                                                  changeset.updated(queued, revision+1, mergeable: clean)
 ```
 
 ### Permission round trip
@@ -987,7 +1020,8 @@ session.hand_back{session_id, note?} → session running; the agent receives a g
   expires)`, `card.updated(ready)`, `session.updated(finished)`. The hidden ref is
   pruned after 7 days.
 - **Base moved:** after another merge, a conflicting changeset has
-  `needs_update: true` plus an inbox item. `review.request_update` → session runs →
+  `needs_update: true` (and `conflicts`) plus an inbox item.
+  `review.resolve_conflicts` → session runs (`git merge <base>`, resolve, commit) →
   `changeset.updated(revision+1, mergeable: clean)`.
 - **Restart:**
   - The core reopens previously open projects.

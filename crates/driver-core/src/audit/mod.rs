@@ -923,6 +923,7 @@ pub async fn start(app: &Arc<App>, params: AuditStartParams) -> CoreResult<Sessi
         SessionStartExtra {
             cards: None,
             tool_scope: Some(ToolScope::Audit),
+            permission_classifier: None,
         },
         StartOpts {
             title: Some(title),

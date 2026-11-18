@@ -44,6 +44,7 @@ pub fn project(root: &Path) -> ProjectInfo {
             session_cap: Some(4),
             max_tool_result_tokens: None,
             audit: AuditSettings::default(),
+            permission_classifier: false,
         },
         has_commits: true,
     }
@@ -118,6 +119,7 @@ fn session(id: &str, card: Option<&str>, title: &str, preset: Preset, state: Ses
         tool_scope: ToolScope::Work,
         reverse: false,
         token_gate: None,
+        permission_classifier: false,
     }
 }
 
@@ -165,6 +167,7 @@ pub fn changesets() -> Vec<Changeset> {
                 CheckResult { name: "crate-layout".into(), status: CheckStatus::Passed, summary: "ok".into() },
             ],
             mergeable: Mergeable::Clean,
+            conflicts: Vec::new(),
             created: "25 min ago".into(),
             revision: 1,
             changes_requested: false,
@@ -182,8 +185,9 @@ pub fn changesets() -> Vec<Changeset> {
             files_changed: files,
             additions: add,
             deletions: del,
-            checks: vec![CheckResult { name: "cargo test".into(), status: CheckStatus::NotRun, summary: "needs rebase first".into() }],
+            checks: vec![CheckResult { name: "cargo test".into(), status: CheckStatus::NotRun, summary: "needs an update first".into() }],
             mergeable: Mergeable::NeedsUpdate,
+            conflicts: vec!["crates/driver-core/src/adapter/claude/tool_use.rs".into(), "crates/driver-core/src/adapter/claude/usage.rs".into()],
             created: "2 h ago".into(),
             revision: 3,
             changes_requested: false,
@@ -206,6 +210,7 @@ pub fn changesets() -> Vec<Changeset> {
                 CheckResult { name: "crate-layout".into(), status: CheckStatus::Passed, summary: "ok".into() },
             ],
             mergeable: Mergeable::Clean,
+            conflicts: Vec::new(),
             created: "yesterday".into(),
             revision: 2,
             changes_requested: false,

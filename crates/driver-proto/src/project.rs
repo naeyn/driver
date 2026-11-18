@@ -66,6 +66,12 @@ pub struct ProjectSettings {
     /// sessions, check timeouts. Omitted while all are at their defaults.
     #[serde(default, skip_serializing_if = "is_default_audit")]
     pub audit: AuditSettings,
+    /// Pair and Implementer work sessions let the backend's own classifier decide what
+    /// the working agreement would otherwise ask about (Claude Code: `--permission-mode
+    /// auto`). Deny rules, explicit ask rules, edit checks and review are unchanged.
+    /// `session.start` can override it per session. Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_classifier: bool,
 }
 
 fn is_default_audit(a: &AuditSettings) -> bool {
@@ -99,6 +105,7 @@ impl Default for ProjectSettings {
             inherit_user_mcp: true,
             max_tool_result_tokens: None,
             audit: AuditSettings::default(),
+            permission_classifier: false,
         }
     }
 }

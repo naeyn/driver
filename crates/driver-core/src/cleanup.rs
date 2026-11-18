@@ -282,15 +282,15 @@ pub async fn resolve(app: &Arc<App>, params: InboxResolveParams) -> CoreResult<I
                 .changeset_id
                 .clone()
                 .ok_or_else(|| CoreError::invalid_state("no changeset"))?;
-            flow::request_update(
+            flow::resolve_conflicts(
                 app,
-                driver_proto::methods::ReviewRequestUpdateParams {
+                driver_proto::methods::ReviewResolveConflictsParams {
                     changeset_id: cid,
                     note: None,
                 },
             )
             .await?;
-            "update requested"
+            "sent to the session to resolve"
         }
         (InboxKind::Hint, InboxAction::StartAudit) => {
             let hint = item.hint.as_ref().map(|h| h.id.clone());

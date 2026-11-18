@@ -176,7 +176,7 @@ pub enum ErrorCode {
     /// `data` is a [`crate::review::GitRefusal`] (`paths`, `worktree`).
     WorktreeDirty = 1032,
     /// The changeset conflicts with the target branch; `data.paths` lists the files.
-    /// Resume the session (`review.request_update`) to resolve.
+    /// Send it back to its session (`review.resolve_conflicts`) to resolve.
     MergeConflicts = 1033,
     /// Uncommitted changes in the user's checkout touch files the merge would rewrite;
     /// `data.paths`, `data.worktree`. Nothing was changed.

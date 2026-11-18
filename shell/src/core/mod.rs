@@ -105,8 +105,10 @@ pub trait CoreClient: Send + Sync + 'static {
     /// the core use its default (card title + description summary).
     fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>) -> CoreResult<()>;
     fn discard(&self, changeset: ChangesetId) -> CoreResult<()>;
-    /// For a changeset marked `NeedsUpdate`: resume its session to rebase and rerun checks.
-    fn resume_to_rebase(&self, changeset: ChangesetId) -> CoreResult<()>;
+    /// "Resolve in session" for a changeset that no longer merges cleanly: resumes its session
+    /// (starting the process again if needed) with a prepared message naming the base branch
+    /// and the conflicting files (`review.resolve_conflicts`). Returns the session.
+    fn resolve_conflicts(&self, changeset: ChangesetId, note: Option<String>) -> CoreResult<SessionId>;
 
     // Inbox
     fn answer_permission(&self, item: InboxId, decision: PermissionDecision, message: Option<String>) -> CoreResult<()>;

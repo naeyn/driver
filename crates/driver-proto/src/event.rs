@@ -219,6 +219,23 @@ pub enum EventData {
     PermissionCancelled {
         request_id: PermissionRequestId,
     },
+    /// The backend's own classifier refused a tool call (classifier option, Claude Code
+    /// auto mode). The refusal never reached the core as a permission request; the
+    /// matching `tool_result` carries the backend's message.
+    ClassifierDenied {
+        tool_use_id: String,
+        tool_name: String,
+        /// Command, path or url of the call, as in permission requests.
+        summary: String,
+        /// The classifier's reason, e.g. `Undermining Oversight`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The session asked for the classifier option, but this backend process runs
+    /// without it; asks go to the inbox as usual.
+    ClassifierInactive {
+        reason: String,
+    },
     ChangesetUpdated {
         changeset_id: ChangesetId,
         state: ChangesetState,
@@ -409,6 +426,8 @@ impl EventData {
             EventData::PermissionRequested { .. } => "permission_requested",
             EventData::PermissionDecided { .. } => "permission_decided",
             EventData::PermissionCancelled { .. } => "permission_cancelled",
+            EventData::ClassifierDenied { .. } => "classifier_denied",
+            EventData::ClassifierInactive { .. } => "classifier_inactive",
             EventData::ChangesetUpdated { .. } => "changeset_updated",
             EventData::ReviewRecorded { .. } => "review_recorded",
             EventData::CardCreated { .. } => "card_created",

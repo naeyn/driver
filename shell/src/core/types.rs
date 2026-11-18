@@ -136,6 +136,9 @@ pub struct ProjectSettings {
     pub max_tool_result_tokens: Option<u32>,
     /// Audit loop: hint cadence, unused-skill threshold, token limit of audit/init sessions.
     pub audit: AuditSettings,
+    /// Pair and Implementer sessions let Claude Code's classifier (auto mode) decide what would
+    /// otherwise be asked; deny rules still apply and review is unchanged.
+    pub permission_classifier: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,6 +317,8 @@ pub struct Session {
     pub reverse: bool,
     /// Token budget of an audit or import session; `pause` set: it waits for Continue / Stop.
     pub token_gate: Option<audit::TokenGateStatus>,
+    /// Claude Code's classifier decides what would otherwise be asked (Pair / Implementer).
+    pub permission_classifier: bool,
 }
 
 impl Session {
@@ -333,6 +338,8 @@ pub struct StartSession {
     pub extra_prompt: Option<String>,
     /// Reverse mode (`cards: "create"`): no card yet; the session writes its own.
     pub create_cards: bool,
+    /// Per-session choice for the classifier option; `None`: the project setting.
+    pub permission_classifier: Option<bool>,
 }
 
 
@@ -416,6 +423,9 @@ pub struct Changeset {
     pub deletions: u32,
     pub checks: Vec<CheckResult>,
     pub mergeable: Mergeable,
+    /// Files that conflicted with the base branch at the core's last merge test (empty when it
+    /// merges cleanly or git did not name them). "Resolve in session" sends them to the agent.
+    pub conflicts: Vec<String>,
     pub created: String,
     /// Bumped by the core whenever the diff changes (agent commit, rebase, user edit). A review
     /// that shows an older revision refetches the diff.

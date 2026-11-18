@@ -10,6 +10,7 @@
 //! |-------------------------|-----------------------------------------------------------|
 //! | `@write <path> <text>`  | `Write` tool call (path relative to the workspace); asks the bridge, writes on allow (`\n` in text becomes a newline) |
 //! | `@bash <command>`       | `Bash` tool call; asks the bridge, runs the command on allow |
+//! | `@blocked <command>`    | `Bash` tool call refused by the auto-mode classifier (classifier option only; otherwise like `@bash`) |
 //! | `@driver <verb> <json>` | `mcp__driver__driver` call with `{"verb": <verb>, ...<json>}` (no permission prompt, as with `--allowedTools`), e.g. `@driver call {"tool":"board.create","arguments":{"title":"x"}}` |
 //! | `@todo <text>`          | `TodoWrite` tool call (plan for the handoff brief)        |
 //! | `@sleep <ms>`           | waits; an interrupt ends the turn here                    |
@@ -20,6 +21,11 @@
 //!
 //! Before each line it reports the running turn usage (10 input tokens, one output
 //! token per line done) as [`AdapterEvent::TurnUsage`].
+//!
+//! With the classifier option (`SessionSpec::permission_classifier`) it imitates
+//! `--permission-mode auto`: init reports `auto`, and a call no agreement rule covers
+//! (other than an edit, which the CLI rules always ask about) runs without asking the
+//! bridge, reported as `accept/classifier`. Calls a rule covers still go to the bridge.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -87,6 +93,7 @@ impl BackendAdapter for FakeAdapter {
         let (int_tx, int_rx) = watch::channel(0u64);
         let (exit_tx, exit_rx) = watch::channel(false);
         let resumed = spec.resume.is_some();
+        let classifier = spec.permission_classifier;
         let args = vec![
             "fake".to_string(),
             format!(
@@ -110,6 +117,8 @@ impl BackendAdapter for FakeAdapter {
             events: ev_rx,
             pid: None,
             args,
+            classifier,
+            notices: Vec::new(),
         })
     }
 }
@@ -428,7 +437,12 @@ impl Ctx {
             input: input.clone(),
             parent_tool_use_id: None,
         });
-        let (allowed, input, msg) = self.ask(name, &input, &id).await;
+        let by_classifier = self.classifier_accepts(name, &input);
+        let (allowed, input, msg) = if by_classifier {
+            (true, input, String::new())
+        } else {
+            self.ask(name, &input, &id).await
+        };
         let (content, is_error) = if !allowed {
             (msg, true)
         } else {
@@ -459,13 +473,70 @@ impl Ctx {
             content: content.clone(),
             is_error,
             parent_tool_use_id: None,
-            permission: Some(if allowed {
+            permission: Some(if by_classifier {
+                "accept/classifier".into()
+            } else if allowed {
                 "allow/bridge".into()
             } else {
                 "deny/bridge".into()
             }),
         });
         (content, is_error)
+    }
+
+    /// Classifier option: would the CLI leave this call to its classifier (and the
+    /// classifier accept it)? Only calls no agreement rule covers, except edits.
+    fn classifier_accepts(&self, tool: &str, input: &Value) -> bool {
+        if !self.spec.permission_classifier || crate::agreement::is_edit_tool(tool) {
+            return false;
+        }
+        let cmd = input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        if crate::agreement::CLASSIFIER_SHELL_ASKS
+            .iter()
+            .any(|m| cmd.contains(m))
+        {
+            return false;
+        }
+        let ctx = crate::agreement::DecideCtx {
+            workspace: &self.spec.workspace,
+            project_root: &self.spec.project_root,
+            appdata: &self.spec.app_data,
+        };
+        crate::agreement::decide(&self.spec.compiled, &[], &ctx, tool, input)
+            .rule
+            .is_none()
+    }
+
+    /// `@blocked <command>`: a `Bash` call the classifier refuses (in-band, like the CLI:
+    /// the bridge is never asked).
+    fn blocked(&mut self, command: &str) -> String {
+        let id = self.tool_id();
+        let input = json!({ "command": command });
+        self.emit(EventData::ToolCall {
+            tool_use_id: id.clone(),
+            name: "Bash".into(),
+            input: input.clone(),
+            parent_tool_use_id: None,
+        });
+        let content = "Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Fake Policy]. Get as much of the rest of the task done as you can.".to_string();
+        self.emit(EventData::ToolResult {
+            tool_use_id: id.clone(),
+            content: content.clone(),
+            is_error: true,
+            parent_tool_use_id: None,
+            permission: Some("reject/classifier".into()),
+        });
+        self.emit(EventData::ClassifierDenied {
+            tool_use_id: id,
+            tool_name: "Bash".into(),
+            summary: crate::agreement::summarize_call("Bash", &input, None),
+            reason: Some("Fake Policy".into()),
+        });
+        content
     }
 
     async fn line(&mut self, line: &str, gen: u64) -> Option<LineOutcome> {
@@ -495,6 +566,18 @@ impl Ctx {
                 })
             }
             "@bash" => {
+                let (c, err) = self.tool("Bash", json!({"command": rest})).await;
+                LineOutcome::Text(if err {
+                    format!("bash failed: {c}")
+                } else {
+                    c.trim().to_string()
+                })
+            }
+            "@blocked" if self.spec.permission_classifier => {
+                let c = self.blocked(rest);
+                LineOutcome::Text(format!("blocked: {c}"))
+            }
+            "@blocked" => {
                 let (c, err) = self.tool("Bash", json!({"command": rest})).await;
                 LineOutcome::Text(if err {
                     format!("bash failed: {c}")
@@ -575,7 +658,11 @@ impl Ctx {
                     "failed".into()
                 },
             }],
-            permission_mode: Some(format!("{:?}", self.spec.compiled.baseline)),
+            permission_mode: Some(if self.spec.permission_classifier {
+                "auto".into()
+            } else {
+                format!("{:?}", self.spec.compiled.baseline)
+            }),
             cwd: Some(util::slash(&self.spec.workspace)),
             version: Some("fake".into()),
             skills: placed_skills(&self.spec.workspace),

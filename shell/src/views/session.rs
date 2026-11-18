@@ -831,6 +831,23 @@ impl SessionView {
             .child("·")
             .child(s.model.clone())
             .children(s.branch.clone().map(|b| h_flex().gap_1().child("·").child(Icon::new(X::GitBranch).xsmall()).child(b)))
+            // Claude Code's classifier decides what would otherwise be asked.
+            .when(s.permission_classifier, |d| {
+                d.child("·").child(
+                    h_flex()
+                        .id("classifier-marker")
+                        .flex_none()
+                        .gap_1()
+                        .child(Icon::new(X::ShieldCheck).xsmall())
+                        .child("Classifier")
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Claude Code's classifier decides what would otherwise be asked. Deny rules still apply; edits still follow the working agreement.",
+                            )
+                            .build(window, cx)
+                        }),
+                )
+            })
             .child("·")
             .child(div().min_w_0().truncate().font_family(theme.mono_font_family.clone()).child(shorten_path(&s.workspace)));
         h_flex()

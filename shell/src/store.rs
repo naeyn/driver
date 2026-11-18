@@ -23,8 +23,9 @@ pub enum StoreEvent {
     /// The folder the user opened is not a git repository (see `Store::not_git`); the welcome
     /// view offers `git init`.
     NotAGitRepo,
-    /// A git operation was refused before anything changed; shown as a dialog.
-    GitRefusal { what: String, message: String, refusal: GitRefusal },
+    /// A git operation was refused before anything changed; shown as a dialog. `changeset`: the
+    /// changeset it was about (a merge refused for conflicts offers "Resolve in session").
+    GitRefusal { what: String, message: String, refusal: GitRefusal, changeset: Option<ChangesetId> },
     Notice { level: NoticeLevel, text: String },
     /// A plugin's server restarted with new code: its open panels fetch their content again.
     PanelReload { plugin: String },
@@ -65,6 +66,8 @@ pub struct Store {
     /// Where the project's init (import from Claude Code history) stands (`init.status`, then
     /// `init.updated`).
     pub init_status: InitStatusInfo,
+    /// Changesets whose "Resolve in session" call is out (see [`Store::is_resolving`]).
+    pub resolving: std::collections::HashSet<ChangesetId>,
     _events: Task<()>,
 }
 
@@ -103,6 +106,7 @@ impl Store {
             init_outcomes: Default::default(),
             instructions_rev: 0,
             init_status: Default::default(),
+            resolving: Default::default(),
             _events: events,
         };
         this.refresh_recent(cx);
@@ -383,12 +387,34 @@ impl Store {
 
     /// Reports a failed core call: git refusals as a dialog, everything else as a notice.
     pub fn report(&mut self, what: &str, e: &anyhow::Error, cx: &mut Context<Self>) {
+        self.report_for(what, e, None, cx)
+    }
+
+    /// [`Store::report`] for a call about one changeset: its refusal dialog can act on it.
+    pub fn report_for(&mut self, what: &str, e: &anyhow::Error, changeset: Option<ChangesetId>, cx: &mut Context<Self>) {
         match e.downcast_ref::<CoreError>() {
             Some(CoreError { refusal: Some(r), message, .. }) => {
-                cx.emit(StoreEvent::GitRefusal { what: what.to_string(), message: message.clone(), refusal: r.clone() })
+                cx.emit(StoreEvent::GitRefusal { what: what.to_string(), message: message.clone(), refusal: r.clone(), changeset })
             }
             _ => self.error(format!("{what} failed: {e:#}"), cx),
         }
+    }
+
+    /// Shows a refusal the shell found itself (the same dialog as a core refusal).
+    pub fn refusal(&mut self, what: &str, refusal: GitRefusal, changeset: Option<ChangesetId>, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::GitRefusal { what: what.to_string(), message: refusal.message.clone(), refusal, changeset })
+    }
+
+    /// The changeset is being brought up to date in its session: "Resolve in session" is on its
+    /// way to the core, or the changeset still conflicts while its session works on it.
+    pub fn is_resolving(&self, cs: &Changeset) -> bool {
+        resolving_in(&self.resolving, &self.sessions, cs)
+    }
+
+    /// "Resolve in session" applies: the changeset conflicts with the base branch, it has a
+    /// session, and nothing is resolving it yet.
+    pub fn can_resolve(&self, cs: &Changeset) -> bool {
+        needs_update(cs) && cs.session_id.is_some() && !self.is_resolving(cs)
     }
 
     // ---- lookups -----------------------------------------------------------------------------
@@ -531,6 +557,55 @@ pub fn call_or<V: 'static, T: 'static>(
     .detach();
 }
 
+/// "Resolve in session" (`review.resolve_conflicts`): sends a changeset that no longer merges
+/// cleanly back to its session with a prepared message (base branch, conflicting files, what
+/// to do). The changeset counts as resolving while the call is out; a refusal is reported as
+/// usual; `then` gets the session. Nothing happens while a call for it is already out.
+pub fn resolve_in_session<V: 'static>(
+    store: &Entity<Store>,
+    changeset: ChangesetId,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    then: impl FnOnce(&mut V, SessionId, &mut Window, &mut Context<V>) + 'static,
+) {
+    let fut = store.update(cx, |s, cx| {
+        if !s.resolving.insert(changeset.clone()) {
+            return None;
+        }
+        cx.notify();
+        Some(s.core.resolve_conflicts(changeset.clone(), None))
+    });
+    let Some(fut) = fut else { return };
+    let store = store.downgrade();
+    cx.spawn_in(window, async move |this, cx| {
+        let r = fut.await;
+        store
+            .update(cx, |s, cx| {
+                s.resolving.remove(&changeset);
+                if let Err(e) = &r {
+                    s.report("Resolve in session", e, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        if let Ok(session) = r {
+            this.update_in(cx, |view, window, cx| then(view, session, window, cx)).ok();
+        }
+    })
+    .detach();
+}
+
+/// The changeset no longer merges cleanly into its base branch.
+pub fn needs_update(cs: &Changeset) -> bool {
+    matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts)
+}
+
+/// [`Store::is_resolving`] over the store's parts.
+fn resolving_in(resolving: &std::collections::HashSet<ChangesetId>, sessions: &[Session], cs: &Changeset) -> bool {
+    resolving.contains(&cs.id)
+        || (needs_update(cs) && cs.session_id.as_deref().and_then(|id| sessions.iter().find(|s| s.id == id)).is_some_and(|s| s.state.is_active()))
+}
+
 /// Same as [`call`] for calls whose result the view does not need.
 pub fn fire<V: 'static, T: 'static>(store: &Entity<Store>, cx: &mut Context<V>, what: &'static str, fut: CoreResult<T>) {
     call(store, cx, what, fut, |_, _, _| {});
@@ -539,7 +614,7 @@ pub fn fire<V: 'static, T: 'static>(store: &Entity<Store>, cx: &mut Context<V>, 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit exports its own `test` attribute.
-    use super::{apply_checks, apply_proposal, checks_current};
+    use super::{apply_checks, apply_proposal, checks_current, needs_update, resolving_in};
     use crate::core::*;
 
     #[test]
@@ -562,6 +637,31 @@ mod tests {
         list[0].revision = 4;
         assert!(!checks_current(&list[0]));
         assert!(!apply_checks(&mut list, "nope", None, true, None));
+    }
+
+    #[test]
+    fn resolving_follows_the_request_and_the_session() {
+        let changesets = fixtures::changesets();
+        let mut sessions = fixtures::sessions();
+        let mut set = std::collections::HashSet::new();
+        let cs = changesets.iter().find(|c| c.id == "cs-5").unwrap().clone();
+        assert!(needs_update(&cs));
+        let session = cs.session_id.clone().unwrap();
+        let set_state = |sessions: &mut Vec<Session>, state| sessions.iter_mut().find(|s| s.id == session).unwrap().state = state;
+        set_state(&mut sessions, SessionState::InReview);
+        assert!(!resolving_in(&set, &sessions, &cs));
+        // The call is on its way.
+        set.insert(cs.id.clone());
+        assert!(resolving_in(&set, &sessions, &cs));
+        set.clear();
+        // The session works on it while it still conflicts.
+        set_state(&mut sessions, SessionState::Running);
+        assert!(resolving_in(&set, &sessions, &cs));
+        // A new clean revision landed: done, even if the session still runs.
+        let mut clean = cs.clone();
+        clean.mergeable = Mergeable::Clean;
+        assert!(!needs_update(&clean));
+        assert!(!resolving_in(&set, &sessions, &clean));
     }
 
     #[test]

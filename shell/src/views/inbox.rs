@@ -200,10 +200,22 @@ impl InboxView {
         });
     }
 
-    /// Resume to rebase: the notice's changeset no longer merges cleanly.
-    fn rebase(&mut self, changeset: ChangesetId, cx: &mut Context<Self>) {
-        let fut = self.store.read(cx).core().resume_to_rebase(changeset);
-        store::fire(&self.store, cx, "Resuming to rebase", fut);
+    /// "Resolve in session": the notice's changeset no longer merges cleanly; its session merges
+    /// the base branch and resolves the conflicts, and the user lands in the session.
+    fn resolve_in_session(&mut self, changeset: ChangesetId, window: &mut Window, cx: &mut Context<Self>) {
+        let ok = self.store.read(cx).changeset(&changeset).is_some_and(|c| self.store.read(cx).can_resolve(c));
+        if ok {
+            store::resolve_in_session(&self.store, changeset, window, cx, |_, session, _, cx| {
+                cx.emit(Nav::GoFrom { from: Route::Inbox, to: Route::Session(session) })
+            });
+        }
+    }
+
+    /// Ctrl+Shift+R on the list: "Resolve in session" for a selected needs-update notice.
+    fn resolve_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(InboxItem { kind: InboxKind::Notice(InboxNotice { needs_update: true, changeset_id: Some(cs), .. }), .. }) = self.current(cx) {
+            self.resolve_in_session(cs, window, cx);
+        }
     }
 
     /// Enter on the list: the natural next step for the selected item.
@@ -308,6 +320,7 @@ impl InboxView {
             .on_action(cx.listener(|this, _: &AllowForSession, window, cx| this.answer(PermissionDecision::AllowForSession, window, cx)))
             .on_action(cx.listener(|this, _: &Deny, window, cx| this.answer(PermissionDecision::Deny, window, cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| this.open_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &ResolveInSession, window, cx| this.resolve_selected(window, cx)))
             .child(list)
     }
 
@@ -520,6 +533,14 @@ impl InboxView {
         let meta = meta.child(format!("· {}", item.created)).into_any_element();
         let changeset = n.changeset_id.clone();
         let queued = changeset.as_ref().is_some_and(|c| self.store.read(cx).changeset(c).is_some());
+        // (resolvable, resolving) of the notice's changeset.
+        let (resolvable, resolving) = changeset
+            .as_ref()
+            .and_then(|c| self.store.read(cx).changeset(c))
+            .map(|c| (store::needs_update(c) && c.session_id.is_some(), self.store.read(cx).is_resolving(c)))
+            .unwrap_or_default();
+        // A needs-update notice: "Resolve in session" is what `resume` does for it.
+        let resolve_shown = n.needs_update && queued && resolvable;
         v_flex()
             .gap_4()
             .child(self.detail_header(Icon::new(X::Info), color, n.title.clone(), meta, cx))
@@ -527,15 +548,16 @@ impl InboxView {
             .child(
                 h_flex()
                     .gap_2()
-                    .when_some(changeset.clone().filter(|_| n.needs_update && queued), |d, cs| {
+                    .when_some(changeset.clone().filter(|_| resolve_shown), |d, cs| {
                         d.child(
-                            Button::new("notice-rebase")
+                            Button::new("notice-resolve")
                                 .small()
                                 .primary()
-                                .icon(X::RotateCcw)
-                                .label("Resume to rebase")
-                                .tooltip("Resume the session to rebase onto the base branch and rerun checks")
-                                .on_click(cx.listener(move |this, _, _, cx| this.rebase(cs.clone(), cx))),
+                                .icon(X::GitCompare)
+                                .label(if resolving { "Resolving…" } else { "Resolve in session" })
+                                .loading(resolving)
+                                .tooltip_with_action("Send the conflicts to the session to resolve", &ResolveInSession, Some("Inbox"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.resolve_in_session(cs.clone(), window, cx))),
                         )
                     })
                     .when_some(changeset.filter(|_| queued), |d, cs| {
@@ -548,7 +570,7 @@ impl InboxView {
                                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::Go(Route::Review(cs.clone()))))),
                         )
                     })
-                    .when(item.actions.contains(&InboxAction::Resume), |d| {
+                    .when(item.actions.contains(&InboxAction::Resume) && !resolve_shown, |d| {
                         d.child(Button::new("notice-resume").small().outline().icon(X::RotateCcw).label("Resume").on_click(cx.listener(|this, _, _, cx| this.resolve(InboxAction::Resume, cx))))
                     })
                     .when(item.actions.contains(&InboxAction::Dismiss), |d| {

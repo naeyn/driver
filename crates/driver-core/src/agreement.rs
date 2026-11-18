@@ -512,6 +512,184 @@ fn dedup(v: &mut Vec<String>) {
     v.retain(|s| seen.insert(s.clone()));
 }
 
+/// Extra Claude Code rules for the classifier option (`--permission-mode auto`), added
+/// to [`claude_args`]' rules. In auto mode the CLI's classifier decides every call that
+/// no rule covers, and it also accepts calls the other modes would ask about (Write
+/// inside the cwd, reads and writes outside it: docs/claude-adapter-notes.md §4b). So:
+///
+/// * every deny is written in each form the CLI needs to enforce it before the
+///   classifier runs: `PowerShell(...)` next to `Bash(...)`, absolute `//c/...` forms
+///   for patterns relative to the project root (when the session works elsewhere),
+///   `{workspace}` and absolute patterns, the app-data paths, and file rules as
+///   `Read(...)`/`Edit(...)`, which the CLI applies to all its read or edit tools;
+/// * every explicit ask is kept the same way, so it still reaches the core;
+/// * every edit is asked (bare `Edit`, `Write`, ...): edits reach the core and keep the
+///   agreement's rules, including "edits outside the workspace are always asked";
+/// * shell commands that mention user-only state ([`CLASSIFIER_SHELL_ASKS`]) are asked:
+///   the file rules do not see shell commands, so without these the classifier would
+///   decide about them. A mention check is a heuristic (paths can be built at run
+///   time); it keeps the obvious cases with the user.
+///
+/// `Err(reason)` when a deny or ask cannot be written as a CLI rule (glob syntax the
+/// CLI may read differently, a rule on every tool, a path with glob characters): the
+/// caller then keeps the rule-based mode.
+/// Text whose mention in a shell command keeps the command asked in classifier mode:
+/// the project's `.driver/` folder (settings, guidelines, checks, skills, board) and
+/// the agreement and project list in app data. (`core.token` is denied outright.)
+pub const CLASSIFIER_SHELL_ASKS: &[&str] = &[".driver", "agreement.toml", "projects.toml"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassifierRules {
+    /// More `--disallowedTools` specs.
+    pub deny: Vec<String>,
+    /// More `permissions.ask` specs.
+    pub ask: Vec<String>,
+}
+
+pub fn claude_classifier_rules(
+    c: &CompiledAgreement,
+    workspace: &Path,
+    project_root: &Path,
+    appdata: &Path,
+) -> Result<ClassifierRules, String> {
+    let ws = classifier_base(workspace, "workspace")?;
+    let root = classifier_base(project_root, "project")?;
+    let app = classifier_base(appdata, "app-data")?;
+    let mut out = ClassifierRules::default();
+    for r in &c.rules {
+        let list = match r.action {
+            RuleAction::Allow => continue,
+            RuleAction::Deny => &mut out.deny,
+            RuleAction::Ask => &mut out.ask,
+        };
+        let specs = classifier_specs(r, &ws, &root, &app).map_err(|why| {
+            format!("the rule \"{}\" {why}", rule_line(r))
+        })?;
+        list.extend(specs);
+    }
+    out.deny.extend(claude_appdata_denies(c, appdata));
+    out.ask.extend(EDIT_TOOLS.iter().map(|t| t.to_string()));
+    for m in CLASSIFIER_SHELL_ASKS {
+        out.ask
+            .extend(SHELL_TOOLS.iter().map(|t| format!("{t}(*{m}*)")));
+    }
+    dedup(&mut out.deny);
+    dedup(&mut out.ask);
+    Ok(out)
+}
+
+/// A directory as a CLI rule prefix (`//c/...`), refused when it holds characters a
+/// CLI pattern would read as syntax.
+fn classifier_base(p: &Path, what: &str) -> Result<String, String> {
+    let base = claude_abs_path(p);
+    if !base.starts_with("//") || base.contains(['*', '?', '[', ']', '{', '}', '(', ')']) {
+        return Err(format!(
+            "cannot be enforced by Claude Code: the {what} path {} cannot be written as a permission rule",
+            util::slash(p)
+        ));
+    }
+    Ok(base)
+}
+
+/// CLI specs of one deny or ask rule in classifier mode (see [`ClassifierRules`]).
+fn classifier_specs(
+    r: &PermissionRule,
+    ws: &str,
+    root: &str,
+    app: &str,
+) -> Result<Vec<String>, String> {
+    let pattern = r.pattern.as_deref().filter(|p| *p != "*");
+    let tools: Vec<&str> = match (r.tool.as_str(), pattern) {
+        ("*", None) => return Err("applies to every tool".into()),
+        // With a pattern, `*` matches file and shell tools only (`rule_matches`).
+        ("*", Some(_)) => EDIT_TOOLS
+            .iter()
+            .chain(READ_TOOLS)
+            .chain(SHELL_TOOLS)
+            .copied()
+            .collect(),
+        (t, _) => expand_tool(t),
+    };
+    let mut out = Vec::new();
+    for t in tools {
+        // `driver:<tool>` lives behind the gateway: the core checks it on every call.
+        if t.starts_with(crate::gateway::AGREEMENT_PREFIX) {
+            continue;
+        }
+        let Some(p) = pattern else {
+            out.push(t.to_string());
+            continue;
+        };
+        if is_shell_tool(t) {
+            if p.contains(['(', ')']) {
+                return Err("has a command pattern with parentheses".into());
+            }
+            out.push(format!("{t}({p})"));
+        } else if is_file_tool(t) {
+            let kind = if is_edit_tool(t) { "Edit" } else { "Read" };
+            match classifier_paths(p, ws, root, app)? {
+                None => out.push(kind.to_string()),
+                Some(paths) => out.extend(paths.into_iter().map(|f| format!("{kind}({f})"))),
+            }
+        }
+        // Other tools with a pattern never match in `decide`: nothing to enforce.
+    }
+    Ok(out)
+}
+
+/// A file pattern as CLI path patterns. `None`: the whole tool (`**`).
+fn classifier_paths(
+    p: &str,
+    ws: &str,
+    root: &str,
+    app: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let (prefix, rest) = if let Some(rest) = p.strip_prefix("{appdata}") {
+        (Some(app), rest)
+    } else if let Some(rest) = p.strip_prefix("{workspace}") {
+        (Some(ws), rest)
+    } else {
+        (None, p)
+    };
+    let absolute = prefix.is_none() && (p.starts_with('/') || p.get(1..2) == Some(":"));
+    // `C:/...` or `C:\...`; a drive-relative `C:x` has no CLI form.
+    let drive = absolute
+        && p.get(1..2) == Some(":")
+        && p.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(p.get(2..3), Some("/") | Some("\\"));
+    let drive_colon = usize::from(drive);
+    if rest.contains(['{', '}', '[', ']', '?', '(', ')'])
+        || rest.matches(':').count() > drive_colon
+        || (absolute && !drive && !p.starts_with('/'))
+    {
+        return Err("uses a pattern Claude Code may read differently".into());
+    }
+    if let Some(base) = prefix {
+        if base == app && (rest == "/**" || rest.is_empty()) {
+            // The session's own worktree lives in app data: the same scopes as
+            // `claude_appdata_denies`.
+            return Ok(Some(
+                APPDATA_CLI_SCOPES
+                    .iter()
+                    .map(|s| format!("{app}/{s}"))
+                    .collect(),
+            ));
+        }
+        return Ok(Some(vec![format!("{base}{rest}")]));
+    }
+    if absolute {
+        return Ok(Some(vec![claude_abs_path(Path::new(p))]));
+    }
+    if p == "**" {
+        return Ok(None);
+    }
+    let mut v = vec![p.to_string()];
+    if root != ws {
+        v.push(format!("{root}/{}", p.trim_start_matches("./")));
+    }
+    Ok(Some(v))
+}
+
 // ---------------------------------------------------------------------------
 // decisions
 
@@ -1254,5 +1432,138 @@ mod tests {
             .iter()
             .any(|s| s.contains("agentic-driver/**") || s.contains("/wt")));
         assert!(claude_appdata_denies(&c, Path::new("C:/a[1]/x")).is_empty());
+    }
+
+    fn user_rule(action: RuleAction, tool: &str, pattern: Option<&str>) -> PermissionRule {
+        rule(action, tool, pattern, "", RuleSource::User)
+    }
+
+    fn classifier(
+        extra: Vec<PermissionRule>,
+        preset: Preset,
+    ) -> Result<ClassifierRules, String> {
+        let a = WorkingAgreement {
+            rules: extra,
+            ..Default::default()
+        };
+        let c = compile(&a, Some(preset), None, None);
+        claude_classifier_rules(
+            &c,
+            Path::new("C:/data/agentic-driver/wt/p-1/s1"),
+            Path::new("C:/repos/app"),
+            Path::new("C:/data/agentic-driver"),
+        )
+    }
+
+    #[test]
+    fn classifier_rules_keep_denies_and_asks() {
+        let r = classifier(
+            vec![
+                user_rule(RuleAction::Deny, "@read", Some("secrets/**")),
+                user_rule(RuleAction::Deny, "@shell", Some("rm -rf:*")),
+                user_rule(RuleAction::Deny, "WebFetch", None),
+                user_rule(RuleAction::Deny, "@edit", Some("{workspace}/generated/**")),
+                user_rule(RuleAction::Deny, "Read", Some("C:/secret/**")),
+                user_rule(RuleAction::Deny, "driver:board.create", None),
+                user_rule(RuleAction::Ask, "@read", Some("**")),
+                user_rule(RuleAction::Allow, "@shell", Some("cargo test:*")),
+            ],
+            Preset::Implementer,
+        )
+        .unwrap();
+        for want in [
+            // Protected, in the session's workspace and in the project root.
+            "Edit(.driver/project.toml)",
+            "Edit(//c/repos/app/.driver/project.toml)",
+            "Edit(//c/repos/app/.driver/guidelines/**)",
+            "Bash(*core.token*)",
+            "PowerShell(*core.token*)",
+            "Read(//c/data/agentic-driver/core.token)",
+            "Read(//c/data/agentic-driver/projects/*/agreement.toml*)",
+            "Edit(//c/data/agentic-driver/projects/**)",
+            // The user's.
+            "Read(secrets/**)",
+            "Read(//c/repos/app/secrets/**)",
+            "Bash(rm -rf:*)",
+            "PowerShell(rm -rf:*)",
+            "WebFetch",
+            "Edit(//c/data/agentic-driver/wt/p-1/s1/generated/**)",
+            "Read(//c/secret/**)",
+        ] {
+            assert!(r.deny.iter().any(|d| d == want), "{want} missing from {:?}", r.deny);
+        }
+        for want in [
+            "Bash(git push:*)",
+            "PowerShell(git push:*)",
+            "Bash(*.driver*)",
+            "PowerShell(*.driver*)",
+            "Bash(*agreement.toml*)",
+            "PowerShell(*projects.toml*)",
+            "Read",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+        ] {
+            assert!(r.ask.iter().any(|a| a == want), "{want} missing from {:?}", r.ask);
+        }
+        // Gateway rules stay with the core; allows are not repeated; no duplicates.
+        assert!(!r.deny.iter().chain(&r.ask).any(|s| s.contains("driver:")));
+        assert!(!r.deny.iter().chain(&r.ask).any(|s| s.contains("cargo test")));
+        let mut seen = std::collections::HashSet::new();
+        assert!(r.deny.iter().all(|d| seen.insert(d)));
+        // Never the whole app data: the worktree is in it.
+        assert!(!r.deny.iter().any(|s| s.ends_with("agentic-driver/**)")));
+    }
+
+    #[test]
+    fn classifier_rules_refuse_what_the_cli_cannot_express() {
+        for (tool, pattern) in [
+            ("*", None),
+            ("*", Some("*")),
+            ("@read", Some("src/*.{pem,key}")),
+            ("@edit", Some("src/?.rs")),
+            ("@edit", Some("src/[ab].rs")),
+            ("@read", Some("a:b")),
+            ("@shell", Some("echo (x)")),
+        ] {
+            let e = classifier(
+                vec![user_rule(RuleAction::Deny, tool, pattern)],
+                Preset::Pair,
+            )
+            .expect_err(&format!("{tool} {pattern:?}"));
+            assert!(e.starts_with("the rule \"deny "), "{e}");
+        }
+        // Asks too: they would otherwise be left to the classifier.
+        assert!(classifier(
+            vec![user_rule(RuleAction::Ask, "@read", Some("src/?.rs"))],
+            Preset::Pair
+        )
+        .is_err());
+        // Allows are never needed in CLI form.
+        assert!(classifier(
+            vec![user_rule(RuleAction::Allow, "@read", Some("src/?.rs"))],
+            Preset::Pair
+        )
+        .is_ok());
+        // A base path that would read as a pattern.
+        let c = compile(&WorkingAgreement::default(), Some(Preset::Pair), None, None);
+        let e = claude_classifier_rules(
+            &c,
+            Path::new("C:/w[1]/s"),
+            Path::new("C:/w[1]/s"),
+            Path::new("C:/data/agentic-driver"),
+        )
+        .unwrap_err();
+        assert!(e.contains("cannot be written as a permission rule"), "{e}");
+        // `*` with a pattern covers the file and shell tools, as in `decide`.
+        let r = classifier(
+            vec![user_rule(RuleAction::Deny, "*", Some("vault/**"))],
+            Preset::Pair,
+        )
+        .unwrap();
+        for want in ["Edit(vault/**)", "Read(vault/**)", "Bash(vault/**)", "PowerShell(vault/**)"] {
+            assert!(r.deny.iter().any(|d| d == want), "{want} missing from {:?}", r.deny);
+        }
     }
 }

@@ -25,6 +25,10 @@ pub struct Invocation {
     pub args: Vec<String>,
     pub mcp_config: PathBuf,
     pub settings: Option<PathBuf>,
+    /// Runs with `--permission-mode auto` (the classifier option).
+    pub classifier: bool,
+    /// Why the classifier option was asked for but not used.
+    pub notice: Option<String>,
 }
 
 /// MCP config that starts `driver-core mcp-bridge` for this session.
@@ -91,39 +95,72 @@ pub fn build(spec: &SessionSpec) -> CoreResult<Invocation> {
         .get("claude-code")
         .cloned()
         .unwrap_or_else(|| crate::agreement::claude_args(&spec.compiled));
-    let mut settings = None;
+    let mut settings_json: Option<serde_json::Value> = None;
     let mut it = compiled.into_iter();
     while let Some(a) = it.next() {
         if a == "--settings" {
             if let Some(json_text) = it.next() {
-                let v: serde_json::Value = serde_json::from_str(&json_text)?;
-                let p = spec.session_dir.join("settings.json");
-                write_json(&p, &v)?;
-                args.push("--settings".into());
-                args.push(util::slash(&p));
-                settings = Some(p);
+                settings_json = Some(serde_json::from_str(&json_text)?);
             }
         } else {
             args.push(a);
         }
     }
 
-    // Protected app-data paths as absolute CLI rules, merged into `--disallowedTools`.
-    let denies = crate::agreement::claude_appdata_denies(&spec.compiled, &spec.app_data);
-    if !denies.is_empty() {
-        match args.iter().position(|a| a == "--disallowedTools") {
-            Some(i) => {
-                let end = args[i + 1..]
-                    .iter()
-                    .position(|a| a.starts_with("--"))
-                    .map_or(args.len(), |j| i + 1 + j);
-                args.splice(end..end, denies);
+    // The classifier option: auto mode, with every deny and ask the CLI must still
+    // enforce (`agreement::claude_classifier_rules`). Rule-based mode when the
+    // agreement cannot be expressed that way.
+    let mut classifier = false;
+    let mut notice = None;
+    if spec.permission_classifier {
+        match crate::agreement::claude_classifier_rules(
+            &spec.compiled,
+            &spec.workspace,
+            &spec.project_root,
+            &spec.app_data,
+        ) {
+            Ok(extra) => {
+                if let Some(i) = args.iter().position(|a| a == "--permission-mode") {
+                    if i + 1 < args.len() {
+                        args[i + 1] = "auto".into();
+                    }
+                } else {
+                    args.push("--permission-mode".into());
+                    args.push("auto".into());
+                }
+                merge_list(&mut args, "--disallowedTools", extra.deny);
+                let s = settings_json.get_or_insert_with(|| json!({ "permissions": { "ask": [] } }));
+                let ask = &mut s["permissions"]["ask"];
+                if !ask.is_array() {
+                    *ask = json!([]);
+                }
+                let list = ask.as_array_mut().expect("array");
+                for a in extra.ask {
+                    if !list.iter().any(|v| v == &serde_json::Value::String(a.clone())) {
+                        list.push(serde_json::Value::String(a));
+                    }
+                }
+                classifier = true;
             }
-            None => {
-                args.push("--disallowedTools".into());
-                args.extend(denies);
+            Err(why) => {
+                notice = Some(format!(
+                    "Claude Code's classifier is off for this process: {why}. Asks go to the Inbox as usual."
+                ));
             }
         }
+    }
+
+    // Protected app-data paths as absolute CLI rules, merged into `--disallowedTools`.
+    let denies = crate::agreement::claude_appdata_denies(&spec.compiled, &spec.app_data);
+    merge_list(&mut args, "--disallowedTools", denies);
+
+    let mut settings = None;
+    if let Some(v) = &settings_json {
+        let p = spec.session_dir.join("settings.json");
+        write_json(&p, v)?;
+        args.push("--settings".into());
+        args.push(util::slash(&p));
+        settings = Some(p);
     }
 
     let mcp = spec.session_dir.join("mcp.json");
@@ -151,7 +188,35 @@ pub fn build(spec: &SessionSpec) -> CoreResult<Invocation> {
         args,
         mcp_config: mcp,
         settings,
+        classifier,
+        notice,
     })
+}
+
+/// Add `items` to the values of a variadic `flag` (creating it), without duplicates.
+fn merge_list(args: &mut Vec<String>, flag: &str, items: Vec<String>) {
+    if items.is_empty() {
+        return;
+    }
+    match args.iter().position(|a| a == flag) {
+        Some(i) => {
+            let end = args[i + 1..]
+                .iter()
+                .position(|a| a.starts_with("--"))
+                .map_or(args.len(), |j| i + 1 + j);
+            let fresh: Vec<String> = {
+                let mut seen: std::collections::HashSet<&String> = args[i + 1..end].iter().collect();
+                items.iter().filter(|s| seen.insert(s)).cloned().collect()
+            };
+            args.splice(end..end, fresh);
+        }
+        None => {
+            let mut seen = std::collections::HashSet::new();
+            let fresh: Vec<String> = items.into_iter().filter(|s| seen.insert(s.clone())).collect();
+            args.push(flag.into());
+            args.extend(fresh);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +244,160 @@ mod tests {
             app_data: PathBuf::from("C:/data/agentic-driver"),
             resume: resume.map(str::to_string),
             inherit_user_mcp: true,
+            permission_classifier: false,
+            project_root: dir.to_path_buf(),
         }
+    }
+
+    /// Values of a variadic flag.
+    fn values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        match args.iter().position(|a| a == flag) {
+            Some(i) => args[i + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .map(String::as_str)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn asks(inv: &Invocation) -> Vec<String> {
+        let s: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(inv.settings.as_ref().expect("settings")).unwrap(),
+        )
+        .unwrap();
+        s["permissions"]["ask"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn classifier_is_off_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        for preset in [Preset::Pair, Preset::Implementer, Preset::Advisor, Preset::Reviewer] {
+            let inv = build(&spec(d.path(), preset, None)).unwrap();
+            assert!(!inv.classifier);
+            assert!(inv.notice.is_none());
+            assert!(!values(&inv.args, "--permission-mode").contains(&"auto"));
+        }
+    }
+
+    #[test]
+    fn classifier_implementer_keeps_every_deny_and_ask() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("checkout");
+        let mut sp = spec(&d.path().join("wt"), Preset::Implementer, None);
+        sp.permission_classifier = true;
+        sp.project_root = root.clone();
+        // A user deny on a relative path and one on the shell.
+        let mut a = WorkingAgreement::default();
+        a.rules.push(driver_proto::PermissionRule {
+            action: driver_proto::RuleAction::Deny,
+            tool: "@edit".into(),
+            pattern: Some("secrets/**".into()),
+            reason: None,
+            source: driver_proto::RuleSource::User,
+        });
+        a.rules.push(driver_proto::PermissionRule {
+            action: driver_proto::RuleAction::Deny,
+            tool: "@shell".into(),
+            pattern: Some("rm -rf:*".into()),
+            reason: None,
+            source: driver_proto::RuleSource::User,
+        });
+        sp.compiled = crate::agreement::compile(&a, Some(Preset::Implementer), None, None);
+        let inv = build(&sp).unwrap();
+        assert!(inv.classifier);
+        assert!(inv.notice.is_none());
+        assert_eq!(values(&inv.args, "--permission-mode"), vec!["auto"]);
+        assert_eq!(inv.args.iter().filter(|a| *a == "--permission-mode").count(), 1);
+        assert_eq!(inv.args.iter().filter(|a| *a == "--disallowedTools").count(), 1);
+        let denied = values(&inv.args, "--disallowedTools");
+        let root_cli = crate::agreement::claude_abs_path(&root);
+        for want in [
+            // Rule-mode denies stay.
+            "Edit(.driver/project.toml)".to_string(),
+            "Bash(*core.token*)".to_string(),
+            "Read(//c/data/agentic-driver/core.token)".to_string(),
+            "Edit(//c/data/agentic-driver/projects/**)".to_string(),
+            "Bash(rm -rf:*)".to_string(),
+            "Edit(secrets/**)".to_string(),
+            // Classifier extras.
+            "PowerShell(*core.token*)".to_string(),
+            "PowerShell(rm -rf:*)".to_string(),
+            format!("Edit({root_cli}/.driver/project.toml)"),
+            format!("Edit({root_cli}/secrets/**)"),
+        ] {
+            assert!(denied.contains(&want.as_str()), "missing deny {want} in {denied:?}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(denied.iter().all(|d| seen.insert(*d)), "no duplicate denies");
+        let ask = asks(&inv);
+        for want in [
+            "Bash(git push:*)",
+            "PowerShell(git push:*)",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+        ] {
+            assert!(ask.iter().any(|a| a == want), "missing ask {want} in {ask:?}");
+        }
+        // Still routed through the bridge; allows unchanged.
+        assert!(inv
+            .args
+            .join(" ")
+            .contains("--permission-prompt-tool mcp__driver__permission_prompt"));
+        assert!(values(&inv.args, "--allowedTools").contains(&"Bash(git add:*)"));
+    }
+
+    #[test]
+    fn classifier_pair_in_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sp = spec(d.path(), Preset::Pair, None);
+        sp.permission_classifier = true;
+        let inv = build(&sp).unwrap();
+        assert!(inv.classifier);
+        assert_eq!(values(&inv.args, "--permission-mode"), vec!["auto"]);
+        // Same root and workspace: no absolute duplicates of relative rules.
+        let denied = values(&inv.args, "--disallowedTools");
+        assert!(denied.contains(&"Edit(.driver/project.toml)"));
+        assert!(!denied.iter().any(|d| d.starts_with("Edit(//") && d.ends_with(".driver/project.toml)")));
+        assert!(asks(&inv).iter().any(|a| a == "Edit"));
+    }
+
+    #[test]
+    fn classifier_falls_back_when_a_deny_cannot_be_expressed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sp = spec(d.path(), Preset::Implementer, None);
+        sp.permission_classifier = true;
+        let mut a = WorkingAgreement::default();
+        a.rules.push(driver_proto::PermissionRule {
+            action: driver_proto::RuleAction::Deny,
+            tool: "@read".into(),
+            pattern: Some("src/*.{pem,key}".into()),
+            reason: None,
+            source: driver_proto::RuleSource::User,
+        });
+        sp.compiled = crate::agreement::compile(&a, Some(Preset::Implementer), None, None);
+        let inv = build(&sp).unwrap();
+        assert!(!inv.classifier);
+        assert_eq!(values(&inv.args, "--permission-mode"), vec!["acceptEdits"]);
+        let n = inv.notice.expect("notice");
+        assert!(n.contains("src/*.{pem,key}"), "{n}");
+        assert!(n.contains("Inbox"), "{n}");
+    }
+
+    #[test]
+    fn auto_rejection_is_explained() {
+        let e = "Error: option '--permission-mode <mode>' argument 'auto' is invalid. Allowed choices are acceptEdits, bypassPermissions, default, plan.".to_string();
+        let m = super::super::process::explain_exit(e.clone());
+        assert!(m.starts_with("This Claude Code version does not offer auto mode"));
+        assert!(m.ends_with(&e));
+        assert_eq!(super::super::process::explain_exit("boom".into()), "boom");
     }
 
     #[test]

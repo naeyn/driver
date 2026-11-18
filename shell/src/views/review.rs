@@ -601,8 +601,17 @@ impl ReviewView {
         let Some(cs) = self.store.read(cx).changeset(&self.changeset_id).cloned() else {
             return;
         };
-        if matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts) {
-            self.store.update(cx, |s, cx| s.error(format!("{} no longer merges cleanly. Resume to rebase first.", cs.branch), cx));
+        if store::needs_update(&cs) {
+            // The same dialog as the core's refusal, with "Resolve in session" as its primary button.
+            let base = self.base_branch(cx);
+            let resolving = self.store.read(cx).is_resolving(&cs);
+            let message = if resolving {
+                format!("{} no longer merges cleanly into {base}; nothing was merged. Its session is resolving the conflicts now: merge the new revision when it lands.", cs.branch)
+            } else {
+                format!("{} no longer merges cleanly into {base}; nothing was merged.", cs.branch)
+            };
+            let refusal = GitRefusal { kind: "conflicts".into(), message, paths: cs.conflicts.clone(), worktree: None, detail: None };
+            self.store.update(cx, |s, cx| s.refusal("Approve & merge", refusal, Some(cs.id.clone()), cx));
             return;
         }
         let style = self.style(cx);
@@ -669,20 +678,28 @@ impl ReviewView {
         self.deciding = Some("Merging…");
         cx.notify();
         let fut = self.store.read(cx).core().approve_and_merge(self.changeset_id.clone(), style, message);
-        store::call_or(
-            &self.store,
-            cx,
-            "Merging",
-            fut,
-            |this: &mut Self, _, cx| {
+        // Not `store::call_or`: a refusal names the changeset, so a conflict offers "Resolve in session".
+        let store = self.store.downgrade();
+        let id = self.changeset_id.clone();
+        cx.spawn(async move |this, cx| {
+            let r = fut.await;
+            if let Err(e) = &r {
+                store.update(cx, |s, cx| s.report_for("Merging", e, Some(id), cx)).ok();
+            }
+            this.update(cx, |this, cx| {
                 this.deciding = None;
-                cx.emit(this.back_to_queue())
-            },
-            |this: &mut Self, _, cx| {
-                this.deciding = None;
-                cx.notify();
-            },
-        );
+                match r {
+                    Ok(()) => cx.emit(this.back_to_queue()),
+                    Err(_) => cx.notify(),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn base_branch(&self, cx: &App) -> String {
+        self.store.read(cx).project.as_ref().map(|p| p.base_branch.clone()).unwrap_or_else(|| "the base branch".into())
     }
 
     /// After a merge or discard: back to the queue, unless the user already went elsewhere.
@@ -738,9 +755,22 @@ impl ReviewView {
         });
     }
 
-    fn resume(&mut self, cx: &mut Context<Self>) {
-        let fut = self.store.read(cx).core().resume_to_rebase(self.changeset_id.clone());
-        store::fire(&self.store, cx, "Resuming to rebase", fut);
+    /// "Resolve in session": the session merges the base branch and resolves the conflicts; the
+    /// user lands in the session to watch it (the review shows "Resolving…" meanwhile).
+    fn resolve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cs) = self.store.read(cx).changeset(&self.changeset_id).cloned() else {
+            return;
+        };
+        if !store::needs_update(&cs) || self.store.read(cx).is_resolving(&cs) {
+            return;
+        }
+        if cs.session_id.is_none() {
+            let base = self.base_branch(cx);
+            self.store.update(cx, |s, cx| s.error(format!("{} has no session to resolve the conflicts; merge {base} into it by hand or discard it.", cs.branch), cx));
+            return;
+        }
+        let from = Route::Review(self.changeset_id.clone());
+        store::resolve_in_session(&self.store, cs.id.clone(), window, cx, move |_, session, _, cx| cx.emit(Nav::GoFrom { from, to: Route::Session(session) }));
     }
 
     // ---- rendering -----------------------------------------------------------------------------
@@ -751,9 +781,11 @@ impl ReviewView {
         let muted = theme.muted_foreground;
         let style = self.style(cx);
         let comments = self.model.comment_count();
-        let needs_update = matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts);
+        let needs_update = store::needs_update(cs);
         let session = cs.session_id.clone();
         let session_busy = session.as_deref().and_then(|s| self.store.read(cx).session(s)).is_some_and(|s| s.state.is_active());
+        let resolving = self.store.read(cx).is_resolving(cs);
+        let base = self.base_branch(cx);
         let deciding = self.deciding;
         let weak = cx.entity().downgrade();
         let style_menu = Button::new("merge-style").outline().small().label(style.label()).icon(IconName::ChevronDown).dropdown_menu(move |menu, _, _| {
@@ -800,7 +832,7 @@ impl ReviewView {
                                     .gap_2()
                                     .min_w_0()
                                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).truncate().child(card_title.unwrap_or_else(|| cs.title.clone())))
-                                    .child(mergeable_pill(cs.mergeable, cx)),
+                                    .child(merge_pill(cs.mergeable, resolving, cx)),
                             )
                             .child(
                                 h_flex()
@@ -853,12 +885,19 @@ impl ReviewView {
                     )
                     .when(needs_update, |d| {
                         d.child(
-                            Button::new("resume")
-                                .outline()
+                            Button::new("resolve")
+                                .primary()
                                 .small()
                                 .icon(X::GitCompare)
-                                .label("Resume to rebase")
-                                .on_click(cx.listener(|this, _, _, cx| this.resume(cx))),
+                                .label(if resolving { "Resolving…" } else { "Resolve in session" })
+                                .loading(resolving)
+                                .disabled(deciding.is_some() || cs.session_id.is_none())
+                                .tooltip_with_action(
+                                    if cs.session_id.is_some() { "Send the conflicts to the session to resolve" } else { "No session: merge the base branch by hand or discard" },
+                                    &ResolveInSession,
+                                    Some("Review"),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.resolve(window, cx))),
                         )
                     })
                     .child(
@@ -874,7 +913,8 @@ impl ReviewView {
                     .child(style_menu)
                     .child(
                         Button::new("approve")
-                            .primary()
+                            // While it conflicts, "Resolve in session" is the primary action.
+                            .map(|b| if needs_update { b.outline() } else { b.primary() })
                             .small()
                             .icon(X::GitMerge)
                             .label(if deciding == Some("Merging…") { "Merging…" } else { "Approve & merge" })
@@ -886,25 +926,7 @@ impl ReviewView {
             )
             .child(project_checks)
             .when(!cs.checks.is_empty(), |d| d.child(checks))
-            .when(needs_update, |d| {
-                d.child(
-                    h_flex()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().warning.opacity(0.12))
-                        .border_1()
-                        .border_color(cx.theme().warning.opacity(0.5))
-                        .text_sm()
-                        .child(Icon::new(IconName::TriangleAlert).small().text_color(warn_text(cx)))
-                        .child(div().flex_1().child(if cs.mergeable == Mergeable::Conflicts {
-                            "This branch conflicts with the base branch. Resume the session to rebase it and resolve the conflicts."
-                        } else {
-                            "The base branch moved and this branch no longer merges cleanly. Resume the session to rebase it and rerun the checks."
-                        })),
-                )
-            })
+            .when(needs_update, |d| d.child(self.render_conflict_banner(cs, &base, resolving, cx)))
             .when(cs.mergeable == Mergeable::Unknown && session_busy, |d| {
                 d.child(
                     h_flex()
@@ -915,6 +937,64 @@ impl ReviewView {
                         .child("The session is working on this branch; merging waits until it is done."),
                 )
             })
+    }
+
+    /// Why the changeset cannot merge, the conflicting files, and what "Resolve in session" does
+    /// (or that the session is on it).
+    fn render_conflict_banner(&self, cs: &Changeset, base: &str, resolving: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
+        let muted = theme.muted_foreground;
+        let text = if resolving {
+            format!("The session is merging {base} into {} and resolving the conflicts. A new revision lands here when its turn ends.", cs.branch)
+        } else if cs.session_id.is_none() {
+            format!("{} no longer merges cleanly into {base}, and it has no session to resolve that: merge {base} into it by hand, or discard it.", cs.branch)
+        } else {
+            format!(
+                "{} no longer merges cleanly into {base}{}. Resolve in session sends the conflicts to the session: it merges {base}, resolves them keeping both sides' intent, runs the checks and ends its turn with a new revision.",
+                cs.branch,
+                match cs.conflicts.len() {
+                    0 => String::new(),
+                    n => format!(" ({} conflicting)", plural(n, "file", "files")),
+                }
+            )
+        };
+        let shown = cs.conflicts.len().min(8);
+        let paths = v_flex().gap_0p5().children(cs.conflicts[..shown].iter().map(|p| {
+            h_flex()
+                .gap_1p5()
+                .text_xs()
+                .font_family(mono.clone())
+                .child(Icon::new(IconName::File).xsmall().text_color(muted))
+                .child(div().min_w_0().truncate().child(p.clone()))
+        }));
+        let (tint, icon) = if resolving {
+            (theme.blue, Spinner::new().xsmall().into_any_element())
+        } else {
+            (theme.warning, Icon::new(IconName::TriangleAlert).small().text_color(warn_text(cx)).into_any_element())
+        };
+        let theme = cx.theme();
+        h_flex()
+            .id("conflict-banner")
+            .items_start()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .bg(tint.opacity(0.12))
+            .border_1()
+            .border_color(tint.opacity(0.5))
+            .text_sm()
+            .child(div().pt_0p5().child(icon))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().whitespace_normal().child(text))
+                    .when(shown > 0 && !resolving, |d| d.child(paths))
+                    .when(cs.conflicts.len() > shown && !resolving, |d| d.child(div().text_xs().text_color(muted).child(format!("… and {} more", cs.conflicts.len() - shown)))),
+            )
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1393,6 +1473,7 @@ impl Render for ReviewView {
             .on_action(cx.listener(|this, _: &ApproveMerge, window, cx| this.approve(window, cx)))
             .on_action(cx.listener(|this, _: &Discard, window, cx| this.discard(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| this.toggle_wrap(cx)))
+            .on_action(cx.listener(|this, _: &ResolveInSession, window, cx| this.resolve(window, cx)))
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()

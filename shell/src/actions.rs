@@ -56,6 +56,8 @@ gpui_kit::actions!(
         Discard,
         RequestChanges,
         ToggleWrap,
+        // review, review queue, inbox: send a conflicting changeset back to its session
+        ResolveInSession,
         // inbox
         Allow,
         AllowForSession,
@@ -144,6 +146,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("k", SelectUp, Some("List")),
         KeyBinding::new("j", SelectDown, Some("List")),
         KeyBinding::new("enter", OpenSelected, Some("List")),
+        KeyBinding::new("ctrl-shift-r", ResolveInSession, Some("List")),
         // session
         KeyBinding::new("ctrl-l", FocusPrompt, Some("Session")),
         KeyBinding::new("ctrl-.", Interrupt, Some("Session")),
@@ -163,6 +166,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-enter", RequestChanges, Some("Review")),
         KeyBinding::new("ctrl-shift-backspace", Discard, Some("Review")),
         KeyBinding::new("alt-z", ToggleWrap, Some("Review")),
+        KeyBinding::new("ctrl-shift-r", ResolveInSession, Some("Review")),
         // inbox
         KeyBinding::new("a", Allow, Some("Inbox")),
         KeyBinding::new("shift-a", AllowForSession, Some("Inbox")),
@@ -172,6 +176,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("k", SelectUp, Some("Inbox")),
         KeyBinding::new("j", SelectDown, Some("Inbox")),
         KeyBinding::new("enter", OpenSelected, Some("Inbox")),
+        KeyBinding::new("ctrl-shift-r", ResolveInSession, Some("Inbox")),
         // detail panes: chords only, so inputs inside them keep their letters
         KeyBinding::new("ctrl-enter", AcceptItem, Some("Proposal")),
         KeyBinding::new("alt-e", EditItem, Some("Proposal")),

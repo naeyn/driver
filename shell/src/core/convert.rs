@@ -28,6 +28,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         session_cap: s.session_cap,
         max_tool_result_tokens: s.max_tool_result_tokens,
         audit: s.audit.clone(),
+        permission_classifier: s.permission_classifier,
     }
 }
 
@@ -44,6 +45,7 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.session_cap = s.session_cap.filter(|n| *n > 0);
     out.max_tool_result_tokens = s.max_tool_result_tokens;
     out.audit = s.audit.clone();
+    out.permission_classifier = s.permission_classifier;
     out
 }
 
@@ -180,6 +182,7 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         tool_scope: s.tool_scope,
         reverse: s.cards.is_some(),
         token_gate: s.token_gate,
+        permission_classifier: s.permission_classifier,
     }
 }
 
@@ -327,6 +330,11 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
             sys(format!("{verb}{by}: {}", tool_summary(tool_name, summary)))
         }
         EventData::PermissionCancelled { .. } => sys("Permission request cancelled.".into()),
+        EventData::ClassifierDenied { summary, reason, .. } => sys(format!(
+            "Blocked by Claude Code's classifier: {summary}{}",
+            reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+        )),
+        EventData::ClassifierInactive { reason } => sys(reason.clone()),
         EventData::ChangesetUpdated { revision, stats, needs_update, .. } => sys(format!(
             "Changeset updated (revision {revision}, {} {}, +{} −{}){}",
             stats.files,
@@ -429,6 +437,7 @@ pub fn changeset(c: &p::review::Changeset) -> Changeset {
         deletions: c.stats.deletions,
         checks: Vec::new(),
         mergeable,
+        conflicts: c.conflicts.clone(),
         created: time_ago(&c.created),
         revision: c.revision,
         changes_requested: c.state == ChangesetState::ChangesRequested,

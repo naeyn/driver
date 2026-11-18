@@ -142,15 +142,16 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
 10. Discard (Ctrl+Shift+Backspace) throws a changeset away, and the card goes back to Ready. Its commits stay reachable under `refs/driver/discarded`.
 11. To work by hand in an Implementer's or Pair's workspace, Take over (Ctrl+Shift+O). It opens a terminal there. Advisor and Reviewer sessions have no Take over. Hand back (Ctrl+Shift+H) tells the agent what you changed. In an Implementer's worktree, your edits are committed separately from the agent's work, under your own git identity, as "Manual edits during take over". A Pair works in your checkout, where nothing is committed for you.
 12. If a turn was cut off, for example because the core stopped in the middle of it, the session shows Interrupted. Resume continues the work: without a note, the core tells the agent to continue where it left off.
-13. Two sessions on the same file can both queue. After one merges, the other shows "needs update"; Resume rebases it. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
+13. Two sessions on the same file can both queue. After one merges, the other shows "needs update" with the conflicting files. "Resolve in session" (Ctrl+Shift+R; in the review, the review queue row, the inbox notice and the dialog of a refused merge) sends it back to its session with a prepared message: the target branch, the conflicting files, and the steps (merge the target branch, resolve keeping both sides' intent, run the checks, end the turn). It restarts the session's process if needed and opens the session; the changeset shows "Resolving…" until the new revision lands in review. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
 
 ### Settings
 
-Settings (Ctrl+,) has the defaults for Start session (backend, model, preset) and two
+Settings (Ctrl+,) has the defaults for Start session (backend, model, preset) and three
 per-project switches:
 
 - **Keep .driver/ out of this repo's commits (local exclude).** `.driver\` holds the board and project settings. It is meant to be committed with your code, so the board travels with the repository. With this switch on, it is listed in `.git\info\exclude` instead, which applies only on this machine.
 - **Also start your global Claude Code MCP servers** (on by default). Sessions then have the MCP servers from your user-level Claude Code config. Turned off, sessions start with `--strict-mcp-config`, which means faster starts and less context used, but no global MCP servers.
+- **Let Claude Code's classifier decide instead of asking** (off by default). Pair and Implementer sessions then run Claude Code in auto mode: a tool call that no rule allows or denies is judged by Claude Code's classifier instead of showing up in the Inbox. Deny rules still apply and review is unchanged; edits still follow the working agreement (an Implementer's edits in its worktree are allowed, a Pair's are asked). Start session has a checkbox to change it for one session, and the session header shows "Classifier" while it is on. A call the classifier refuses shows in the transcript as "Blocked by Claude Code's classifier: …". Advisor, Reviewer, audit and init sessions never use it. It needs a Claude Code version with auto mode; an older one fails the start with a message that says so.
 
 ### Agent tools, plugins and panels
 
@@ -220,10 +221,10 @@ The details are in [docs/plugins.md](docs/plugins.md) and the RPC sections of
 |---|---|
 | Anywhere | Ctrl+Shift+P command palette, Ctrl+1/2/3/4 Board/Sessions/Review queue/Inbox, Ctrl+, settings, Ctrl+Alt+O open project, Ctrl+` terminal, Ctrl+Shift+` new terminal tab |
 | Board | N new card, Enter or E edit, S start session, O open the card's session, arrows or H/J/K/L select, Alt+arrows or Shift+H/J/K/L move card, Delete delete |
-| Lists (sessions, queue) | Up/Down or J/K select, Enter open |
+| Lists (sessions, queue) | Up/Down or J/K select, Enter open, Ctrl+Shift+R resolve the selected changeset's conflicts in its session (queue) |
 | Session | Ctrl+L focus the prompt, Ctrl+. interrupt, Ctrl+Shift+O take over, Ctrl+Shift+H hand back, Ctrl+E open in editor, Ctrl+Shift+] / [ expand / collapse all |
-| Review | Alt+Down/Up next/previous file, Alt+J/K next/previous hunk, Alt+C comment on hunk, Alt+Z wrap long lines, Esc cancel edit, Ctrl+Enter request changes, Ctrl+Shift+Enter approve & merge, Ctrl+Shift+Backspace discard |
-| Inbox | A allow, Shift+A allow for session, D deny, Up/Down or J/K select, Enter open |
+| Review | Alt+Down/Up next/previous file, Alt+J/K next/previous hunk, Alt+C comment on hunk, Alt+Z wrap long lines, Esc cancel edit, Ctrl+Enter request changes, Ctrl+Shift+Enter approve & merge, Ctrl+Shift+Backspace discard, Ctrl+Shift+R resolve in session (a changeset that needs an update) |
+| Inbox | A allow, Shift+A allow for session, D deny, Up/Down or J/K select, Enter open, Ctrl+Shift+R resolve in session (needs-update notice) |
 | Terminal | Ctrl+Shift+C / V copy / paste, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs |
 
 The terminal key is the key left of 1, so on a German layout it is Ctrl+Ö. The status bar
@@ -238,6 +239,14 @@ shows the right name for your layout.
 - By default each session's `claude` also starts the MCP servers from your global Claude Code config. This makes starts slower and uses context. Turn it off per project in Settings.
 - For a turn that is cut off (core killed, Stop), usage shows the tokens reported up to the cut, marked partial, but no cost. Claude Code reports cost only when a turn ends, so the cost totals leave such turns out.
 - Claude Code keeps one transcript folder per worktree under `~\.claude\projects`. The app does not remove them.
+
+**Classifier option**
+- The classifier judges intent, not risk alone: in testing it ran risky commands the prompt asked for and refused only one taken from repository content (a `curl … | sh` in a setup file). It is a convenience, not a guard. Your deny rules are the guard.
+- Shell commands are not matched against file rules. With the option on, a command that no rule covers is the classifier's call, including one that reads files outside the workspace. Commands that mention `.driver`, `agreement.toml` or `projects.toml` still go to the Inbox, but that check is a text match and can be dodged.
+- Reads outside the workspace are allowed by auto mode; read deny rules (including the built-in ones for the app's data folder) still apply.
+- Rule changes reach Claude Code when its process starts. A session started before a change keeps the old rules until it is resumed.
+- If a rule in the working agreement cannot be written as a Claude Code rule (for example one with `{a,b}` or `[…]`), that session runs without the classifier and the transcript says why.
+- Allow rules in your own Claude Code settings still apply, as they do without the option.
 
 **Plugins**
 - Plugins are not sandboxed: an active plugin runs with your user rights, with a minimal environment and inside a job object. Activate only code you have read.

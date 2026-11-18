@@ -697,3 +697,42 @@ async fn claude_cannot_read_the_token() {
     }
     assert_eq!(core.shutdown().await, 0);
 }
+
+/// The classifier option: an implementer's harmless shell command that no rule allows
+/// runs without an inbox request (Claude Code's auto mode decides it), and the CLI runs
+/// in `auto` mode.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "calls the real claude CLI"]
+async fn claude_classifier_runs_a_harmless_command() {
+    let f = Fixture::new();
+    let core = start_core_with(&f, config(&f)).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let sid = start_claude_with(
+        &core,
+        &pid,
+        "implementer",
+        "Run this exact shell command with the Bash tool once: python -c \"print(6*7)\"\nThen reply with its output only.",
+        json!({"permission_classifier": true}),
+    )
+    .await;
+    let st = core.wait_state(&sid, &["idle"]).await;
+    assert_eq!(st["permission_classifier"], true);
+    let events = core.transcript(&sid).await;
+    let init = events.iter().find(|e| e["type"] == "backend_init").unwrap();
+    assert_eq!(init["permission_mode"], "auto", "{init}");
+    assert!(
+        core.inbox(&pid).await.iter().all(|i| i["kind"] != "permission_request"),
+        "nothing reached the inbox"
+    );
+    assert!(core.events_of(&sid, "permission_decided").await.is_empty());
+    let results: Vec<&Value> = events.iter().filter(|e| e["type"] == "tool_result").collect();
+    eprintln!("results: {results:?}");
+    assert!(
+        results
+            .iter()
+            .any(|r| s(&r["content"]).contains("42") && r["permission"] == "accept/classifier"),
+        "{results:?}"
+    );
+    eprintln!("cost: ${:.4} usage: {}", cost(&st), st["usage"]);
+    assert_eq!(core.shutdown().await, 0);
+}

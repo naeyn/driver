@@ -1,6 +1,10 @@
 //! Review queue: every changeset waiting for a decision.
 
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -8,7 +12,7 @@ use super::common::*;
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
-use crate::store::Store;
+use crate::store::{self, Store};
 
 pub struct ReviewQueueView {
     store: Entity<Store>,
@@ -59,6 +63,23 @@ impl ReviewQueueView {
             cx.emit(Nav::Go(Route::Review(c.id.clone())));
         }
     }
+
+    /// Ctrl+Shift+R: "Resolve in session" for the selected row.
+    fn resolve_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = ordered(&self.store.read(cx).changesets).get(self.selected) {
+            self.resolve(c.id.clone(), window, cx);
+        }
+    }
+
+    /// Sends a conflicting changeset back to its session and opens the session.
+    fn resolve(&mut self, id: ChangesetId, window: &mut Window, cx: &mut Context<Self>) {
+        let ok = self.store.read(cx).changeset(&id).is_some_and(|c| self.store.read(cx).can_resolve(c));
+        if ok {
+            store::resolve_in_session(&self.store, id, window, cx, |_, session, _, cx| {
+                cx.emit(Nav::GoFrom { from: Route::ReviewQueue, to: Route::Session(session) })
+            });
+        }
+    }
 }
 
 impl Render for ReviewQueueView {
@@ -68,6 +89,9 @@ impl Render for ReviewQueueView {
         let cards: Vec<Option<String>> = list.iter().map(|c| c.card_id.as_ref().and_then(|id| store.card(id)).map(|c| c.title.clone())).collect();
         self.selected = self.selected.min(list.len().saturating_sub(1));
         let ready = list.iter().filter(|c| c.mergeable == Mergeable::Clean).count();
+        let resolving: Vec<bool> = list.iter().map(|c| store.is_resolving(c)).collect();
+        let resolvable: Vec<bool> = list.iter().map(|c| store.can_resolve(c)).collect();
+        let any_resolvable = resolvable.iter().any(|r| *r);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let focused = self.focus.is_focused(window);
@@ -86,7 +110,7 @@ impl Render for ReviewQueueView {
             .child(div().w(px(120.)).child("SIZE"))
             .child(div().w(px(130.)).child("CHECKS"))
             .child(div().w(px(150.)).child("PROJECT CHECKS"))
-            .child(div().w(px(130.)).child("MERGE"));
+            .child(div().w(px(250.)).child("MERGE"));
 
         let mut rows = v_flex().id("queue-rows").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
         for (i, (c, card)) in list.iter().zip(cards).enumerate() {
@@ -143,7 +167,30 @@ impl Render for ReviewQueueView {
                                 d.child(div().text_xs().text_color(warn_text(cx)).child("old"))
                             }),
                     )
-                    .child(h_flex().w(px(130.)).child(mergeable_pill(c.mergeable, cx)))
+                    .child(
+                        h_flex()
+                            .w(px(250.))
+                            .gap_2()
+                            .child(merge_pill(c.mergeable, resolving[i], cx))
+                            // While its session resolves the conflicts, the pill says so.
+                            .when(resolvable[i], |d| {
+                                let id = id.clone();
+                                d.child(
+                                    Button::new(("queue-resolve", i))
+                                        .primary()
+                                        .xsmall()
+                                        .icon(X::GitCompare)
+                                        .label("Resolve in session")
+                                        .tooltip_with_action("Send the conflicts to the session to resolve", &ResolveInSession, Some("List"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            // Not the row's click (open the review).
+                                            cx.stop_propagation();
+                                            this.selected = i;
+                                            this.resolve(id.clone(), window, cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = i;
                         cx.emit(Nav::Go(Route::Review(id.clone())));
@@ -165,10 +212,12 @@ impl Render for ReviewQueueView {
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.select(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.select(1, cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+            .on_action(cx.listener(|this, _: &ResolveInSession, window, cx| this.resolve_selected(window, cx)))
             .child(
                 page_header("Review queue", Some(format!("{} waiting · {ready} ready to merge", list.len()).into()), cx)
                     .child(key_hint("up down", "select", cx))
-                    .child(key_hint("enter", "review", cx)),
+                    .child(key_hint("enter", "review", cx))
+                    .when(any_resolvable, |d| d.child(key_hint("ctrl-shift-r", "resolve in session", cx))),
             )
             .child(div().flex_1().min_h_0().child(body))
     }
