@@ -11,14 +11,23 @@
   running while you rebuild, its old executable is renamed aside (*.old) so the copy succeeds;
   the running core keeps using the old binary until it is stopped:
       dist\driverctl.exe call shutdown
+  or quit from the app with the power button (Ctrl+Shift+Q), or run .\run.ps1 -Stop.
 
 .PARAMETER NoBuild   Skip the cargo builds; only copy and launch.
 .PARAMETER NoLaunch  Build and copy only.
 .PARAMETER Socket    Passed to the shell as --socket (an isolated core for this window).
 .PARAMETER DataDir   Passed to the shell as --data-dir (where an isolated core keeps its data).
+.PARAMETER Shortcuts Also create "Agentic Driver" shortcuts (Desktop and Start Menu) to dist\driver-shell.exe,
+                     and "Stop Agentic Driver" (Start Menu) that runs -Stop.
+.PARAMETER Stop      Close Driver completely: the shell windows, then the core (sessions detach and
+                     resume with the next start). Nothing is built or launched.
 
 .EXAMPLE
   .\run.ps1
+.EXAMPLE
+  .\run.ps1 -NoBuild -NoLaunch -Shortcuts
+.EXAMPLE
+  .\run.ps1 -Stop
 .EXAMPLE
   .\run.ps1 -Socket driver-test -DataDir $env:TEMP\driver-test
 #>
@@ -26,11 +35,37 @@ param(
     [switch]$NoBuild,
     [switch]$NoLaunch,
     [string]$Socket,
-    [string]$DataDir
+    [string]$DataDir,
+    [switch]$Shortcuts,
+    [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $dist = Join-Path $root 'dist'
+
+if ($Stop) {
+    # Windows first: a running shell would start a new core as soon as the old one is gone.
+    $shells = @(Get-Process driver-shell -ErrorAction SilentlyContinue)
+    foreach ($p in $shells) { [void]$p.CloseMainWindow() }
+    foreach ($p in $shells) {
+        if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    $cores = @(Get-Process driver-core -ErrorAction SilentlyContinue)
+    if ($cores.Count -gt 0) {
+        $ctl = Join-Path $dist 'driverctl.exe'
+        if (Test-Path $ctl) {
+            $ErrorActionPreference = 'Continue'
+            & $ctl call shutdown *> $null
+            $ErrorActionPreference = 'Stop'
+        }
+        # shutdown detaches sessions first; give it time before forcing.
+        foreach ($p in $cores) {
+            if (-not $p.WaitForExit(10000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    Write-Host "== stopped $($shells.Count) window(s) and $($cores.Count) core(s)"
+    return
+}
 $coreTarget = Join-Path $root 'target-core'
 $shellTarget = Join-Path $root 'shell\target'
 
@@ -83,6 +118,31 @@ foreach ($f in $files) {
     }
 }
 Write-Host "== dist ready: $dist"
+
+if ($Shortcuts) {
+    $wsh = New-Object -ComObject WScript.Shell
+    $exe = Join-Path $dist 'driver-shell.exe'
+    $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Agentic Driver'
+    New-Item -ItemType Directory -Force $menu | Out-Null
+    function New-DriverShortcut([string]$Path, [string]$Target, [string]$Arguments, [string]$Icon, [string]$Description, [int]$Style) {
+        $l = $wsh.CreateShortcut($Path)
+        $l.TargetPath = $Target
+        $l.Arguments = $Arguments
+        $l.WorkingDirectory = $dist
+        $l.IconLocation = $Icon
+        $l.Description = $Description
+        $l.WindowStyle = $Style
+        $l.Save()
+    }
+    $desc = 'Agentic Driver (connects to the running core, or starts one)'
+    New-DriverShortcut (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Agentic Driver.lnk') $exe '' "$exe,0" $desc 1
+    New-DriverShortcut (Join-Path $menu 'Agentic Driver.lnk') $exe '' "$exe,0" $desc 1
+    # Hidden PowerShell running -Stop; shell32 icon 27 is the power symbol.
+    $stopArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$(Join-Path $root 'run.ps1')`" -Stop"
+    New-DriverShortcut (Join-Path $menu 'Stop Agentic Driver.lnk') 'powershell.exe' $stopArgs `
+        "$env:SystemRoot\System32\shell32.dll,27" 'Close the Driver windows and stop the core' 7
+    Write-Host "== shortcuts: Desktop > Agentic Driver; Start Menu > Agentic Driver (start and stop)"
+}
 
 if (-not $NoLaunch) {
     $shellArgs = @()

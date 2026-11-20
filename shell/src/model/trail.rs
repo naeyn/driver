@@ -215,7 +215,7 @@ impl TrailLog {
                 }
             }
             // Covered by the meta signal (outcome, tokens) or not part of the trail.
-            TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } => {}
+            TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } => {}
         }
     }
 

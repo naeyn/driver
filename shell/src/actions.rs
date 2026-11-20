@@ -22,6 +22,8 @@ gpui_kit::actions!(
         ToggleTheme,
         ToggleQuickChat,
         Quit,
+        /// Quit Driver completely: stop the core too (sessions detach and resume later).
+        QuitAll,
         // quick chat drawer
         CloseQuickChat,
         NewQuickChat,
@@ -46,6 +48,11 @@ gpui_kit::actions!(
         OpenSelected,
         // session
         FocusPrompt,
+        // the `/` skill picker over the message field
+        PickerUp,
+        PickerDown,
+        PickerAccept,
+        PickerClose,
         Interrupt,
         TakeOver,
         HandBack,
@@ -123,6 +130,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("ctrl-shift-`", NewTerminalTab, None),
         KeyBinding::new("ctrl-shift-p", CommandPalette, None),
+        KeyBinding::new("ctrl-shift-q", QuitAll, None),
         KeyBinding::new("ctrl-1", GoBoard, None),
         KeyBinding::new("ctrl-2", GoSessions, None),
         KeyBinding::new("ctrl-3", GoReviewQueue, None),
@@ -188,6 +196,12 @@ pub fn bind_keys(cx: &mut App) {
         // (model, effort) can be reached from the keyboard. Bound after the kit's own Input
         // bindings, so these win at the same depth.
         KeyBinding::new("tab", NextField, Some("TabLeaves > Input")),
+        // While the `/` skill picker is open (bound after TabLeaves so Tab picks a skill).
+        KeyBinding::new("up", PickerUp, Some("SkillPicker > Input")),
+        KeyBinding::new("down", PickerDown, Some("SkillPicker > Input")),
+        KeyBinding::new("tab", PickerAccept, Some("SkillPicker > Input")),
+        KeyBinding::new("enter", PickerAccept, Some("SkillPicker > Input")),
+        KeyBinding::new("escape", PickerClose, Some("SkillPicker > Input")),
         KeyBinding::new("shift-tab", PrevField, Some("TabLeaves > Input")),
         // review
         KeyBinding::new("alt-down", NextFile, Some("Review")),

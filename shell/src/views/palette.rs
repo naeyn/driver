@@ -40,6 +40,7 @@ pub enum Cmd {
     OpenProject(PathBuf),
     /// Hidden: only listed with `DRIVER_SHELL_DEBUG=1` (see `CoreClient::debug_drop_connection`).
     DebugDropConnection,
+    QuitAll,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +80,7 @@ pub enum IconKind {
     Manual,
     Import,
     Panel,
+    Power,
     Chat,
 }
 
@@ -94,6 +96,7 @@ impl IconKind {
             IconKind::Play => Icon::new(X::CirclePlay),
             IconKind::Terminal => Icon::new(X::Terminal),
             IconKind::Theme => IconName::Sun.into(),
+            IconKind::Power => Icon::new(X::Power),
             IconKind::Folder => IconName::FolderOpen.into(),
             IconKind::Permission => Icon::new(X::ShieldAlert),
             IconKind::Question => Icon::new(X::MessageCircleQuestionMark),
@@ -207,6 +210,10 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
     actions.push(e("New terminal tab", Some("ctrl-shift-`"), IconKind::Terminal, Cmd::NewTerminalTab));
     actions.push(e(if dark { "Switch to light theme" } else { "Switch to dark theme" }, None, IconKind::Theme, Cmd::ToggleTheme));
     actions.push(e("Open project folder…", Some("ctrl-alt-o"), IconKind::Folder, Cmd::OpenFolder));
+    actions.push(Entry {
+        keywords: ["quit", "exit", "stop core", "shutdown", "close everything"].map(Into::into).to_vec(),
+        ..e("Quit Driver (stop the core too)", Some("ctrl-shift-q"), IconKind::Power, Cmd::QuitAll)
+    });
     if store.debug {
         actions.push(e("Debug: drop the core connection (reconnect + resync)", None, IconKind::Notice, Cmd::DebugDropConnection));
     }

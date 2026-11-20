@@ -245,6 +245,7 @@ impl Transcript {
             }
             TranscriptEvent::TurnEnded { usage } => Some(self.push(NodeKind::TurnEnd { usage }, None)),
             TranscriptEvent::System { text } => Some(self.push(NodeKind::System { text }, None)),
+            TranscriptEvent::Skills { .. } => None,
         }
     }
 

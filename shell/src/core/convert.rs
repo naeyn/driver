@@ -327,6 +327,7 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
             (Some(c), None) if *c != 0 => sys(format!("Backend exited with code {c}.")),
             _ => vec![],
         },
+        EventData::BackendInit { skills, .. } if !skills.is_empty() => vec![TranscriptEvent::Skills { names: skills.clone() }],
         EventData::BackendInit { .. } => vec![],
         EventData::TaskStarted { description, background, .. } => {
             sys(format!("{} started: {description}", if *background { "Background task" } else { "Task" }))

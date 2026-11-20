@@ -459,6 +459,8 @@ pub enum TranscriptEvent {
     TurnEnded { usage: Usage },
     /// Lifecycle notes: interrupted, taken over, handed back, permission asked/answered.
     System { text: String },
+    /// The skills the backend listed to the agent at start (not shown; the `/` picker uses it).
+    Skills { names: Vec<String> },
 }
 
 /// Assembled by the core from recorded data on Take over (no model call).

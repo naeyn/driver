@@ -26,3 +26,4 @@ pub mod sidebar;
 pub mod skills;
 pub mod start_session;
 pub mod trails;
+pub mod skill_picker;

@@ -59,12 +59,16 @@ logged-in `claude` and cost a little. To run them:
 ```powershell
 .\run.ps1                 # build, copy to dist\, start the shell
 .\run.ps1 -NoBuild        # start the shell from dist\ as it is
+.\run.ps1 -Shortcuts      # also add Desktop / Start Menu shortcuts (start, and stop)
+.\run.ps1 -Stop           # close the windows and stop the core
 ```
 
 The shell looks for `driver-core.exe` next to itself (then `DRIVER_CORE`, then
-`target-core`). If no core is listening, it starts one. When you rebuild while a core is
-running, `run.ps1` renames the in-use binary to `*.old`. The old core keeps running until you
-stop it with `dist\driverctl.exe call shutdown`.
+`target-core`). If no core is listening, it starts one. Closing the window leaves the core
+running, so sessions keep going. To stop everything, use the power button at the bottom of the
+sidebar (or Ctrl+Shift+Q, or "Quit Driver" in the palette). Running sessions are detached and
+can be resumed after the next start. When you rebuild while a core is running, `run.ps1` renames
+the in-use binary to `*.old`. The old core keeps running until you stop it.
 
 To run an isolated instance (its own core, data and sessions), for example to try something
 on a throwaway repo:

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
+    button::ButtonVariant,
     h_flex,
     notification::Notification,
     h_resizable, resizable_panel, v_flex, v_resizable, ResizableState,
@@ -718,6 +719,7 @@ impl Workspace {
             Nav::ToggleTerminal => self.toggle_terminal(window, cx),
             Nav::ToggleQuickChat => self.toggle_quick(window, cx),
             Nav::ToggleTheme => self.toggle_theme(window, cx),
+            Nav::QuitAll => self.quit_all(window, cx),
             Nav::OpenFolder => self.open_folder(window, cx),
             Nav::SessionEvent { session_id, seq } => {
                 self.go(Route::Session(session_id.clone()), window, cx);
@@ -884,6 +886,52 @@ impl Workspace {
         window.refresh();
     }
 
+    /// "Quit Driver": stops the core as well as the window. Working sessions are named first;
+    /// they are detached, not lost, and resume with the next core.
+    fn quit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy: Vec<String> = self.store.read(cx).sessions.iter().filter(|s| s.state.is_active()).map(|s| s.title.clone()).collect();
+        if busy.is_empty() {
+            self.stop_and_quit(window, cx);
+            return;
+        }
+        let weak = cx.weak_entity();
+        let detail = match busy.as_slice() {
+            [one] => format!("\"{one}\" is still working. It stops now and can be resumed after the next start."),
+            many => format!("{} sessions are still working. They stop now and can be resumed after the next start.", many.len()),
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            alert
+                .title("Quit Driver and stop the core?")
+                .description(detail.clone())
+                .ok_text("Quit")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .centered()
+                .on_ok(move |_, window, cx| {
+                    weak.update(cx, |this, cx| this.stop_and_quit(window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn stop_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What closing the window would save; `cx.quit()` skips that path.
+        let wb = window.window_bounds();
+        cx.update_global::<UiPrefs, _>(|p, _| {
+            p.remember_bounds(wb);
+            p.flush();
+        });
+        self.panels.update(cx, |h, cx| h.shutdown(cx));
+        let stop = self.store.read(cx).core().stop_core();
+        self._tasks.push(cx.spawn(async move |_, cx| {
+            // Quit even if the core does not answer (not running, or stuck).
+            let timeout = cx.background_executor().timer(std::time::Duration::from_secs(3));
+            let _ = futures::future::select(stop, Box::pin(timeout)).await;
+            cx.update(|cx| cx.quit());
+        }));
+    }
+
     fn open_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -958,6 +1006,7 @@ impl Workspace {
                 self.open_terminal(cwd, "shell".into(), None, window, cx);
             }
             Cmd::ToggleTheme => self.toggle_theme(window, cx),
+            Cmd::QuitAll => self.quit_all(window, cx),
             Cmd::OpenFolder => self.open_folder(window, cx),
             Cmd::OpenProject(path) => self.store.update(cx, |s, cx| s.open_project(path, cx)),
             Cmd::DebugDropConnection => self.store.read(cx).core().debug_drop_connection(),
@@ -1117,6 +1166,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewSession, window, cx| this.new_session(window, cx)))
             .on_action(cx.listener(|this, _: &OpenProject, window, cx| this.open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| this.toggle_theme(window, cx)))
+            .on_action(cx.listener(|this, _: &QuitAll, window, cx| this.quit_all(window, cx)))
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePanelDock, _, cx| this.panels.update(cx, |p, cx| p.toggle_dock(cx))))
             .on_action(cx.listener(|this, _: &FocusPanel, window, cx| this.focus_panel(window, cx)))

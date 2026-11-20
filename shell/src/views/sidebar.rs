@@ -300,6 +300,14 @@ impl Render for Sidebar {
                             .selected(self.terminal_open)
                             .tooltip(format!("Terminal ({})", crate::actions::keys_label(crate::actions::terminal_keys(cx))))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::ToggleTerminal))),
+                    )
+                    .child(
+                        Button::new("sb-quit")
+                            .ghost()
+                            .small()
+                            .icon(X::Power)
+                            .tooltip("Quit Driver and stop the core (Ctrl+Shift+Q)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::QuitAll))),
                     ),
             )
     }

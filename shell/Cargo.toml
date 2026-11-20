@@ -48,3 +48,7 @@ debug = "line-tables-only"
 # GPUI is unusably slow fully unoptimized; optimize dependencies only.
 [profile.dev.package."*"]
 opt-level = 2
+
+[build-dependencies]
+# Embeds resources/driver.ico (build.rs).
+embed-resource = "=3.0.12"

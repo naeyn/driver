@@ -1458,6 +1458,7 @@ dependencies = [
  "anyhow",
  "dirs 6.0.0",
  "driver-proto",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "parking_lot",

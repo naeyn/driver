@@ -18,6 +18,7 @@ use gpui_kit::*;
 use super::common::*;
 use super::question::{QuestionEvent, QuestionForm, question_icon};
 use super::run_options::RunOptions;
+use super::skill_picker::{self, SkillChoice, SkillPicker};
 use super::trails::{TrailsEvent, TrailsView};
 use crate::actions::*;
 use crate::assets::X;
@@ -37,6 +38,8 @@ pub struct SessionView {
     transcript: Transcript,
     scroller: Entity<MessageScrollerState>,
     prompt: Entity<TextareaState>,
+    /// The `/` skill picker over the message field.
+    skills: SkillPicker,
     handback_note: Entity<InputState>,
     perm_message: Entity<InputState>,
     /// The form for the question the agent waits on (kept while the same question is open).
@@ -134,10 +137,17 @@ impl SessionView {
                 this.open_pending_terminal(cx);
                 cx.notify()
             }),
-            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = ev {
-                    this.send(window, cx);
+            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                // Enter picks a skill while the picker is open (the key binding does the same;
+                // this covers an Enter that reaches the field anyway).
+                InputEvent::PressEnter { shift: false, .. } if this.picker_open(cx) => this.picker_accept(window, cx),
+                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::Change => {
+                    this.skills.selected = 0;
+                    this.refresh_known_skills(cx);
+                    cx.notify();
                 }
+                _ => {}
             }),
             cx.subscribe_in(&handback_note, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -151,6 +161,7 @@ impl SessionView {
             transcript: Transcript::default(),
             scroller,
             prompt,
+            skills: SkillPicker::default(),
             handback_note,
             perm_message,
             question: None,
@@ -213,6 +224,11 @@ impl SessionView {
     }
 
     fn got_page(&mut self, page: TranscriptPage, cx: &mut Context<Self>) {
+        for (_, e) in &page.events {
+            if let TranscriptEvent::Skills { names } = e {
+                self.skills.set_session(names);
+            }
+        }
         self.trail.update(cx, |t, cx| {
             if t.apply_page(&page.events, &page.meta) {
                 cx.notify();
@@ -282,6 +298,72 @@ impl SessionView {
         cx.notify();
     }
 
+    fn picker_matches(&self, cx: &App) -> Vec<SkillChoice> {
+        self.skills.matches(&self.prompt.read(cx).value())
+    }
+
+    fn picker_open(&self, cx: &App) -> bool {
+        !self.picker_matches(cx).is_empty()
+    }
+
+    /// Fetches the project's skills (names and descriptions) once the field starts with `/`,
+    /// again after instructions changed.
+    fn refresh_known_skills(&mut self, cx: &mut Context<Self>) {
+        if SkillPicker::query(&self.prompt.read(cx).value()).is_none() {
+            return;
+        }
+        let rev = self.store.read(cx).instructions_rev;
+        if self.skills.known_rev == Some(rev) {
+            return;
+        }
+        self.skills.known_rev = Some(rev); // one fetch per revision, even if it fails
+        let fut = self.store.read(cx).core().skill_list();
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = fut.await else { return };
+            let known = list
+                .into_iter()
+                .filter(|s| s.scope == audit::SkillScope::Project)
+                .map(|s| SkillChoice { name: s.name, description: s.description })
+                .collect();
+            this.update(cx, |this, cx| {
+                this.skills.set_known(known, rev);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn picker_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.picker_matches(cx).len();
+        self.skills.step(delta, len);
+        cx.notify();
+    }
+
+    fn picker_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.picker_matches(cx);
+        if let Some(c) = self.skills.current(&matches) {
+            self.insert_skill(&c.name, window, cx);
+        }
+    }
+
+    fn insert_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = format!("/{name} ");
+        let end = text.len();
+        self.prompt.update(cx, |p, cx| {
+            p.set_value(text, window, cx);
+            p.set_selected_range(end..end, cx);
+        });
+        self.prompt.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn picker_close(&mut self, cx: &mut Context<Self>) {
+        let text = self.prompt.read(cx).value().to_string();
+        self.skills.dismiss(&text);
+        cx.notify();
+    }
+
     /// `ui/message` from a plugin panel: the text becomes a draft in the message field. It is
     /// never sent from here; the user edits and sends it.
     pub fn insert_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,6 +413,11 @@ impl SessionView {
             }
         });
         self.last_seq = seq;
+        for e in &events {
+            if let TranscriptEvent::Skills { names } = e {
+                self.skills.set_session(names);
+            }
+        }
         let up = self.transcript.apply_seq(seq, events);
         self.apply_rows(up, cx);
     }
@@ -1388,6 +1475,7 @@ impl SessionView {
             ),
             (None, false) => (status_icon, status),
         };
+        let picks = self.picker_matches(cx);
         let blocked = matches!(s.state, SessionState::WaitingPermission | SessionState::WaitingAnswer | SessionState::Finished) || s.stopping;
         v_flex()
             .flex_none()
@@ -1397,7 +1485,28 @@ impl SessionView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(tab_leaves(div().px_1().pt_1()).child(Textarea::new(&self.prompt).appearance(false)))
+            .when(!picks.is_empty(), |d| {
+                let weak = cx.weak_entity();
+                d.child(skill_picker::render_list(
+                    &picks,
+                    self.skills.selected,
+                    move |name, window, cx| {
+                        weak.update(cx, |this, cx| this.insert_skill(name, window, cx)).ok();
+                    },
+                    cx,
+                ))
+            })
+            .child(
+                tab_leaves(div().px_1().pt_1()).child(
+                    div()
+                        .when(!picks.is_empty(), |d| d.key_context("SkillPicker"))
+                        .on_action(cx.listener(|this, _: &PickerUp, _, cx| this.picker_step(-1, cx)))
+                        .on_action(cx.listener(|this, _: &PickerDown, _, cx| this.picker_step(1, cx)))
+                        .on_action(cx.listener(|this, _: &PickerAccept, window, cx| this.picker_accept(window, cx)))
+                        .on_action(cx.listener(|this, _: &PickerClose, _, cx| this.picker_close(cx)))
+                        .child(Textarea::new(&self.prompt).appearance(false)),
+                ),
+            )
             .child(
                 h_flex()
                     .px_3()

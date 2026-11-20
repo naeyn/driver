@@ -57,6 +57,7 @@ pub enum Nav {
     /// Show or hide the quick chat drawer.
     ToggleQuickChat,
     ToggleTheme,
+    QuitAll,
     /// Show the folder picker to open a project.
     OpenFolder,
 }

@@ -15,8 +15,9 @@
 //!   `project.snapshot` for the open project and [`CoreEvent::Resynced`] so views refetch
 //!   transcripts and diffs after their last seen `seq` / `revision`; the same on `lagged`.
 //!
-//! The shell never stops the core: it does not call `shutdown` when the window closes, so
-//! sessions keep running without a UI and the next window reconnects to them.
+//! Closing the window leaves the core running, so sessions keep going without a UI and the
+//! next window reconnects to them. Only "Quit Driver" ([`CoreClient::stop_core`]) calls
+//! `shutdown`, and after it the loop no longer starts a core.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -80,6 +81,8 @@ struct Inner {
     mirror: Mutex<Mirror>,
     /// The data dir the core reported in `initialize` (where its caller token lives).
     token_dir_hint: Mutex<Option<PathBuf>>,
+    /// Set by [`CoreClient::stop_core`]: the connection loop no longer starts a core.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 /// The few proto objects the client keeps to translate notifications (session titles for
@@ -156,6 +159,7 @@ impl RealCore {
             connection: Mutex::new(Connection::Connecting { detail: "Connecting to the core".into() }),
             mirror: Mutex::new(Mirror::default()),
             token_dir_hint: Mutex::new(None),
+            stopping: Default::default(),
         });
         let thread_inner = inner.clone();
         std::thread::Builder::new()
@@ -510,7 +514,7 @@ async fn connection_loop(inner: Arc<Inner>, mut req_rx: mpsc::UnboundedReceiver<
         });
         let stream = match connect(&inner.socket).await {
             Ok(s) => Ok(s),
-            Err(first) if last_spawn.is_none_or(|t| t.elapsed() >= SPAWN_INTERVAL) => {
+            Err(first) if !inner.stopping.load(std::sync::atomic::Ordering::SeqCst) && last_spawn.is_none_or(|t| t.elapsed() >= SPAWN_INTERVAL) => {
                 last_spawn = Some(Instant::now());
                 match spawn_core(&inner.socket, inner.data_dir.as_deref()) {
                     Ok((child, bin, log)) => {
@@ -953,6 +957,16 @@ impl CoreClient for RealCore {
         // The connection thread answers this sentinel itself and drops the stream; the reply
         // is not awaited.
         drop(self.inner.call_raw(DEBUG_DROP_CONNECTION, Value::Null));
+    }
+
+    fn stop_core(&self) -> CoreResult<()> {
+        self.inner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fut = self.inner.call::<m::Shutdown>(m::Empty {});
+        async move {
+            fut.await?;
+            Ok(())
+        }
+        .boxed()
     }
 
     fn recent_projects(&self) -> CoreResult<Vec<RecentProject>> {

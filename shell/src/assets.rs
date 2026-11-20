@@ -38,6 +38,7 @@ gpui_kit::assets::icon_assets!(
         ArrowLeftRight,
         LogIn,
         LogOut,
+        Power,
         Trash,
         Archive,
         ListChecks,

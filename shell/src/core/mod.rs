@@ -125,6 +125,12 @@ pub trait CoreClient: Send + Sync + 'static {
     /// the core stays up, so the reconnect + resync path can be exercised on demand.
     fn debug_drop_connection(&self) {}
 
+    /// Quit Driver completely: asks the core to shut down (`shutdown`; sessions are detached and
+    /// resume with the next core) and keeps this client from starting a new one.
+    fn stop_core(&self) -> CoreResult<()> {
+        Box::pin(async { Ok(()) })
+    }
+
     // Plugins (`plugin.*`) of the open project.
     fn plugins(&self) -> CoreResult<Vec<PluginInfo>>;
     /// Approves the plugin's command and capabilities as the user saw them: `fingerprint` is the
