@@ -16,6 +16,7 @@ use crate::methods::{InitStatusInfo, PluginRef};
 use crate::inbox::InboxItem;
 use crate::permission::PermissionRequest;
 use crate::project::Project;
+use crate::question::QuestionRequest;
 use crate::review::Changeset;
 use crate::session::Session;
 
@@ -52,6 +53,10 @@ notifications! {
     PermissionRequested = "permission.requested" (PermissionRequest);
     /// A request was decided or cancelled.
     PermissionResolved = "permission.resolved" (PermissionRequest);
+    /// The agent asked the user a question (or presented a plan); it waits.
+    QuestionRequested = "question.requested" (QuestionRequest);
+    /// A question was answered, skipped or withdrawn.
+    QuestionResolved = "question.resolved" (QuestionRequest);
     InboxUpdated = "inbox.updated" (InboxItem);
     ProjectUpdated = "project.updated" (Project);
     AgreementUpdated = "agreement.updated" (AgreementParams);

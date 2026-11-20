@@ -38,6 +38,7 @@ pub fn project(root: &Path) -> ProjectInfo {
             default_backend: Backend::ClaudeCode,
             default_preset: Preset::Implementer,
             default_model: "sonnet".into(),
+            default_effort: None,
             merge_style: MergeStyle::Squash,
             inherit_user_mcp: true,
             keep_driver_local: false,
@@ -100,10 +101,13 @@ fn session(id: &str, card: Option<&str>, title: &str, preset: Preset, state: Ses
         backend: Backend::ClaudeCode,
         preset,
         model: "sonnet".into(),
+        model_choice: Some("sonnet".into()),
+        effort: None,
         state,
         workspace: PathBuf::from(workspace),
         branch: branch.map(Into::into),
         started: started.into(),
+        created_at: format!("2026-11-18T09:{:02}:00Z", id.trim_start_matches("s-").parse::<u32>().unwrap_or(0) % 60),
         usage: Usage {
             input_tokens: (cost * 180_000.0) as u64,
             output_tokens: (cost * 21_000.0) as u64,
@@ -120,6 +124,7 @@ fn session(id: &str, card: Option<&str>, title: &str, preset: Preset, state: Ses
         reverse: false,
         token_gate: None,
         permission_classifier: false,
+        archived: false,
     }
 }
 

@@ -14,7 +14,7 @@ use crate::core::*;
 pub enum StoreEvent {
     ProjectOpened,
     /// Live transcript events of one session (see `CoreEvent::Transcript`).
-    Transcript { session_id: SessionId, seq: i64, events: Vec<TranscriptEvent> },
+    Transcript { session_id: SessionId, seq: i64, meta: EventMeta, events: Vec<TranscriptEvent> },
     /// Notifications may have been missed; views refetch their own data (transcript after the
     /// last seen seq, the diff of an open review).
     Resynced,
@@ -44,9 +44,12 @@ pub struct Store {
     pub recent: Vec<RecentProject>,
     pub project: Option<ProjectInfo>,
     pub cards: Vec<Card>,
+    /// Sessions of the project, without the quick chats (those are in `quick`).
     pub sessions: Vec<Session>,
     pub changesets: Vec<Changeset>,
     pub inbox: Vec<InboxItem>,
+    /// The project's quick chats (active and archived).
+    pub quick: QuickChats,
     pub opening: bool,
     /// The last folder opened is not a git repository (welcome view: offer `git init`).
     pub not_git: Option<std::path::PathBuf>,
@@ -97,6 +100,7 @@ impl Store {
             sessions: Vec::new(),
             changesets: Vec::new(),
             inbox: Vec::new(),
+            quick: QuickChats::default(),
             opening: false,
             not_git: None,
             backend_problem: None,
@@ -192,9 +196,10 @@ impl Store {
         let changed = self.project.as_ref().map(|p| &p.id) != snap.project.as_ref().map(|p| &p.id);
         self.project = snap.project;
         self.cards = snap.cards;
-        self.sessions = snap.sessions;
+        self.sessions = snap.sessions.into_iter().filter(|s| !s.is_quick()).collect();
         self.changesets = snap.changesets;
         self.inbox = snap.inbox;
+        self.quick = snap.quick;
         if changed {
             self.plugins.clear();
             self.init_outcomes.clear();
@@ -292,13 +297,15 @@ impl Store {
             CoreEvent::ProjectUpdated(p) => self.project = Some(p),
             CoreEvent::CardUpserted(c) => upsert(&mut self.cards, c, |a, b| a.id == b.id),
             CoreEvent::CardRemoved(id) => self.cards.retain(|c| c.id != id),
+            // Quick chats are kept apart: not in the Sessions list, the board or the counts.
+            CoreEvent::SessionUpserted(s) if s.is_quick() => self.quick.upsert(s),
             CoreEvent::SessionUpserted(s) => upsert(&mut self.sessions, s, |a, b| a.id == b.id),
             CoreEvent::ChangesetUpserted(c) => upsert(&mut self.changesets, c, |a, b| a.id == b.id),
             CoreEvent::ChangesetRemoved(id) => self.changesets.retain(|c| c.id != id),
             CoreEvent::InboxUpserted(i) => upsert(&mut self.inbox, i, |a, b| a.id == b.id),
             CoreEvent::InboxRemoved(id) => self.inbox.retain(|i| i.id != id),
-            CoreEvent::Transcript { session_id, seq, events } => {
-                cx.emit(StoreEvent::Transcript { session_id, seq, events });
+            CoreEvent::Transcript { session_id, seq, meta, events } => {
+                cx.emit(StoreEvent::Transcript { session_id, seq, meta, events });
                 return false;
             }
             CoreEvent::Connection(c) => {
@@ -423,8 +430,14 @@ impl Store {
         self.cards.iter().find(|c| c.id == id)
     }
 
+    /// A session or quick chat by id.
     pub fn session(&self, id: &str) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.id == id)
+        self.sessions.iter().find(|s| s.id == id).or_else(|| self.quick.find(id))
+    }
+
+    /// Whether `id` is one of the project's quick chats.
+    pub fn is_quick_chat(&self, id: &str) -> bool {
+        self.quick.find(id).is_some()
     }
 
     pub fn changeset(&self, id: &str) -> Option<&Changeset> {
@@ -440,6 +453,18 @@ impl Store {
             InboxKind::Permission(p) if p.session_id == session => Some((i, p)),
             _ => None,
         })
+    }
+
+    /// The open question the session's agent waits on (the oldest, if it asked more than one).
+    pub fn question_for_session(&self, session: &str) -> Option<(&InboxItem, &QuestionRequest)> {
+        self.inbox.iter().find_map(|i| match &i.kind {
+            InboxKind::Question(q) if q.session_id.0 == session => Some((i, q.as_ref())),
+            _ => None,
+        })
+    }
+
+    pub fn question_count(&self) -> usize {
+        self.inbox.iter().filter(|i| matches!(i.kind, InboxKind::Question(_))).count()
     }
 
     pub fn review_count(&self) -> usize {

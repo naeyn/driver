@@ -43,6 +43,8 @@ pub mod permissions;
 pub mod plugins;
 pub mod procs;
 pub mod project;
+pub mod questions;
+pub mod quick;
 pub mod review;
 pub mod server;
 pub mod sessions;

@@ -113,6 +113,13 @@ pub trait CoreClient: Send + Sync + 'static {
     // Inbox
     fn answer_permission(&self, item: InboxId, decision: PermissionDecision, message: Option<String>) -> CoreResult<()>;
     fn resolve_inbox(&self, item: InboxId, action: InboxAction) -> CoreResult<()>;
+    /// Answers a question the agent asked (`question.answer`): one answer per question, in
+    /// order. `skip` declines to answer instead (the agent is told so, with `message` as the
+    /// user's note). `request` is the question's id, not its inbox item's.
+    fn answer_question(&self, request: String, answers: Vec<QuestionAnswer>, skip: bool, message: Option<String>) -> CoreResult<()> {
+        let _ = (request, answers, skip, message);
+        unsupported("question.answer")
+    }
 
     /// Debug hook (palette, only with `DRIVER_SHELL_DEBUG=1`): drop the live connection while
     /// the core stays up, so the reconnect + resync path can be exercised on demand.
@@ -154,6 +161,34 @@ pub trait CoreClient: Send + Sync + 'static {
     fn panel_read_resource(&self, plugin: String, uri: String) -> CoreResult<serde_json::Value>;
     /// `ui/message` from a panel: becomes a draft (`CoreEvent::SessionDraft`); never sent.
     fn panel_message(&self, plugin: String, panel: Option<String>, session_id: Option<SessionId>, text: String) -> CoreResult<()>;
+
+    // Live session options and quick chat (`session.set_options`, `quick.*`). The defaults
+    // answer like a core without them.
+    /// `session.set_options`: model and/or effort for the session's next turn. `None` leaves a
+    /// value as it is, `Some(None)` goes back to the backend's default. An idle backend process
+    /// restarts through its resume on the next message.
+    fn set_session_options(&self, _session: SessionId, _model: Option<Option<String>>, _effort: Option<Option<Effort>>) -> CoreResult<()> {
+        unsupported("session.set_options")
+    }
+    /// `quick.list`: the active quick chat and the archived ones (newest first). The shell gets
+    /// the same from the project snapshot and `session.upserted`; this is for re-reads.
+    #[allow(dead_code)]
+    fn quick_list(&self) -> CoreResult<QuickChats> {
+        Box::pin(async { Ok(QuickChats::default()) })
+    }
+    /// `quick.send`: a message to the active quick chat, starting it (in the user's checkout)
+    /// when it is empty. Returns the chat's session id.
+    fn quick_send(&self, _text: String, _model: Option<String>, _effort: Option<Effort>) -> CoreResult<SessionId> {
+        unsupported("quick.send")
+    }
+    /// `quick.new`: archives the active chat; the next message starts a new one.
+    fn quick_new(&self) -> CoreResult<()> {
+        unsupported("quick.new")
+    }
+    /// `quick.open`: makes an archived chat the active one again.
+    fn quick_open(&self, _session: SessionId) -> CoreResult<()> {
+        unsupported("quick.open")
+    }
 
     // Audit loop (`audit.*`, `proposal.*`, `check.*`). The defaults answer like a core without
     // the audit methods (-32601), so an older core degrades to "not available" instead of failing.

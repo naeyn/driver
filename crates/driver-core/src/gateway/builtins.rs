@@ -115,7 +115,10 @@ fn defs() -> Vec<ToolDef> {
     let card_id = json!({"type": "string"});
     let no_focus = Access::Presets(vec![Preset::Advisor, Preset::Pair, Preset::Implementer]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
+    // Board tools that create, change or focus cards: task sessions only (a quick chat
+    // has no card and makes none).
     let work = Scopes::Only(vec![ToolScope::Work]);
+    let work_or_quick = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]);
     vec![
         ToolDef::new(
             "board.list",
@@ -214,7 +217,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { plugin_scaffold(&cx, parse(a)?).await }),
         )
-        .scopes(work)
+        .scopes(work_or_quick)
         .access(Access::Editing),
         ToolDef::new(
             "log.events",

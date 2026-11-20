@@ -411,12 +411,16 @@ impl InstructionsView {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .child(empty_state(
-                    X::BookOpen,
-                    "No manual guide",
-                    "The manual guide (.driver/manual.md) tells you how to build, run and test the project by hand when you take over from an agent. Audits can propose one; or start from the template.",
-                    cx,
-                ))
+                .child(
+                    // empty_state fills its parent; here it only takes its own height so the
+                    // button sits right below the text.
+                    div().flex_none().child(empty_state(
+                        X::BookOpen,
+                        "No manual guide",
+                        "The manual guide (.driver/manual.md) tells you how to build, run and test the project by hand when you take over from an agent. Audits can propose one; or start from the template.",
+                        cx,
+                    )),
+                )
                 .child(Button::new("manual-create").primary().icon(IconName::Plus).label("Create from template").on_click(cx.listener(|this, _, _, cx| this.ensure_manual(cx))))
                 .into_any_element();
         };
@@ -547,7 +551,12 @@ impl Render for InstructionsView {
                 .on_action(cx.listener(|this, _: &ItemTerminal, _, cx| this.terminal(cx)))
                 .on_action(cx.listener(|this, _: &ItemEditor, _, cx| this.editor(cx)))
                 .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.editor(cx)))
-                .child(div().size_full().max_w(px(900.)).px_6().py_5().child(self.render_manual(&m, cx)))
+                .child(if m.is_some() {
+                    div().size_full().max_w(px(900.)).px_6().py_5().child(self.render_manual(&m, cx))
+                } else {
+                    // The empty state centres in the whole pane, not in the reading column.
+                    div().size_full().child(self.render_manual(&m, cx))
+                })
                 .into_any_element()
         } else {
             let list = self.render_list(window, cx);

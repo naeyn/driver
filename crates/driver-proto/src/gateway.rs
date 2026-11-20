@@ -36,6 +36,9 @@ pub enum ToolScope {
     Audit,
     /// Init-mode sessions (project setup): the work tools plus setup tools.
     Init,
+    /// Quick chats (`quick.*`): a light conversation in the user's checkout. The work
+    /// tools minus the board tools that create, change or focus cards.
+    Quick,
 }
 
 impl ToolScope {
@@ -44,10 +47,18 @@ impl ToolScope {
             ToolScope::Work => "work",
             ToolScope::Audit => "audit",
             ToolScope::Init => "init",
+            ToolScope::Quick => "quick",
         }
     }
     pub fn is_work(&self) -> bool {
         *self == ToolScope::Work
+    }
+    /// Audit and init sessions: read-only, token-gated, not mined for audit signals.
+    pub fn is_audit_like(&self) -> bool {
+        matches!(self, ToolScope::Audit | ToolScope::Init)
+    }
+    pub fn is_quick(&self) -> bool {
+        *self == ToolScope::Quick
     }
 }
 

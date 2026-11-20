@@ -18,6 +18,7 @@ use gpui_kit::*;
 use super::code_viewer::CodeViewer;
 use super::common::*;
 use super::proposal::{ProposalEvent, ProposalView, evidence_list};
+use super::question::{QuestionEvent, QuestionForm, question_icon};
 use super::run_picker::RunPicker;
 use super::session::clip;
 use crate::actions::*;
@@ -35,6 +36,8 @@ pub struct InboxView {
     message: Entity<InputState>,
     /// Detail of the selected proposal (kept while the same proposal stays selected).
     proposal: Option<(Entity<ProposalView>, [Subscription; 2])>,
+    /// Form of the selected question (kept while the same question stays selected).
+    question: Option<(Entity<QuestionForm>, Subscription)>,
     /// Code of the selected activation request: (plugin, fingerprint, viewer).
     code: Option<(String, String, Entity<CodeViewer>)>,
     /// Backend and model for "Run audit" on a hint.
@@ -56,18 +59,20 @@ impl Focusable for InboxView {
 fn rank(item: &InboxItem) -> u8 {
     match item.kind {
         InboxKind::Permission(_) => 0,
-        InboxKind::TokenGate(_) => 1,
-        InboxKind::PluginActivation(_) => 2,
-        InboxKind::FailedSession(_) => 3,
-        InboxKind::InitOutcome { .. } => 4,
-        InboxKind::Proposal(_) => 5,
-        InboxKind::Hint(_) => 6,
-        InboxKind::Notice(_) => 7,
-        InboxKind::Leftover(_) => 8,
+        InboxKind::Question(_) => 1,
+        InboxKind::TokenGate(_) => 2,
+        InboxKind::PluginActivation(_) => 3,
+        InboxKind::FailedSession(_) => 4,
+        InboxKind::InitOutcome { .. } => 5,
+        InboxKind::Proposal(_) => 6,
+        InboxKind::Hint(_) => 7,
+        InboxKind::Notice(_) => 8,
+        InboxKind::Leftover(_) => 9,
     }
 }
 
-/// Permission requests first (an agent is blocked on them), then failures, notices, leftovers.
+/// Permission requests and questions first (an agent is blocked on them), then failures,
+/// notices, leftovers.
 /// Stable within a group, so the core's order (oldest first) is kept.
 pub fn ordered(items: &[InboxItem]) -> Vec<InboxItem> {
     let mut v = items.to_vec();
@@ -78,6 +83,7 @@ pub fn ordered(items: &[InboxItem]) -> Vec<InboxItem> {
 fn group_label(item: &InboxItem) -> &'static str {
     match item.kind {
         InboxKind::Permission(_) => "PERMISSION REQUESTS",
+        InboxKind::Question(_) => "QUESTIONS FROM AGENTS",
         InboxKind::FailedSession(_) => "FAILED SESSIONS",
         InboxKind::Notice(_) => "NOTICES",
         InboxKind::Leftover(_) => "LEFT OVER AFTER A CRASH",
@@ -110,6 +116,7 @@ impl InboxView {
             scroll: ScrollHandle::new(),
             message,
             proposal: None,
+            question: None,
             code: None,
             run,
             detail_focus: cx.focus_handle(),
@@ -226,6 +233,13 @@ impl InboxView {
                 let h = self.message.focus_handle(cx);
                 h.focus(window, cx);
             }
+            InboxKind::Question(_) => {
+                if let Some((form, _)) = &self.question {
+                    let h = form.focus_handle(cx);
+                    window.focus(&h, cx);
+                    cx.notify();
+                }
+            }
             InboxKind::FailedSession(f) => cx.emit(Nav::Go(Route::Session(f.session_id))),
             InboxKind::Leftover(_) if item.actions.contains(&InboxAction::OpenAsReview) => self.resolve(InboxAction::OpenAsReview, cx),
             InboxKind::Leftover(_) => {}
@@ -256,6 +270,15 @@ impl InboxView {
             let selected = i == self.selected;
             let (icon, color, title, sub): (Icon, Hsla, String, String) = match &item.kind {
                 InboxKind::Permission(p) => (Icon::new(X::ShieldAlert), warn_text(cx), format!("Allow {}?", p.tool), format!("{} · {}", p.session_title, tool_summary(&p.tool, &p.input))),
+                InboxKind::Question(q) => {
+                    let session = self.store.read(cx).session(&q.session_id.0).map(|s| s.title.clone()).unwrap_or_else(|| q.session_id.0.clone());
+                    let what = match q.kind {
+                        QuestionKind::Plan => "plan approval".to_string(),
+                        QuestionKind::Ask => q.questions.iter().map(|x| x.header.as_str()).filter(|h| !h.is_empty()).collect::<Vec<_>>().join(" · "),
+                    };
+                    let sub = if what.is_empty() { session } else { format!("{session} · {what}") };
+                    (question_icon(), warn_text(cx), q.summary(), sub)
+                }
                 InboxKind::FailedSession(f) => (Icon::new(X::OctagonX), theme.danger, f.session_title.clone(), f.error.lines().next().unwrap_or_default().to_string()),
                 InboxKind::Notice(n) => (Icon::new(X::Info), if n.needs_update { warn_text(cx) } else { theme.blue }, n.title.clone(), n.detail.lines().next().unwrap_or_default().to_string()),
                 InboxKind::Leftover(l) => (
@@ -401,6 +424,27 @@ impl InboxView {
                             ),
                     ),
             )
+    }
+
+    fn render_question(&self, item: &InboxItem, q: &QuestionRequest, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let title = self.store.read(cx).session(&q.session_id.0).map(|s| s.title.clone()).unwrap_or_else(|| "Session".into());
+        let link = self.session_link(q.session_id.0.clone(), title, cx);
+        let by = if q.kind == QuestionKind::Plan { "Presented by" } else { "Asked by" };
+        let meta = h_flex().gap_1p5().text_sm().text_color(muted).child(by).child(link).child(format!("· {}", item.created)).into_any_element();
+        let heading = match q.kind {
+            QuestionKind::Plan => "Approve the plan?".to_string(),
+            QuestionKind::Ask if q.questions.len() > 1 => format!("{} questions from the agent", q.questions.len()),
+            QuestionKind::Ask => "A question from the agent".to_string(),
+        };
+        v_flex()
+            .gap_4()
+            .child(self.detail_header(question_icon(), warn_text(cx), heading, meta, cx))
+            .child(div().text_sm().text_color(muted).child("Nothing answers this for you: the agent waits until you answer or skip."))
+            .child(match &self.question {
+                Some((form, _)) => div().child(form.clone()),
+                None => div(),
+            })
     }
 
     fn render_leftover(&self, item: &InboxItem, l: &Leftover, cx: &mut Context<Self>) -> Div {
@@ -621,6 +665,18 @@ impl InboxView {
                 }
             },
             _ => self.proposal = None,
+        }
+        match item.map(|i| &i.kind) {
+            Some(InboxKind::Question(q)) => {
+                if !self.question.as_ref().is_some_and(|(f, _)| f.read(cx).id() == q.id.as_str()) {
+                    let form = cx.new(|cx| QuestionForm::new(self.store.clone(), (**q).clone(), true, window, cx));
+                    let sub = cx.subscribe_in(&form, window, |this, _, ev: &QuestionEvent, window, cx| match ev {
+                        QuestionEvent::Done => this.back_to_list(window, cx),
+                    });
+                    self.question = Some((form, sub));
+                }
+            }
+            _ => self.question = None,
         }
         match item.map(|i| &i.kind) {
             Some(InboxKind::PluginActivation(r)) => {
@@ -980,7 +1036,7 @@ impl Render for InboxView {
         let items = self.items(cx);
         self.selected = self.selected.min(items.len().saturating_sub(1));
         self.sync_detail(items.get(self.selected), window, cx);
-        let perms = items.iter().filter(|i| matches!(i.kind, InboxKind::Permission(_))).count();
+        let perms = items.iter().filter(|i| matches!(i.kind, InboxKind::Permission(_) | InboxKind::Question(_))).count();
         let subtitle = match (items.len(), perms) {
             (0, _) => "nothing waiting".to_string(),
             (n, 0) => plural(n, "item", "items"),
@@ -989,12 +1045,13 @@ impl Render for InboxView {
         let header = page_header("Inbox", Some(subtitle.into()), cx).child(key_hint("up down", "select", cx)).child(key_hint("enter", "act", cx));
 
         let body = if items.is_empty() {
-            empty_state(IconName::Inbox, "Inbox zero", "Permission requests, plugins waiting for activation, audit hints, proposals, failed sessions, notices and crash leftovers show up here.", cx).into_any_element()
+            empty_state(IconName::Inbox, "Inbox zero", "Permission requests, questions from agents, plugins waiting for activation, audit hints, proposals, failed sessions, notices and crash leftovers show up here.", cx).into_any_element()
         } else {
             let list = self.render_list(&items, window, cx);
             let item = items[self.selected].clone();
             let detail = match &item.kind {
                 InboxKind::Permission(p) => self.render_permission(&item, p, cx),
+                InboxKind::Question(q) => self.render_question(&item, q, cx),
                 InboxKind::Leftover(l) => self.render_leftover(&item, l, cx),
                 InboxKind::FailedSession(f) => self.render_failed(&item, f, cx),
                 InboxKind::Notice(n) => self.render_notice(&item, n, cx),
@@ -1060,8 +1117,28 @@ mod tests {
         let failed = InboxKind::FailedSession(FailedSession { session_id: "s".into(), session_title: String::new(), error: String::new() });
         let perm = |t: &str| InboxKind::Permission(PermissionRequest { session_id: "s".into(), session_title: String::new(), tool: t.into(), input: String::new(), diff_preview: None });
         let notice = InboxKind::Notice(InboxNotice { title: String::new(), detail: String::new(), session_id: None, changeset_id: None, needs_update: true });
-        let v = ordered(&[item("1", leftover), item("2", perm("Bash")), item("5", notice), item("3", failed), item("4", perm("Edit"))]);
+        let question = InboxKind::Question(Box::new(QuestionRequest {
+            id: driver_proto::ids::QuestionRequestId::new("q-1"),
+            project_id: driver_proto::ids::ProjectId::new("p"),
+            session_id: driver_proto::ids::SessionId::new("s"),
+            card_id: None,
+            kind: QuestionKind::Ask,
+            tool_name: "AskUserQuestion".into(),
+            tool_use_id: None,
+            input: serde_json::Value::Null,
+            questions: vec![],
+            plan: None,
+            plan_file: None,
+            state: QuestionState::Pending,
+            answers: vec![],
+            message: None,
+            created: String::new(),
+            resolved: None,
+        }));
+        let v = ordered(&[item("1", leftover), item("2", perm("Bash")), item("5", notice), item("6", question), item("3", failed), item("4", perm("Edit"))]);
         let ids: Vec<_> = v.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["2", "4", "3", "5", "1"]);
+        // Questions block an agent like permissions do: right after them, before failures.
+        assert_eq!(ids, ["2", "4", "6", "3", "5", "1"]);
+        assert_eq!(group_label(&v[2]), "QUESTIONS FROM AGENTS");
     }
 }

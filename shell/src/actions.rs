@@ -20,7 +20,14 @@ gpui_kit::actions!(
         NewSession,
         OpenProject,
         ToggleTheme,
+        ToggleQuickChat,
         Quit,
+        // quick chat drawer
+        CloseQuickChat,
+        NewQuickChat,
+        // message fields that Tab leaves (views::common::tab_leaves)
+        NextField,
+        PrevField,
         // board
         NewCard,
         EditCard,
@@ -69,6 +76,18 @@ gpui_kit::actions!(
         DismissItem,
         RunItem,
         Back,
+        // a question the agent asked (option lists of the question form)
+        PickOption1,
+        PickOption2,
+        PickOption3,
+        PickOption4,
+        PickOption5,
+        PickOption6,
+        PickOption7,
+        PickOption8,
+        PickOption9,
+        SendAnswer,
+        SkipQuestion,
         // catalog views (plugins, skills, guidelines, checks, manual, import)
         ItemActivate,
         ItemDisable,
@@ -116,6 +135,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", TogglePanelDock, None),
         KeyBinding::new("ctrl-shift-j", FocusPanel, None),
         KeyBinding::new("ctrl-alt-o", OpenProject, None),
+        // quick chat drawer (ctrl-` is the terminal)
+        KeyBinding::new("ctrl-j", ToggleQuickChat, None),
         // board
         KeyBinding::new("n", NewCard, Some("Board")),
         KeyBinding::new("ctrl-l", FocusPrompt, Some("Board")),
@@ -155,6 +176,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-e", OpenEditor, Some("Session")),
         KeyBinding::new("ctrl-shift-]", ExpandAll, Some("Session")),
         KeyBinding::new("ctrl-shift-[", CollapseAll, Some("Session")),
+        // quick chat: Esc closes (interrupts while the agent works); ctrl-c interrupts outside a
+        // selection (the message field copies a selection first)
+        KeyBinding::new("escape", CloseQuickChat, Some("QuickChat")),
+        KeyBinding::new("ctrl-c", Interrupt, Some("QuickChat")),
+        KeyBinding::new("alt-a", Allow, Some("QuickChat")),
+        KeyBinding::new("alt-s", AllowForSession, Some("QuickChat")),
+        KeyBinding::new("alt-d", Deny, Some("QuickChat")),
+        KeyBinding::new("alt-n", NewQuickChat, Some("QuickChat")),
+        // Tab / Shift+Tab leave a message field instead of indenting, so the pickers next to it
+        // (model, effort) can be reached from the keyboard. Bound after the kit's own Input
+        // bindings, so these win at the same depth.
+        KeyBinding::new("tab", NextField, Some("TabLeaves > Input")),
+        KeyBinding::new("shift-tab", PrevField, Some("TabLeaves > Input")),
         // review
         KeyBinding::new("alt-down", NextFile, Some("Review")),
         KeyBinding::new("alt-up", PrevFile, Some("Review")),
@@ -191,6 +225,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-enter", AcceptItem, Some("TokenGate")),
         KeyBinding::new("alt-r", RejectItem, Some("TokenGate")),
         KeyBinding::new("escape", Back, Some("TokenGate")),
+        // a question the agent asked: plain keys on the focused option list (the free-text
+        // fields sit outside the "Question" context, so they keep their digits); Esc in a
+        // free-text field goes back to its options
+        KeyBinding::new("1", PickOption1, Some("Question")),
+        KeyBinding::new("2", PickOption2, Some("Question")),
+        KeyBinding::new("3", PickOption3, Some("Question")),
+        KeyBinding::new("4", PickOption4, Some("Question")),
+        KeyBinding::new("5", PickOption5, Some("Question")),
+        KeyBinding::new("6", PickOption6, Some("Question")),
+        KeyBinding::new("7", PickOption7, Some("Question")),
+        KeyBinding::new("8", PickOption8, Some("Question")),
+        KeyBinding::new("9", PickOption9, Some("Question")),
+        KeyBinding::new("up", SelectUp, Some("Question")),
+        KeyBinding::new("down", SelectDown, Some("Question")),
+        KeyBinding::new("enter", SendAnswer, Some("Question")),
+        KeyBinding::new("escape", SkipQuestion, Some("Question")),
+        KeyBinding::new("escape", Back, Some("QuestionOther")),
         // a paused audit or import session: continue / stop
         KeyBinding::new("alt-c", AcceptItem, Some("Session")),
         KeyBinding::new("alt-s", RejectItem, Some("Session")),

@@ -19,6 +19,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         default_backend: Backend::ClaudeCode,
         default_preset: preset(s.default_preset),
         default_model: s.default_model.clone().unwrap_or_default(),
+        default_effort: s.default_effort,
         merge_style: match s.merge_style {
             p::project::MergeStyle::Squash => MergeStyle::Squash,
             p::project::MergeStyle::Merge => MergeStyle::MergeCommit,
@@ -39,6 +40,7 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.default_backend = p::ids::BackendId::claude_code();
     out.default_preset = preset_to_proto(s.default_preset);
     out.default_model = Some(s.default_model.trim().to_string()).filter(|m| !m.is_empty());
+    out.default_effort = s.default_effort;
     out.merge_style = merge_style_to_proto(s.merge_style);
     out.inherit_user_mcp = s.inherit_user_mcp;
     out.commit_rule = if s.keep_driver_local { p::project::CommitRule::ExcludeLocally } else { p::project::CommitRule::Commit };
@@ -143,6 +145,7 @@ pub fn session_state(s: p::session::SessionState) -> SessionState {
         S::Starting => SessionState::Starting,
         S::Running => SessionState::Running,
         S::WaitingPermission => SessionState::WaitingPermission,
+        S::WaitingAnswer => SessionState::WaitingAnswer,
         S::Idle => SessionState::Idle,
         S::Interrupted => SessionState::Interrupted,
         S::TakenOver => SessionState::TakenOver,
@@ -169,10 +172,13 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         backend: Backend::ClaudeCode,
         preset: preset(s.preset),
         model: s.reported_model.clone().or_else(|| s.model.clone()).unwrap_or_else(|| "default".into()),
+        model_choice: s.model.clone(),
+        effort: s.effort,
         state: session_state(s.state),
         workspace: PathBuf::from(&s.workspace.path),
         branch: s.workspace.branch.clone(),
         started: time_ago(&s.created),
+        created_at: s.created.clone(),
         usage: usage(&s.usage, 0),
         pending_permission,
         error: s.error.clone(),
@@ -183,6 +189,7 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         reverse: s.cards.is_some(),
         token_gate: s.token_gate,
         permission_classifier: s.permission_classifier,
+        archived: s.archived,
     }
 }
 
@@ -219,6 +226,24 @@ pub fn tool_summary(tool_name: &str, summary: &str) -> String {
         _ if summary.is_empty() => tool_name.to_string(),
         _ => format!("{tool_name} {summary}"),
     }
+}
+
+/// When the event happened, and its meaning for the Trails view.
+pub fn event_meta(ev: &p::event::Event) -> EventMeta {
+    let signal = match &ev.data {
+        EventData::PermissionRequested { .. } | EventData::QuestionAsked { .. } => Some(Signal::Waiting),
+        EventData::PermissionDecided { .. } | EventData::PermissionCancelled { .. } | EventData::QuestionResolved { .. } => Some(Signal::Answered),
+        EventData::ChangesetUpdated { stats, .. } => Some(Signal::Changeset { additions: stats.additions, deletions: stats.deletions }),
+        EventData::CheckRun { status, .. } => Some(Signal::Check { passed: matches!(status, p::audit::CheckStatus::Passed) }),
+        EventData::TaskStarted { .. } => Some(Signal::TaskStarted),
+        EventData::TaskFinished { .. } => Some(Signal::TaskFinished),
+        EventData::TurnEnded { outcome, usage: u, .. } => {
+            Some(Signal::TurnEnded { completed: matches!(outcome, TurnOutcome::Completed), output_tokens: u.output_tokens })
+        }
+        EventData::Error { .. } => Some(Signal::Error),
+        _ => None,
+    };
+    EventMeta { at_ms: parse_rfc3339_ms(&ev.at).unwrap_or(0), signal }
 }
 
 /// One core event as transcript events. Most events are one entry; a few lifecycle events are
@@ -330,6 +355,10 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
             sys(format!("{verb}{by}: {}", tool_summary(tool_name, summary)))
         }
         EventData::PermissionCancelled { .. } => sys("Permission request cancelled.".into()),
+        EventData::QuestionAsked { kind, questions, .. } => sys(question_asked_line(*kind, questions)),
+        EventData::QuestionResolved { kind, state, answers, message, .. } => {
+            sys(question_resolved_line(*kind, *state, answers, message.as_deref()))
+        }
         EventData::ClassifierDenied { summary, reason, .. } => sys(format!(
             "Blocked by Claude Code's classifier: {summary}{}",
             reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
@@ -381,6 +410,56 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         | EventData::AgreementChanged { .. } => vec![],
     }
 }
+
+/// "Asked you: Which colour? (+1 more)" / "Plan presented for your approval."
+pub fn question_asked_line(kind: QuestionKind, questions: &[Question]) -> String {
+    match kind {
+        QuestionKind::Plan => "Plan presented for your approval.".into(),
+        QuestionKind::Ask => {
+            let first = questions.first().map(|q| q.question.trim()).unwrap_or("a question");
+            match questions.len() {
+                0 | 1 => format!("Asked you: {first}"),
+                n => format!("Asked you: {first} (+{} more)", n - 1),
+            }
+        }
+    }
+}
+
+/// "You answered: Colour = Red" / "Plan approved." / "Question skipped." / "Question withdrawn (...)".
+pub fn question_resolved_line(kind: QuestionKind, state: QuestionState, answers: &[QuestionAnswer], message: Option<&str>) -> String {
+    let note = message.map(str::trim).filter(|m| !m.is_empty());
+    match (kind, state) {
+        (_, QuestionState::Pending) => "Question pending.".into(),
+        (QuestionKind::Plan, QuestionState::Answered) => {
+            let a = answers.first().cloned().unwrap_or_default();
+            if a.selected.iter().any(|l| l == PLAN_APPROVE) {
+                "Plan approved.".into()
+            } else {
+                match a.other.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+                    Some(f) => format!("Plan not approved; keep planning. Feedback: {f}"),
+                    None => "Plan not approved; keep planning.".into(),
+                }
+            }
+        }
+        (QuestionKind::Ask, QuestionState::Answered) => {
+            let parts: Vec<String> = answers.iter().map(QuestionAnswer::text).collect();
+            format!("You answered: {}", parts.join(" · "))
+        }
+        (_, QuestionState::Skipped) => match note {
+            Some(n) => format!("You skipped the question: {n}"),
+            None => "You skipped the question.".into(),
+        },
+        (_, QuestionState::Cancelled) => match note {
+            Some(n) => format!("Question withdrawn before an answer ({n})."),
+            None => "Question withdrawn before an answer.".into(),
+        },
+    }
+}
+
+/// The option of a plan approval that approves (the core's label).
+pub const PLAN_APPROVE: &str = "Approve";
+/// The option of a plan approval that keeps planning.
+pub const PLAN_KEEP: &str = "Keep planning";
 
 fn plural_files(n: usize) -> String {
     if n == 1 { "1 file".into() } else { format!("{n} files") }
@@ -532,6 +611,12 @@ pub fn inbox_item(i: &p::inbox::InboxItem, session_title: impl Fn(&str) -> Optio
     };
     let kind = match i.kind {
         K::PermissionRequest => return None,
+        // Only a pending question is shown; a settled one leaves the inbox with its item.
+        K::Question => match &i.question {
+            Some(q) if q.state == QuestionState::Pending => InboxKind::Question(Box::new(q.clone())),
+            Some(_) => return None,
+            None => notice(),
+        },
         K::Leftover => {
             let l = i.leftover.clone().unwrap_or(p::inbox::Leftover { worktree: None, branch: None, dirty: false, unmerged_commits: 0 });
             InboxKind::Leftover(Leftover {
@@ -626,6 +711,16 @@ pub fn error(e: RpcError) -> CoreError {
 
 /// Seconds since the Unix epoch for an RFC 3339 timestamp (`2026-11-16T18:14:24.669Z`,
 /// `...+01:00`). `None` if it does not parse.
+/// Like `parse_rfc3339`, in milliseconds (keeps the fraction).
+pub fn parse_rfc3339_ms(ts: &str) -> Option<i64> {
+    let secs = parse_rfc3339(ts)?;
+    let frac = ts.get(19..).and_then(|r| r.strip_prefix('.')).map(|r| {
+        let digits: String = r.chars().take_while(char::is_ascii_digit).take(3).collect();
+        format!("{digits:0<3}").parse::<i64>().unwrap_or(0)
+    });
+    Some(secs * 1000 + frac.unwrap_or(0))
+}
+
 pub fn parse_rfc3339(ts: &str) -> Option<i64> {
     let b = ts.as_bytes();
     if b.len() < 19 {

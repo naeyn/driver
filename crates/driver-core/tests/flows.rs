@@ -3,7 +3,8 @@
 //! prompts, so permission routing goes backend → bridge → core → client → back.
 //!
 //! Fake script lines (one per message line): `@write <path> <text>`, `@bash <cmd>`,
-//! `@todo <text>`, `@sleep <ms>`; anything else is acknowledged.
+//! `@todo <text>`, `@sleep <ms>`; anything else is acknowledged. Questions to the user
+//! (`@ask`, `@plan`) are tested in `questions.rs`.
 
 #[macro_use]
 mod common;

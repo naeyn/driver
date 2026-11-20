@@ -53,6 +53,7 @@ pub mod kind {
     pub const SESSION: &str = "session";
     pub const CHANGESET: &str = "changeset";
     pub const PERMISSION: &str = "permission";
+    pub const QUESTION: &str = "question";
     pub const INBOX: &str = "inbox";
 }
 

@@ -95,8 +95,10 @@ impl Client {
                     Err(e) => tracing::warn!("client: bad line from core: {e}"),
                 }
             }
+            // Mark closed before failing the open calls: a call registered after the
+            // clear then sees the flag (see `call_value`), so none waits forever.
+            closed_tx.send_replace(true);
             pending_r.lock().unwrap().clear();
-            let _ = closed_tx.send(true);
         });
 
         Ok(Client {
@@ -198,6 +200,11 @@ impl Client {
         let id = RequestId::Num(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
+        // A closed connection never answers; the reader fails only the calls it saw.
+        if *self.closed.borrow() {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(ClientError::Closed);
+        }
         let line = Message::Request(Request::new(id.clone(), method, params)).to_line();
         if self.out.send(line).is_err() {
             self.pending.lock().unwrap().remove(&id);
@@ -224,5 +231,31 @@ impl Client {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interprocess::local_socket::tokio::prelude::*;
+    use std::time::Duration;
+
+    /// A call on a connection the core already closed fails at once instead of waiting
+    /// forever (the mcp-bridge sends `bridge.cancel` after its backend went away; with
+    /// a dead core it must still exit).
+    #[tokio::test]
+    async fn a_call_after_the_core_closed_fails() {
+        let name = format!("driver-test-client-{}", crate::util::short_id("c"));
+        let listener = transport::listen(&name).unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.map(drop) });
+        let c = Client::connect(&name).await.unwrap();
+        accept.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), c.closed())
+            .await
+            .expect("the client notices the closed connection");
+        let r = tokio::time::timeout(Duration::from_secs(10), c.call_value("ping", Value::Null))
+            .await
+            .expect("a call on a closed connection must not hang");
+        assert!(matches!(r, Err(ClientError::Closed)), "{r:?}");
     }
 }

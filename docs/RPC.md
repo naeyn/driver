@@ -21,7 +21,16 @@ The classifier option added `ProjectSettings.permission_classifier`,
 `SessionStartExtra.permission_classifier`, `Session.permission_classifier` and
 `EventData::{ClassifierDenied, ClassifierInactive}`. "Resolve in session" added the
 method `review.resolve_conflicts` (`ReviewResolveConflictsParams`) and
-`Changeset.conflicts`.
+`Changeset.conflicts`. Questions added the methods `question.list` /
+`question.answer`, the notifications `question.requested` / `question.resolved`,
+`ProjectSnapshotResult.questions`, `InboxItem.question` and the enum variants
+`SessionState::WaitingAnswer`, `InboxKind::Question` and
+`EventData::{QuestionAsked, QuestionResolved}`.
+Effort and quick chat added `Effort`, `SessionStartParams.effort`, `Session.effort`,
+`Session.archived`, `ProjectSettings.default_effort`, `BackendInfo.efforts`,
+`BackendCapabilities.effort_selection`, the methods `session.set_options` and
+`quick.get` / `quick.send` / `quick.new` / `quick.list` / `quick.open`, and the enum
+variant `ToolScope::Quick`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -188,6 +197,8 @@ commands. So each connection gets a role from the credential it sends in
 | `changeset.updated` | `Changeset` | Any change to a changeset. A higher `revision` than the one shown means the diff changed (§5). |
 | `permission.requested` | `PermissionRequest` | A request waits for the user. |
 | `permission.resolved` | `PermissionRequest` | Decided by the user or a rule, or cancelled (interrupt, take-over, stop, core exit). |
+| `question.requested` | `QuestionRequest` | The agent asked the user a question or presented a plan; it waits (see Questions). |
+| `question.resolved` | `QuestionRequest` | Answered, skipped, or withdrawn (`cancelled`: interrupt, take-over, stop, the backend's own cancel, core restart). |
 | `inbox.updated` | `InboxItem` | Item added or resolved. |
 | `project.updated` | `Project` | Settings changed, or the project was opened or closed. |
 | `agreement.updated` | `{project_id, agreement}` | |
@@ -211,7 +222,7 @@ copy without asking again.
 
 - **After `lagged`.** For every project the client shows, call
   `project.snapshot {project_id}` and replace the local copies of the project, cards,
-  sessions, queue, inbox and permissions. For every open transcript, call
+  sessions, queue, inbox, permissions and questions. For every open transcript, call
   `session.transcript {session_id, after_seq: <highest seq the client has>}` (page
   while `more`). Keep processing notifications while doing this. Duplicates are
   harmless: objects are full replacements, and events are de-duplicated by `seq`.
@@ -244,7 +255,7 @@ fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
 | `shutdown` | `{}` → `{}` | Kills backends, keeps state, exits with code 0. |
 | `subscribe` | `SubscribeParams` → `{last_seq}` | |
 | `unsubscribe` | `{}` → `{}` | |
-| `backend.list` | `{}` → `{backends: [BackendInfo]}` | `claude-code` (`available` if the CLI was found on `PATH`, in `~/.local/bin`, in `%APPDATA%\npm`, or at `DRIVER_CLAUDE_BIN`), plus the scripted `fake` with `--enable-fake-backend` (tests). Includes capabilities and model aliases. Looks again for a missing backend, and asks an installed Claude Code whether it is logged in (`claude auth status`, about 0.2 s): if not, `problem` holds what the user should do. `problem` is absent when the backend is ready or the core cannot tell. |
+| `backend.list` | `{}` → `{backends: [BackendInfo]}` | `claude-code` (`available` if the CLI was found on `PATH`, in `~/.local/bin`, in `%APPDATA%\npm`, or at `DRIVER_CLAUDE_BIN`), plus the scripted `fake` with `--enable-fake-backend` (tests). Includes capabilities, model aliases and `efforts` (the reasoning effort levels the backend accepts, lowest first: `low`, `medium`, `high`, `xhigh`, `max` for Claude Code; empty without `capabilities.effort_selection`). Looks again for a missing backend, and asks an installed Claude Code whether it is logged in (`claude auth status`, about 0.2 s): if not, `problem` holds what the user should do. `problem` is absent when the backend is ready or the core cannot tell. |
 
 ### Projects
 
@@ -254,9 +265,9 @@ fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
 | `project.init_git` | `{path}` → `Project` | `git init`, then open. |
 | `project.list` | `{}` → `{projects}` | Known projects with an `open` flag. |
 | `project.get` | `{project_id}` → `Project` | |
-| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). `permission_classifier` (default `false`, omitted while `false`) lets Claude Code's classifier decide what would otherwise be asked in Pair and Implementer work sessions (see "Classifier option" under Permissions); it applies to sessions started (or resumed) afterwards. |
+| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). `permission_classifier` (default `false`, omitted while `false`) lets Claude Code's classifier decide what would otherwise be asked in Pair and Implementer work sessions (see "Classifier option" under Permissions); it applies to sessions started (or resumed) afterwards. `default_effort` (optional, omitted while unset) is the reasoning effort for sessions and quick chats that do not choose one; unset passes no `--effort`, so the backend decides. |
 | `project.close` | `{project_id}` → `{}` | Stops the project's sessions. State stays on disk. |
-| **`project.snapshot`** | `{project_id?` *or* `path?, include_final?}` → `ProjectSnapshotResult` | `{project, cards, sessions, queue, inbox, permissions, last_seq}`. Pass exactly one of `project_id` / `path`, else -32602. With `path` the project is opened first, with the same errors as `project.open`. `include_final` also returns finished/failed sessions and merged/discarded changesets. Cards are in board order. `inbox` holds open items only, `permissions` pending requests only. |
+| **`project.snapshot`** | `{project_id?` *or* `path?, include_final?}` → `ProjectSnapshotResult` | `{project, cards, sessions, queue, inbox, permissions, questions, last_seq}`. Pass exactly one of `project_id` / `path`, else -32602. With `path` the project is opened first, with the same errors as `project.open`. `include_final` also returns finished/failed sessions and merged/discarded changesets. Cards are in board order. `inbox` holds open items only, `permissions` pending requests only, `questions` pending questions only (missing from an older core: treat as empty). |
 
 Measured with the release build on Windows: a temp repo with 50 files and one commit,
 a fresh data dir, and the median of 7 runs over the socket.
@@ -332,20 +343,53 @@ agreement view lists them.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `session.start` | `{project_id, card_id?, backend?, preset?, model?, prompt?, review_changeset?, cards?, tool_scope?, permission_classifier?}` → `Session` | `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find; `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. |
-| `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | |
+| `session.start` | `{project_id, card_id?, backend?, preset?, model?, effort?, prompt?, review_changeset?, cards?, tool_scope?, permission_classifier?}` → `Session` | `effort` (`low|medium|high|xhigh|max`) is the reasoning effort; without it the project's `settings.default_effort` applies, and with neither the backend picks (no `--effort` flag). A backend without `effort_selection` refuses an explicit `effort` with -32602. `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find (`quick` is refused with -32602: quick chats start with `quick.send`); `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. |
+| `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | Quick chats are left out (`quick.list`). |
 | `session.get` | `{session_id}` → `Session` | |
 | `session.send` | `{session_id, text}` → `Session` | Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
 | `session.interrupt` | `{session_id}` → `Session` | Ends the running turn and cancels its pending permission requests. The process stays, so the state becomes `idle` (with `session_state_changed.reason` `interrupted`) when the backend confirms; watch `session.updated`. `interrupted` is only used when no process is left (core restart, `project.close`, a cut-off turn of a stopping core). |
-| `session.stop` | `{session_id}` → `Session` | **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
+| `session.stop` | `{session_id}` → `Session` | Refused with -32602 for a quick chat (use `quick.new`). **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
 | `session.resume` | `{session_id, text?}` → `Session` | Restarts the backend through the backend's own resume. With `text`, that is the next message. Without it the work continues: the first prompt if it never reached the backend, else, after a cut-off turn (core restart, crash, `interrupted` or `failed` mid-turn), the core sends `Continue where you left off; your previous turn was cut off before it finished.` itself (`user_message` with `origin: core`). If nothing was cut off, it only makes sure a process runs and the session is `idle`. Refused with `BackendError` 1040 while Claude Code is not logged in (the same check as `session.start`). |
-| `session.take_over` | `{session_id}` → `HandoffBrief` | **Replies at once.** The state becomes `taken_over` with `stopping: true`, and pending permission requests are cancelled. In the background the core interrupts the turn, ends the process (expected exit: `backend_exited` with `null` code and error), records the workspace tree for the hand-back (`taken_over` event), then publishes `session.updated` with `stopping: false`. **Let the user edit only after `stopping` is false**: edits made earlier would count as the agent's. Fails with 1020 when already taken over, stopping, or final. The brief is assembled without a model call from what is logged at that moment: task, touched files, last plan or todos or message, open permission requests, and `markdown`. |
+| `session.take_over` | `{session_id}` → `HandoffBrief` | Refused with -32602 for a quick chat. **Replies at once.** The state becomes `taken_over` with `stopping: true`, and pending permission requests are cancelled. In the background the core interrupts the turn, ends the process (expected exit: `backend_exited` with `null` code and error), records the workspace tree for the hand-back (`taken_over` event), then publishes `session.updated` with `stopping: false`. **Let the user edit only after `stopping` is false**: edits made earlier would count as the agent's. Fails with 1020 when already taken over, stopping, or final. The brief is assembled without a model call from what is logged at that moment: task, touched files, last plan or todos or message, open permission requests, and `markdown`. |
 | `session.hand_back` | `{session_id, note?}` → `Session` | Waits for a take-over that is still stopping. Then the git diff of the user's changes since the take-over is sent as the next message (`origin: hand_back`). In an implementer's worktree the take-over first commits the agent's work so far (as `Agentic Driver`, message `<card title> (agent work, session <short id>)`); the hand-back commits the user's changes separately under the user's git identity with the message `Manual edits during take over`. |
 | `session.brief` | `{session_id}` → `HandoffBrief` | Without taking over. |
 | `session.transcript` | `{session_id, after_seq?, limit?}` → `EventPage` | `{events, last_seq, more}`. |
+| `session.set_options` | `{session_id, model?, effort?}` → `Session` | Changes the model and/or effort from the next message. Absent leaves a value as it is; `null` goes back to the default (no flag). Model and effort are command-line flags, so before the next message an idle live process is ended and started again through the backend's resume with the new flags (one more `backend_started` with `resumed: true`); a running turn, an open permission request or question, or a background task keep the old process until the next message after them. Unchanged values change nothing. Fails with 1020 for a finished session, and with -32602 for an `effort` on a backend without `effort_selection`. Works for quick chats. |
 
 The terminal pane opens at `Session.workspace.path`; the core does not run
 terminals.
+
+### Quick chat
+
+A light conversation in the user's checkout for small tasks (git, builds, devops,
+questions about the code), where a card and a session are too much. A quick chat is a
+`Session` with `tool_scope: quick`, the Pair preset and a `checkout` workspace, so
+`session.send`/`resume`/`interrupt`/`transcript`/`set_options`, permission requests
+(Pair rules, the classifier option), questions (never answered automatically), usage
+and the event log work as for any session. It has no card, worktree, branch,
+changeset, review, checkout snapshots before edits or reverse mode; the board tools
+that create, change or focus cards are not in its gateway (`ToolScope::Quick`). It
+does not count against `session_cap` and does not make the checkout busy
+(`CheckoutBusy` 1022 ignores it). It is left out of `session.list`, the project
+snapshot's `sessions` and the session-count audit hint; its signals (corrections,
+denials, failures) are mined like any session's. Inbox items of a quick chat name it
+`Quick chat: <title>`. The title is the first line of the first message, cut at 60
+characters. The system prompt adds one line: answer briefly and do only what is asked.
+
+At most one **active** chat per project (`archived: false`). It is empty (no session)
+until its first message. Chats survive core restarts like any session: the active
+one continues through the backend's resume on the next message.
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `quick.get` | `{project_id}` → `{chat}` | The active chat; `chat: null` while it is empty. |
+| `quick.send` | `{project_id, text, model?, effort?}` → `Session` | Sends to the active chat. On the first message the chat is created and its backend started (`model`/`effort` default to the project's `default_model`/`default_effort`). Later, a given `model`/`effort` is applied like `session.set_options` before the message; absent leaves them. A chat that was cut off (`interrupted`, `failed`) continues through its resume with this text. Empty `text` fails with -32602; otherwise the errors of `session.send` apply. |
+| `quick.new` | `{project_id}` → `{}` | Archives the active chat: its process is shut down (a running turn is cut off and pending requests are cancelled), `archived: true`. The next `quick.send` starts a new chat. Nothing happens without an active chat. |
+| `quick.list` | `{project_id}` → `{active, archived}` | `archived`: the archived chats, newest first. |
+| `quick.open` | `{project_id, session_id}` → `Session` | Makes an archived chat the active one (the current active chat is archived first). Its next message resumes it. -32602 when the session is not a quick chat of the project, 1020 when it has finished. |
+
+Interrupt a running chat with `session.interrupt`. Changes reach clients as
+`session.updated` (check `tool_scope` and `archived` to route them).
 
 **Reverse mode** (`session.start {prompt, cards: "create"}`, any preset): the session
 starts without a card and creates its own.
@@ -403,6 +447,38 @@ the process runs without the classifier and `classifier_inactive` (`reason`) say
 asks then go to the Inbox as usual. A Claude Code version without auto mode makes
 the start fail (`session_failed`, with a message that says to update or turn the
 option off). Advisor, Reviewer, audit and init sessions never use the classifier.
+
+### Questions
+
+The agent asks the user something (Claude Code's `AskUserQuestion`) or presents a plan
+for approval (`ExitPlanMode`). Both reach the core through the permission bridge, but
+a question is **not a permission**: no agreement rule, "allow for session" rule or
+classifier ever answers it, in any preset or tool scope (Advisor, Reviewer, Pair,
+Implementer, audit, init). It always waits for the user, and the session is
+`waiting_answer` meanwhile (it wins over `waiting_permission` when both are open).
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `question.list` | `{project_id?, session_id?, include_resolved?}` → `{questions}` | Pending questions, oldest first; `include_resolved` adds answered, skipped and cancelled ones. |
+| `question.answer` | `{request_id, answers?, skip?, message?}` → `QuestionRequest` | **User only** (a bridge connection gets 1050). Without `skip`, `answers` has one `{selected?, other?}` per question, in order: `selected` are labels of the question's options (at most one unless `multi_select`), `other` is free text, alone or next to the picks; none may be empty (-32602 otherwise, nothing changes). A plan takes `Approve` (no text) or `Keep planning` (`other`: feedback for the agent). `skip: true` declines to answer; `message` is then a note for the agent. A question that is no longer pending fails with 1020. |
+
+What the agent gets (Claude Code; see claude-adapter-notes.md §4c):
+
+- **answered**: the tool runs with the answers, keyed by the question text, each the
+  picked labels and the free text joined with `, `. The model reads "Your questions
+  have been answered: …".
+- **skipped** (`skip`, or `inbox.resolve dismiss` on its item): the tool is refused
+  with "The user declined to answer. Proceed without these answers: …" (plus the
+  note). A skipped plan tells the agent to stay in plan mode and end its turn.
+- **plan**: `Approve` leaves plan mode; `Keep planning` refuses with the feedback, and
+  the agent stays in plan mode.
+- **cancelled**: interrupt, take-over, stop, or the backend's own cancel withdraw the
+  question; the agent is told it was withdrawn. A core restart withdraws open
+  questions too, and the session's continue prompt (`session.resume` without text)
+  tells the agent the question was never answered, so it can ask again.
+
+Each question is also an inbox item of kind `question` (action `dismiss` = skip),
+resolved by itself when the question settles.
 
 ### Gateway (bridge only)
 
@@ -644,7 +720,9 @@ since.
 | `audit.continue` | `{session_id}` → `Session` | For an audit or init session paused at its token limit: the limit becomes `max(used, limit) + settings.audit.audit_token_limit`, the session resumes with "The user raised your token limit to N. Continue where you stopped." and the `token_gate` inbox item is resolved. `InvalidState` 1020 for another kind of session or one that is not paused. `session.stop` ends it instead. |
 
 **Hints.** After each work session finishes and when a project opens, the core counts
-finished work sessions since the last audit or hint. Every `hint_every_sessions`
+finished work sessions since the last audit or hint (quick chats are not counted:
+they are short and frequent, and would raise the hint too often; their signals still
+count). Every `hint_every_sessions`
 (default 10) it raises a `session_count` hint. It also raises a `correction` hint
 (the user corrected paths a guideline, skill or check covers) and a `dead_reference`
 hint (an instruction file names a path or command that is gone). A hint is an inbox
@@ -761,7 +839,7 @@ or grown ones.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
+| `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `question` (with `question: QuestionRequest` as asked; answered by `question.answer`, `dismiss` skips it), `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
 | `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed session: `session.resume`; needs-update changeset: `review.resolve_conflicts`), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
 | `events.query` | `{project_id, session_id?, after_seq?, limit?, kinds?}` → `EventPage` | The raw log. |
 
@@ -772,6 +850,7 @@ Event `data.type` values:
 | Session lifecycle | `session_started`, `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
 | Turn content | `user_message` (`origin`), `assistant_text`, `thinking`, `tool_call`, `tool_result`, `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far), `rate_limit` |
 | Permissions | `permission_requested`, `permission_decided`, `permission_cancelled`, `classifier_denied` (`tool_use_id`, `tool_name`, `summary`, `reason?`), `classifier_inactive` (`reason`) |
+| Questions | `question_asked` (`request_id`, `kind`, `tool_name`, `questions`, `plan?`), `question_resolved` (`request_id`, `kind`, `state`, `answers` (when answered), `message?` (skip note or why it was withdrawn)) |
 | Review and board | `changeset_updated`, `review_recorded`, `card_created`, `card_updated`, `card_moved`, `card_deleted` |
 | Gateway, plugins and panels | `tool_usage` (`op`, `tool`, `source`, sizes and token estimates, `spilled?`, `full_bytes?`; see Gateway), `draft_offered` (`plugin`, `panel?`, `text`), `plugin_changed` (`name`, `state`, `detail?`) |
 | Audit loop | `check_run` (`changeset_id?`, `revision?`, `check` (file), `name`, `rule?`, `status`, `exit_code?`, `duration_ms`, `message`), `instructions_rendered` (`target`, `est_tokens`, `changed`), `proposal_created` (`proposal_id`, `title`, `target`, `action`, `origin`), `proposal_decided` (`proposal_id`, `state`, `note?`), `proposal_applied` (`proposal_id`, `files`), `hint_raised` (`hint_id`, `trigger`, `title`) |
@@ -782,7 +861,8 @@ Event `data.type` values:
 - **Project**: `id` (stable, derived from the repo root), `name`, `root`,
   `data_dir`, `settings` (`default_backend`, `default_preset`, `default_model`,
   `merge_style`, `session_cap`, `commit_rule`, `inherit_user_mcp`,
-  `max_tool_result_tokens?`, `audit`, `permission_classifier?`), `current_branch`,
+  `max_tool_result_tokens?`, `audit`, `permission_classifier?`, `default_effort?`),
+  `current_branch`,
   `has_commits`, `open`.
   - `settings.audit` (`[audit]` in `project.toml`; every field has a default):
     `hint_every_sessions` (10), `skill_unused_sessions` (30),
@@ -797,16 +877,20 @@ Event `data.type` values:
   `created`, `updated`, `author` (`user|agent`), `sessions`, `description`,
   `acceptance`, `file`, **`order`** (§6).
 - **Session**: `id`, `project_id`, `card_id`, `title`, `backend`, `preset`, `model`,
-  `state` (`starting|running|waiting_permission|idle|interrupted|taken_over|finished|failed`),
+  `state` (`starting|running|waiting_permission|waiting_answer|idle|interrupted|taken_over|finished|failed`),
   `live`, `workspace` (`kind: checkout|worktree`, `path`, `branch`, `base_branch`,
   `base_commit`), `backend_session_id`, `changeset_id`, `usage` (tokens, `cost_usd`,
   `turns`, `partial_turns`), `reported_model`, `background_tasks`, `stalled_until`,
-  `error`, `stopping`, `tool_scope` (`work|audit|init`; omitted when `work`),
+  `error`, `stopping`, `tool_scope` (`work|audit|init|quick`; omitted when `work`),
+  `effort` (`low|medium|high|xhigh|max`; omitted when the backend decides), `archived`
+  (quick chats only: replaced by a newer chat; omitted when `false`),
   `cards` (`create` for a reverse-mode session; omitted otherwise), `token_gate`
   (`{used_tokens, limit_tokens, pause}`; audit and init sessions only, see Audit
   loop), `permission_classifier` (`true` when Claude Code's classifier decides
   what would otherwise be asked; omitted when `false`).
-  - `busy` means `starting`, `running` or `waiting_permission`.
+  - `busy` means `starting`, `running`, `waiting_permission` or `waiting_answer`.
+  - `waiting_answer`: the agent waits for `question.answer` (it wins over
+    `waiting_permission` when both are open).
   - `live` and `state` agree: `interrupted` always has `live: false` (a user
     interrupt leaves a live session `idle`). A client counting running sessions
     counts `live || busy`.
@@ -825,6 +909,13 @@ Event `data.type` values:
   `merged_commit`, `discarded_ref`, `expires`, `audit_checks` (`[CheckResult]` of
   the project checks, omitted until they ran), `checks_revision` (the revision they
   ran on; older than `revision` means stale), `checks_running`.
+- **QuestionRequest**: `id`, `project_id`, `session_id`, `card_id?`, `kind`
+  (`ask|plan`), `tool_name`, `tool_use_id?`, `input` (as the backend sent it),
+  `questions` (`[{question, header?, options: [{label, description?}],
+  multi_select}]`; a plan has one: `Approve this plan?` with `Approve` / `Keep
+  planning`), `plan?` and `plan_file?` (kind `plan`), `state`
+  (`pending|answered|skipped|cancelled`), `answers` (`[{selected, other?}]`, once
+  answered), `message?` (skip note, or why it was withdrawn), `created`, `resolved?`.
 - **QueueEntry**: `changeset`, `card_title`, `session_state`, `checks` (names of the
   failing checks of the current revision), `merge_message`.
 - **Diff**: `files: [{old_path, new_path, status, binary, additions, deletions,
@@ -834,7 +925,8 @@ Event `data.type` values:
   `plugin_activation`), `hint` (`Hint {id, trigger: {type: correction {covered_by}
   | dead_reference | session_count {sessions}}, title, summary, evidence,
   signal_ids, new_evidence, raised_at}`, `hint`), `proposal` (`Proposal`,
-  `proposal`), `token_gate` (`{used_tokens, limit_tokens, pause}`, `token_gate`).
+  `proposal`), `token_gate` (`{used_tokens, limit_tokens, pause}`, `token_gate`),
+  `question` (`QuestionRequest` as asked, `question`).
 - **PluginInfo**: `project_id`, `name`, `description`, `state`
   (`pending|starting|active|failed|disabled|invalid`), `manifest` (`null` when
   invalid), `dir`, `approved`, `changes` (pending after an approval: one line per
@@ -912,9 +1004,9 @@ order.
 | 1004 | NotFound | unknown project, card, session, changeset, request or inbox item |
 | 1010 | NotAGitRepo | `data: {path, can_init}`; the client may offer `project.init_git` |
 | 1011 | ProjectNotOpen | |
-| 1020 | InvalidState | e.g. approve while the session is working, send to a taken-over or finished session, answer a decided request |
+| 1020 | InvalidState | e.g. approve while the session is working, send to a taken-over or finished session, answer a decided request or a settled question, `session.set_options` on a finished session, `quick.open` of a finished chat |
 | 1021 | SessionCapReached | |
-| 1022 | CheckoutBusy | one Pair session per checkout |
+| 1022 | CheckoutBusy | one Pair session per checkout (quick chats do not count) |
 | 1030 | NotMergeable | |
 | 1031 | GitError | other git failure; `message` carries git's output |
 | 1032 | WorktreeDirty | GitRefusal |
@@ -998,6 +1090,25 @@ client: permission.answer{request_id, behavior, message?, always_allow?}
   → permission.resolved, inbox item resolved, session.updated(running); bridge returns
 session.interrupt / take_over / stop / core exit while pending
   → permission.resolved(cancelled)
+```
+
+### Question round trip
+
+```
+backend AskUserQuestion / ExitPlanMode → mcp-bridge → bridge.permission (blocks)
+  no rule, no classifier: always the user
+  → question.requested + inbox.updated(question) + session.updated(waiting_answer)
+    + event question_asked
+client: question.answer{request_id, answers: [{selected, other?}]}
+  → question.resolved(answered), event question_resolved, inbox item resolved,
+    session.updated(running); bridge allows with the answers (plan: Approve allows,
+    Keep planning denies with the feedback)
+client: question.answer{request_id, skip: true, message?}   (or inbox dismiss)
+  → question.resolved(skipped); bridge denies: "The user declined to answer. …"
+session.interrupt / take_over / stop / backend cancel while pending
+  → question.resolved(cancelled); bridge denies: "The question was withdrawn …"
+core restart while pending
+  → question.resolved(cancelled); the continue prompt says it was never answered
 ```
 
 ### Take over / hand back

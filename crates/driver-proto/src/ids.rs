@@ -66,6 +66,11 @@ id_type!(
     PermissionRequestId
 );
 id_type!(
+    /// A pending or answered question the agent asked the user (`AskUserQuestion`,
+    /// plan approval), e.g. `q-3f9a1b2c`.
+    QuestionRequestId
+);
+id_type!(
     /// An inbox item.
     InboxItemId
 );

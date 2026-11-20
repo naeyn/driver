@@ -128,12 +128,25 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
    - Reviewer: reviews your uncommitted changes and cannot edit.
    - Pair: edits your checkout, asking first.
 
+   Model and effort (how hard the agent thinks; "Default" lets Claude Code decide) are
+   picked there too, and can be changed later in the session header: a change applies from
+   the next message, and an idle agent restarts with it, keeping the conversation.
+
    When an Advisor, Reviewer or Pair session finishes and no other session is working on the
    card, the card goes back to Ready.
 4. Watch the session, or leave it. Permission requests show inline and in the Inbox:
    - A allows once.
    - Shift+A allows for the rest of the session.
    - D denies; whatever is in the message field goes to the agent with the answer.
+
+   When the agent asks you something (Claude Code's AskUserQuestion) or presents a plan
+   for approval, the session shows "Needs answer" and a form, inline and in the Inbox.
+   Unlike a permission, no rule or classifier answers it; it waits for you. Number keys
+   pick an option, Enter sends, Esc skips (the agent is told you declined to answer). The
+   number after the last option moves to the free-text field ("Other"), where you can
+   write your own answer. A plan has Approve and Keep planning; text you type there goes
+   to the agent as feedback, and the agent keeps planning. A question still open when you interrupt or stop the session, or when the
+   core stops, is withdrawn, and the agent is told so.
 5. When an Implementer's turn ends, its changes land in the Review queue as a changeset, and the card moves to Review. The agent's work is committed as "<card title> (agent work, session <short id>)".
 6. Read the diff file by file (Alt+Up/Down) and hunk by hunk (Alt+J/K).
 7. To fix a line yourself, edit it in place; it is recorded as your commit.
@@ -144,9 +157,36 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
 12. If a turn was cut off, for example because the core stopped in the middle of it, the session shows Interrupted. Resume continues the work: without a note, the core tells the agent to continue where it left off.
 13. Two sessions on the same file can both queue. After one merges, the other shows "needs update" with the conflicting files. "Resolve in session" (Ctrl+Shift+R; in the review, the review queue row, the inbox notice and the dialog of a refused merge) sends it back to its session with a prepared message: the target branch, the conflicting files, and the steps (merge the target branch, resolve keeping both sides' intent, run the checks, end the turn). It restarts the session's process if needed and opens the session; the changeset shows "Resolving…" until the new revision lands in review. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
 
+### Quick chat
+
+For small jobs in your checkout (git, builds, devops, a question about the code), a
+session with a card is too much. Ctrl+J opens the quick chat drawer from any view (also
+in the sidebar and the command palette): Claude Code running in your checkout, with no
+card, worktree, branch, changeset or review.
+
+- Type and press Enter; Shift+Enter starts a new line. The reply streams in. Tool calls
+  show as one line each (the command and its exit status); click one to see its output.
+- It asks before it runs or edits anything, like a Pair session (your rules and the
+  classifier setting apply). The prompt shows in the drawer (Alt+A allow, Alt+S allow for
+  this chat, Alt+D deny) and in the Inbox as "Quick chat: …". Questions and plans from the
+  agent wait for you there too.
+- The header has the project, the checkout's path and branch, model and effort for the
+  next message, and the chat's cost so far.
+- Esc closes the drawer; while the agent works, Esc or Ctrl+C interrupts it. Ctrl+J closes
+  the drawer when it has the keyboard, and moves the keyboard into it when it is open but
+  you are working elsewhere.
+- "New chat" (Alt+N) puts the current chat away and starts fresh with your next message.
+  History lists earlier chats, newest first, by their first message; opening one continues
+  it where it stopped.
+- One chat is active per project. It survives restarts, and it is not in Sessions, on the
+  board or in the review queue. It does not block a Pair session on the checkout. Audits
+  see what happened in quick chats, but the "every 10 sessions" hint does not count them.
+- The drawer docks at the bottom or on the right (the button next to close), and its
+  size can be dragged.
+
 ### Settings
 
-Settings (Ctrl+,) has the defaults for Start session (backend, model, preset) and three
+Settings (Ctrl+,) has the defaults for Start session (backend, model, effort, preset) and three
 per-project switches:
 
 - **Keep .driver/ out of this repo's commits (local exclude).** `.driver\` holds the board and project settings. It is meant to be committed with your code, so the board travels with the repository. With this switch on, it is listed in `.git\info\exclude` instead, which applies only on this machine.
@@ -219,16 +259,19 @@ The details are in [docs/plugins.md](docs/plugins.md) and the RPC sections of
 
 | Where | Keys |
 |---|---|
-| Anywhere | Ctrl+Shift+P command palette, Ctrl+1/2/3/4 Board/Sessions/Review queue/Inbox, Ctrl+, settings, Ctrl+Alt+O open project, Ctrl+` terminal, Ctrl+Shift+` new terminal tab |
+| Anywhere | Ctrl+Shift+P command palette, Ctrl+1/2/3/4 Board/Sessions/Review queue/Inbox, Ctrl+, settings, Ctrl+Alt+O open project, Ctrl+` terminal, Ctrl+Shift+` new terminal tab, Ctrl+J quick chat, Tab / Shift+Tab next / previous control (also out of a message field, to reach the model and effort pickers; Down opens a picker) |
 | Board | N new card, Enter or E edit, S start session, O open the card's session, arrows or H/J/K/L select, Alt+arrows or Shift+H/J/K/L move card, Delete delete |
 | Lists (sessions, queue) | Up/Down or J/K select, Enter open, Ctrl+Shift+R resolve the selected changeset's conflicts in its session (queue) |
 | Session | Ctrl+L focus the prompt, Ctrl+. interrupt, Ctrl+Shift+O take over, Ctrl+Shift+H hand back, Ctrl+E open in editor, Ctrl+Shift+] / [ expand / collapse all |
 | Review | Alt+Down/Up next/previous file, Alt+J/K next/previous hunk, Alt+C comment on hunk, Alt+Z wrap long lines, Esc cancel edit, Ctrl+Enter request changes, Ctrl+Shift+Enter approve & merge, Ctrl+Shift+Backspace discard, Ctrl+Shift+R resolve in session (a changeset that needs an update) |
 | Inbox | A allow, Shift+A allow for session, D deny, Up/Down or J/K select, Enter open, Ctrl+Shift+R resolve in session (needs-update notice) |
+| Question (session view or Inbox) | 1–9 pick an option (the number after the last option: free text), Up/Down previous/next question, Enter send, Esc skip; in the free-text field Enter sends and Esc goes back to the options |
+| Quick chat | Enter send, Shift+Enter new line, Esc close (interrupt while the agent works), Ctrl+C interrupt (with no text selected), Alt+A / Alt+S / Alt+D allow / allow for this chat / deny, Alt+N new chat, Ctrl+J close (or focus, when the keyboard is elsewhere) |
 | Terminal | Ctrl+Shift+C / V copy / paste, Ctrl+Shift+W close tab, Ctrl+Tab / Ctrl+Shift+Tab switch tabs |
 
 The terminal key is the key left of 1, so on a German layout it is Ctrl+Ö. The status bar
-shows the right name for your layout.
+shows the right name for your layout. Ctrl+J is bound app-wide to the quick chat, so the
+terminal is not expected to receive it (in a shell it is the same as Enter).
 
 ## Known limitations
 
@@ -238,7 +281,11 @@ shows the right name for your layout.
 **Context and cost**
 - By default each session's `claude` also starts the MCP servers from your global Claude Code config. This makes starts slower and uses context. Turn it off per project in Settings.
 - For a turn that is cut off (core killed, Stop), usage shows the tokens reported up to the cut, marked partial, but no cost. Claude Code reports cost only when a turn ends, so the cost totals leave such turns out.
-- Claude Code keeps one transcript folder per worktree under `~\.claude\projects`. The app does not remove them.
+- Claude Code keeps one transcript folder per worktree under `~\.claude\projects`. The app does not remove them. In plan mode it also writes plan files to `~\.claude\plans`.
+
+**Questions**
+- Several picks, or picks plus free text, reach the agent as one text joined with ", ".
+- A form an MCP server asks for (MCP elicitation) is not shown yet; the server gets "cancelled". Only your own global MCP servers could ask for one.
 
 **Classifier option**
 - The classifier judges intent, not risk alone: in testing it ran risky commands the prompt asked for and refused only one taken from repository content (a `curl … | sh` in a setup file). It is a convenience, not a guard. Your deny rules are the guard.

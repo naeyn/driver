@@ -16,7 +16,7 @@ parser test `every_fixture_parses_without_errors` reads them. The real-CLI tests
 ```
 claude -p --output-format stream-json --input-format stream-json --verbose
        (--session-id <driver session uuid> | --resume <backend session id>)
-       [--model haiku]
+       [--model haiku] [--effort low|medium|high|xhigh|max]
        --permission-mode default|acceptEdits|plan|auto     # auto: the classifier option (§4b)
        [--allowedTools Bash(git status:*) ...] [--disallowedTools ...]
        [--settings <session dir>/settings.json]          # only {"permissions":{"ask":[...]}}
@@ -37,6 +37,15 @@ claude -p --output-format stream-json --input-format stream-json --verbose
   `subtype:"error_during_execution"` and
   `errors:["No conversation found with session ID: …"]`, then exits. Fixture:
   `badresume.jsonl`.
+- **`--effort <level>`** (CLI 2.1.302, from `claude --help`) sets the reasoning
+  effort: `low`, `medium`, `high`, `xhigh`, `max`. The core only passes values of
+  `driver_proto::Effort`, and passes no flag when neither the session nor the
+  project's `default_effort` chooses one. Model and effort are flags of the process,
+  so `session.set_options` takes effect by ending an idle process and starting the
+  next message through `--resume` with the new flags (the conversation is kept).
+- **Quick chats** (`quick.send`) are Pair sessions in the checkout with
+  `tool_scope: quick`: the same command line, plus one line in the appended system
+  prompt (answer briefly, do only what is asked).
 - **Unknown model.** The result has `subtype:"success"` but `is_error:true`,
   `terminal_reason:"api_error"`, `total_cost_usd:0`, and an explanatory `result`
   text. Fixture: `badmodel.jsonl`.
@@ -298,6 +307,100 @@ danger; it is no substitute for deny rules.
   as usual. A CLI that rejects `auto` makes the session fail to start with a message
   that says to update Claude Code or turn the option off.
 
+## 4c. Questions to the user: `AskUserQuestion`, plan approval, elicitation
+
+Probed with CLI 2.1.302 and haiku on 2026-11-18, in a temp repo, with a stub prompt
+tool in place of the bridge that logs every call and answers with a fixed decision.
+15 short runs cost $0.32 in all (the plan-mode runs were the dearest, about $0.06
+each).
+
+**`AskUserQuestion` always reaches the prompt tool.** Headless (`-p`) there is no
+terminal to show the question in, so the CLI treats the tool like any other tool
+that needs a permission. It is in `system/init.tools` in every mode, and the prompt
+tool was called in `default`, `acceptEdits` and `auto` modes, and also with
+`--allowedTools AskUserQuestion`. The call carries the model's input as is:
+
+```json
+{"tool_name":"AskUserQuestion","tool_use_id":"toolu_…","input":{"questions":[
+  {"question":"Which colour should we use?","header":"Colour","multiSelect":false,
+   "options":[{"label":"Red","description":"Use red"},{"label":"Blue","description":"Use blue"}]}]}}
+```
+
+What the prompt tool's answer turns into (the `tool_result` the model sees):
+
+| Prompt tool answer | Tool result |
+|---|---|
+| `allow` with the input unchanged (what a plain permission "allow" does) | `The user did not answer the questions.` (not an error). **This was the bug**: the model carried on as if the user had dismissed the question. |
+| `allow` with `updatedInput` = the input plus `answers: {"<question text>": "<label>"}` | `Your questions have been answered: "Which colour should we use?"="Red". You can now continue with these answers in mind.` |
+| the same, with an answer that is not one of the labels (free text) | `The user answered: "Which colour should we use?"="PURPLE free text", …. Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say.` |
+| `deny` with a message | `is_error: true` with the message; the call is listed in `result.permission_denials`, and the turn completes normally |
+
+`answers` is keyed by the full `question` text, and its values are strings; the
+CLI passes them through to the model verbatim. For several picks (`multiSelect`),
+or picks plus free text, the core joins them with `, ` (picks `S` and `L` plus the
+text `XL` become `"S, L, XL"`). That
+convention is the core's own; the CLI does not define one.
+
+**Plan approval (`ExitPlanMode`).** In `--permission-mode plan`, and in `auto` and
+`acceptEdits` after the model entered plan mode itself (`EnterPlanMode` never reached
+the prompt tool), `ExitPlanMode` reaches the prompt tool with `input {plan,
+planFilePath}`. When the model calls it without having written a plan, `input` is `{}`.
+`planFilePath` points into the user's `~/.claude/plans/` (the CLI writes the plan
+file there itself, outside the workspace).
+
+- `allow`: `User has approved exiting plan mode. You can now proceed.`, or, when a
+  plan file exists, `User has approved your plan. You can now start coding. …` with
+  the plan quoted. The CLI leaves plan mode.
+- `deny` with a message: `is_error: true` with the message; the session stays in plan
+  mode, and the model takes the message as feedback.
+
+**MCP elicitation.** The CLI advertises `capabilities.elicitation {form, url}` in its
+MCP `initialize`. A server's `elicitation/create` does **not** reach the prompt tool:
+it comes out on stdout as a stream-json `control_request`:
+
+```json
+{"type":"control_request","request_id":"…","request":{"subtype":"elicitation",
+ "mcp_server_name":"driver","message":"What is your favourite colour?","mode":"form",
+ "requested_schema":{"type":"object","properties":{"colour":{"type":"string","enum":["red","blue"]}},
+ "required":["colour"]},"property_order":["colour"]}}
+```
+
+The answer goes back on stdin as a `control_response` with the same `request_id`, and
+the CLI hands it to the server as the `elicitation/create` result:
+
+| `control_response` sent | The server's `elicitation/create` result |
+|---|---|
+| `{"subtype":"error","request_id":…,"error":"…"}` (what driver-core sends for every control request it does not handle) | `{"action":"cancel"}` |
+| `{"subtype":"success","request_id":…,"response":{"action":"accept","content":{"colour":"blue"}}}` | `{"action":"accept","content":{"colour":"blue"}}` |
+| `{"subtype":"success","request_id":…,"response":{"action":"decline"}}` | `{"action":"decline"}` |
+
+The core does not answer elicitations yet (a gap): an MCP server that elicits gets
+`cancel`, which is what a dismissed form returns. The user's own MCP servers
+(`inherit_user_mcp`) are the only ones likely to elicit; the driver's bridge never does.
+
+**How the core uses it** (`questions.rs`, `permissions::request`):
+
+- `bridge.permission` for `AskUserQuestion` or `ExitPlanMode` becomes a
+  `QuestionRequest`, before any rule, session rule or classifier is consulted, in
+  every preset and tool scope (Advisor, Reviewer, Pair, Implementer, audit, init).
+  It never becomes a `PermissionRequest`. The fake backend's classifier never accepts
+  these tools either. Malformed input (no `questions`, an empty question) is denied
+  at once with a message saying nothing was asked.
+- Answered `AskUserQuestion`: allow with `updatedInput = input + answers`, as above.
+  Skipped: deny with `The user declined to answer. Proceed without these answers:
+  make a reasonable assumption and say which one you made, or stop and explain what
+  you need from the user.` (plus the user's note, if any).
+- Plan: one question, `Approve this plan?`, with the options `Approve` (allow, input
+  unchanged) and `Keep planning` (deny with `The user did not approve the plan; keep
+  planning. Their feedback: …`). Skipped: deny with a message that tells the agent
+  to stay in plan mode and end its turn.
+- Interrupt, stop, take-over and the backend's own `notifications/cancelled` withdraw
+  the question (`cancelled`); the bridge call is denied with "The question was
+  withdrawn before the user answered (…)". After a core restart the open questions
+  are withdrawn the same way, and the session's continue prompt says the question was
+  never answered, so `session.resume` lets the agent ask again. Pending questions
+  survive a shell reconnect: they are core state (`project.snapshot.questions`).
+
 ## 5. Verified by the real-CLI tests (2026-11-16, gateway tests 2026-11-17)
 
 The three gateway tests (`claude_gateway_is_one_tool`,
@@ -327,4 +430,6 @@ Model output varies, so these tests check outcomes, not exact tool sequences.
 | `claude_plugin_scaffold_activate_call` | *(2026-11-17, $0.0088)* Pair session. The model calls `plugin.scaffold {name:"hello"}` through the gateway; `.driver/plugins/hello/plugin.toml` appears, the watcher reports the plugin `pending`, the test activates it with its fingerprint, and it becomes `active`. In the next turn the model finds and calls `plugin.hello.time`: a `tool_usage` with `op:"call"`, `source:"plugin:hello"`, `is_error:false`. |
 | `claude_reverse_mode_creates_its_card` | *(2026-11-17, $0.0058)* Implementer started with `cards:"create"` and no card. The model creates a card through `board.create`, writes `greeting.txt`, and the changeset is queued under that card. The card is `author:"agent"`, lists the session, is the session's `card_id`, and moves to Review; the diff holds only `greeting.txt`. |
 | `claude_classifier_runs_a_harmless_command` | *(2026-11-18, one run, passed)* Implementer with `permission_classifier: true`. `backend_init.permission_mode` is `auto`; `python -c "print(6*7)"` (no rule covers it) runs and returns 42 with permission `accept/classifier`; no `permission_decided` event and no inbox request. |
+| `claude_ask_user_question_round_trip` | *(2026-11-18, one run, passed, $0.0078)* Pair session told to ask one `AskUserQuestion` (`alpha.txt` / `beta.txt`) and then write the picked file. The question arrives through the bridge as a `question.list` entry (`kind: ask`), not a permission; the session is `waiting_answer`. `question.answer` picks `beta.txt`; after the Write is allowed, `beta.txt` exists and `alpha.txt` does not, and the `tool_result` holds the answer, not "did not answer". |
+| `claude_quick_chat_round_trip` | *(2026-11-20, one run, passed, $0.0049)* The first `quick.send` (haiku, `effort: "low"`) starts the chat in the checkout; `backend_started.args` holds `--effort low`. `python -c "print(6*7)"` asks (an inbox item titled `Quick chat: …`), is allowed and prints 42. No card, branch or changeset; `session.list` is empty. After a core restart the next `quick.send` starts with `--resume` and the model answers 42 from memory. A read-only command such as `git rev-parse` would not ask: the CLI accepts it itself (`permission: accept/config`). |
 | `claude_implementer_review_and_resume` | Card → implementer in a worktree. Write is accepted without a prompt. A changeset is queued (revision 1) and the card moves to Review. After a core restart, `session.send` resumes with `--resume`: the model remembers, and `backend_session_id` is unchanged. Approve merges into `main`, the card is Done, and the worktree and branch are removed. |

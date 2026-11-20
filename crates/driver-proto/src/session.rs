@@ -14,7 +14,7 @@ use crate::Timestamp;
 ///
 /// ```text
 ///  starting ──► running ◄──► waiting_permission
-///      │          │  ▲
+///      │          │  ▲  ◄──► waiting_answer
 ///      │          ▼  │ send
 ///      │         idle ◄─────────────┐
 ///      │          │                 │ send / resume
@@ -25,6 +25,11 @@ use crate::Timestamp;
 ///   any non-final ── stop / merge / discard ──► finished
 /// ```
 ///
+/// * `waiting_permission`: a tool call waits for the user's decision
+///   (`permission.answer`).
+/// * `waiting_answer`: the agent asked the user a question or presented a plan and
+///   waits for the answer (`question.answer`). Takes precedence over
+///   `waiting_permission` when both are open.
 /// * `idle`: the turn ended (also after a user interrupt: `state_reason`
 ///   `interrupted`) and the agent waits for the next message.
 /// * `interrupted`: the turn was cut off and no backend process is left (core
@@ -41,6 +46,8 @@ pub enum SessionState {
     Starting,
     Running,
     WaitingPermission,
+    /// The agent waits for the user to answer a question (see [`crate::question`]).
+    WaitingAnswer,
     Idle,
     Interrupted,
     TakenOver,
@@ -54,6 +61,7 @@ impl SessionState {
             SessionState::Starting => "starting",
             SessionState::Running => "running",
             SessionState::WaitingPermission => "waiting_permission",
+            SessionState::WaitingAnswer => "waiting_answer",
             SessionState::Idle => "idle",
             SessionState::Interrupted => "interrupted",
             SessionState::TakenOver => "taken_over",
@@ -71,7 +79,18 @@ impl SessionState {
     pub fn is_busy(self) -> bool {
         matches!(
             self,
-            SessionState::Starting | SessionState::Running | SessionState::WaitingPermission
+            SessionState::Starting
+                | SessionState::Running
+                | SessionState::WaitingPermission
+                | SessionState::WaitingAnswer
+        )
+    }
+
+    /// Blocked on the user: `waiting_permission` or `waiting_answer`.
+    pub fn is_waiting(self) -> bool {
+        matches!(
+            self,
+            SessionState::WaitingPermission | SessionState::WaitingAnswer
         )
     }
 }
@@ -133,6 +152,10 @@ pub struct Session {
     pub preset: Preset,
     #[serde(default)]
     pub model: Option<String>,
+    /// Reasoning effort passed to the backend; `None`: the backend's default.
+    /// `session.set_options` changes it (and `model`) from the next message on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     pub state: SessionState,
     /// A backend process (or connection) is running for this session right now.
     #[serde(default)]
@@ -183,6 +206,44 @@ pub struct Session {
     /// actually uses it shows in `classifier_inactive` events.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub permission_classifier: bool,
+    /// Quick chat only (`tool_scope: quick`): the chat was replaced by a newer one
+    /// (`quick.new`, `quick.open`). Archived chats can be reopened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+/// Reasoning effort level (Claude Code: `--effort`). Higher levels think longer and
+/// cost more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 5] = [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Effort> {
+        Effort::ALL.into_iter().find(|e| e.as_str() == s)
+    }
 }
 
 /// Brief shown on Take over, assembled from recorded data without a model call.
@@ -258,6 +319,9 @@ pub struct BackendCapabilities {
     pub cost: bool,
     /// A per-session model can be chosen.
     pub model_selection: bool,
+    /// A per-session reasoning effort can be chosen ([`BackendInfo::efforts`]).
+    #[serde(default)]
+    pub effort_selection: bool,
     /// Extra text can be appended to the system prompt.
     pub system_prompt: bool,
     /// Plan/todo tool calls are reported (used by the handoff brief).
@@ -279,6 +343,10 @@ pub struct BackendInfo {
     /// Model aliases the backend accepts, e.g. `haiku`, `sonnet`, `opus`.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Effort levels the backend accepts, lowest first (empty without
+    /// `effort_selection`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<Effort>,
     /// Installed but unable to run a session right now (e.g. Claude Code is not logged
     /// in): what the user should do. Absent when it is ready or the core cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]

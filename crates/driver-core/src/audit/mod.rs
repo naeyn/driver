@@ -21,7 +21,10 @@
 //! | init mode | [`init`] | `init.*` |
 //!
 //! Session purpose is the session's `tool_scope`: audit and init sessions are left out
-//! of everything mined from the log (signals, hints, skill usage).
+//! of everything mined from the log (signals, hints, skill usage). Quick chats
+//! (`tool_scope: quick`) are mined like work sessions (their tool usage and permission
+//! signals count) but never count toward the session-count hint: only finished work
+//! sessions do.
 
 pub mod checks;
 pub mod init;
@@ -140,7 +143,7 @@ pub(crate) fn build_extras(events: &[Event]) -> Extras {
     let mut x = Extras::default();
     for e in events {
         match &e.data {
-            EventData::SessionStarted { tool_scope, .. } if !tool_scope.is_work() => {
+            EventData::SessionStarted { tool_scope, .. } if tool_scope.is_audit_like() => {
                 if let Some(s) = &e.session_id {
                     x.excluded_sessions.insert(s.clone());
                 }
@@ -188,7 +191,8 @@ pub(crate) fn build_extras(events: &[Event]) -> Extras {
     x
 }
 
-/// Finished work sessions, oldest first (what the session-count hint counts).
+/// Finished work sessions, oldest first (what the session-count hint counts). Audit,
+/// init and quick-chat sessions are not counted.
 pub(crate) fn finished_work_sessions(p: &ProjectCtx) -> Vec<SessionId> {
     let mut v: Vec<Session> = p.store.all(kind::SESSION).unwrap_or_default();
     v.retain(|s| s.state == SessionState::Finished && s.tool_scope.is_work());
@@ -917,6 +921,7 @@ pub async fn start(app: &Arc<App>, params: AuditStartParams) -> CoreResult<Sessi
             backend: params.backend.clone(),
             preset: Some(Preset::Advisor),
             model: params.model.clone(),
+            effort: None,
             prompt: Some(brief),
             review_changeset: None,
         },
@@ -1073,7 +1078,7 @@ fn gate_tokens(s: &Session) -> u64 {
 /// inbox item at the limit; record a completed audit.
 pub fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>, outcome: TurnOutcome) {
     let rec = s.snapshot();
-    if rec.tool_scope.is_work() {
+    if !rec.tool_scope.is_audit_like() {
         return;
     }
     let p = s.project.clone();
@@ -1126,7 +1131,7 @@ pub fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>, outcome: TurnOutcome) 
 pub async fn continue_session(app: &Arc<App>, sid: &SessionId) -> CoreResult<Session> {
     let s = app.session(sid)?;
     let rec = s.snapshot();
-    if rec.tool_scope.is_work() {
+    if !rec.tool_scope.is_audit_like() {
         return Err(CoreError::invalid_state(
             "not an audit or init session",
         ));
@@ -1166,6 +1171,9 @@ pub async fn audit_continue(app: &Arc<App>, r: SessionRef) -> CoreResult<Session
 pub fn session_finished(app: &Arc<App>, s: &Arc<SessionEntry>) {
     let rec = s.snapshot();
     let p = s.project.clone();
+    if rec.tool_scope.is_quick() {
+        return;
+    }
     if rec.tool_scope.is_work() {
         let app = app.clone();
         tokio::spawn(async move {

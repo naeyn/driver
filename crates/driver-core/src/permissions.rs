@@ -5,6 +5,9 @@
 //! verdict is `ask` it creates a [`PermissionRequest`] (with a diff preview for
 //! edit tools), adds an inbox item, notifies clients and waits until
 //! `permission.answer`, a cancellation or the end of the session.
+//!
+//! Questions to the user that arrive the same way (`AskUserQuestion`, `ExitPlanMode`)
+//! are handed to [`crate::questions`] before any rule is looked at.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -110,6 +113,11 @@ pub async fn request(
             updated_input: None,
         };
     }
+    // Questions to the user (`AskUserQuestion`, plan approval) are not permissions: no
+    // rule, session rule or classifier answers them.
+    if crate::questions::is_question_tool(tool) {
+        return crate::questions::ask(app, s, tool, input, tool_use_id).await;
+    }
     app.check_agreement(&proj);
     let workspace = PathBuf::from(&rec.workspace.path);
     let compiled = s.compiled();
@@ -142,7 +150,12 @@ pub async fn request(
     match verdict.action {
         RuleAction::Allow | RuleAction::Deny => {
             let allow = verdict.action == RuleAction::Allow;
-            if allow && rec.preset == Preset::Pair && agreement::is_edit_tool(tool) {
+            // Quick chats take no checkout snapshots (spec: no changeset, nothing to review).
+            if allow
+                && rec.preset == Preset::Pair
+                && !rec.tool_scope.is_quick()
+                && agreement::is_edit_tool(tool)
+            {
                 pair_snapshot(&proj, &s.id).await;
             }
             let d = PermissionDecision {
@@ -241,12 +254,21 @@ pub async fn request(
                 InboxKind::PermissionRequest,
                 &format!("Allow {summary}?"),
             );
-            item.detail = format!("{} ({})", rec.title, verdict.reason);
+            item.detail = format!("{} ({})", crate::sessions::label(&rec), verdict.reason);
             item.session_id = Some(s.id.clone());
             item.card_id = rec.card_id.clone();
             item.permission_request_id = Some(req.id.clone());
             inbox::add(app, &proj, item);
-            s.set_state(app, SessionState::WaitingPermission, Some(summary));
+            // An open question keeps `waiting_answer` (it needs the user more). The state
+            // check is atomic with the change, for a question asked meanwhile.
+            if !crate::questions::has_pending(&proj, &s.id) {
+                s.set_state_if(
+                    app,
+                    |st| st != SessionState::WaitingAnswer,
+                    SessionState::WaitingPermission,
+                    Some(summary),
+                );
+            }
             match rx.await {
                 Ok(d) => d,
                 Err(_) => PermissionDecision {
@@ -339,7 +361,10 @@ pub async fn answer(app: &Arc<App>, a: PermissionAnswerParams) -> CoreResult<Per
         && agreement::is_edit_tool(&req.tool_name)
         && session
             .as_ref()
-            .is_some_and(|s| s.snapshot().preset == Preset::Pair)
+            .is_some_and(|s| {
+                let r = s.snapshot();
+                r.preset == Preset::Pair && !r.tool_scope.is_quick()
+            })
     {
         pair_snapshot(&proj, &req.session_id).await;
     }
@@ -433,19 +458,11 @@ fn settle_by_rules(app: &App, p: &ProjectCtx, s: &Arc<SessionEntry>) {
     }
 }
 
-/// A request ended: leave `waiting_permission` when nothing else is open.
+/// A request ended: leave `waiting_permission` when nothing else is open (an open
+/// question keeps or makes it `waiting_answer`). Atomic: a turn end that set
+/// `interrupted`/`idle` meanwhile wins.
 fn after_resolution(app: &App, p: &ProjectCtx, sid: &SessionId) {
-    if let Ok(s) = app.session(sid) {
-        if list(p, Some(sid), false).is_empty() {
-            // Atomic: a turn end that set `interrupted`/`idle` meanwhile must win.
-            s.set_state_if(
-                app,
-                |st| st == SessionState::WaitingPermission,
-                SessionState::Running,
-                None,
-            );
-        }
-    }
+    crate::questions::refresh_waiting(app, p, sid);
 }
 
 fn cancel_one(app: &App, p: &ProjectCtx, id: &PermissionRequestId, reason: &str) {
@@ -498,10 +515,13 @@ pub fn on_cancel(app: &App, c: BridgeCancelParams) {
     for id in ids {
         cancel_one(app, &s.project, &id, "withdrawn by the backend");
     }
+    crate::questions::on_cancel(app, &s.project, &c.session_id, c.tool_use_id.as_deref());
 }
 
-/// Cancel every open request of a session (interrupt, stop, take over, exit).
+/// Cancel every open request and question of a session (interrupt, stop, take over,
+/// exit).
 pub fn cancel_session(app: &App, p: &ProjectCtx, sid: &SessionId, reason: &str) {
+    crate::questions::cancel_session(app, p, sid, reason, false);
     for req in list(p, Some(sid), false) {
         cancel_one(app, p, &req.id, reason);
     }
@@ -526,8 +546,9 @@ pub fn dismiss(app: &App, p: &ProjectCtx, id: &PermissionRequestId) {
     }
 }
 
-/// After a restart nobody waits for old requests: cancel them.
+/// After a restart nobody waits for old requests or questions: cancel them.
 pub fn recover(app: &App, p: &ProjectCtx) {
+    crate::questions::recover(app, p);
     for req in list(p, None, false) {
         cancel_one(app, p, &req.id, "the core restarted");
     }

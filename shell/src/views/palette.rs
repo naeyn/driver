@@ -33,6 +33,8 @@ pub enum Cmd {
     ReloadPanel,
     ToggleTerminal,
     NewTerminalTab,
+    /// Show or hide the quick chat drawer.
+    ToggleQuickChat,
     ToggleTheme,
     OpenFolder,
     OpenProject(PathBuf),
@@ -63,6 +65,7 @@ pub enum IconKind {
     Theme,
     Folder,
     Permission,
+    Question,
     Failed,
     Leftover,
     Notice,
@@ -76,6 +79,7 @@ pub enum IconKind {
     Manual,
     Import,
     Panel,
+    Chat,
 }
 
 impl IconKind {
@@ -92,6 +96,7 @@ impl IconKind {
             IconKind::Theme => IconName::Sun.into(),
             IconKind::Folder => IconName::FolderOpen.into(),
             IconKind::Permission => Icon::new(X::ShieldAlert),
+            IconKind::Question => Icon::new(X::MessageCircleQuestionMark),
             IconKind::Failed => Icon::new(X::OctagonX),
             IconKind::Leftover => Icon::new(X::FolderGit2),
             IconKind::Notice => Icon::new(X::Info),
@@ -105,6 +110,7 @@ impl IconKind {
             IconKind::Manual => Icon::new(X::FileText),
             IconKind::Import => Icon::new(X::Import),
             IconKind::Panel => Icon::new(X::AppWindow),
+            IconKind::Chat => Icon::new(X::MessageSquare),
         }
     }
 }
@@ -191,6 +197,12 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
             actions.push(Entry { keywords: kw(&["reload panel", "refresh panel"]), ..e("Reload the panel", None, IconKind::Panel, Cmd::ReloadPanel) });
         }
     }
+    if has_project {
+        actions.push(Entry {
+            keywords: vec!["quick chat".into(), "devops".into(), "checkout".into(), "ask".into()],
+            ..e("Quick chat in the checkout", Some("ctrl-j"), IconKind::Chat, Cmd::ToggleQuickChat)
+        });
+    }
     actions.push(e("Toggle terminal", Some("ctrl-`"), IconKind::Terminal, Cmd::ToggleTerminal));
     actions.push(e("New terminal tab", Some("ctrl-shift-`"), IconKind::Terminal, Cmd::NewTerminalTab));
     actions.push(e(if dark { "Switch to light theme" } else { "Switch to dark theme" }, None, IconKind::Theme, Cmd::ToggleTheme));
@@ -232,6 +244,7 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
         .map(|i| {
             let (label, icon) = match &i.kind {
                 InboxKind::Permission(p) => (format!("Allow {}? ({})", p.tool, p.session_title), IconKind::Permission),
+                InboxKind::Question(q) => (format!("Answer: {}", q.summary()), IconKind::Question),
                 InboxKind::FailedSession(f) => (format!("Failed: {}", f.session_title), IconKind::Failed),
                 InboxKind::Leftover(l) => (format!("Leftover workspace {}", shorten_path(&l.path)), IconKind::Leftover),
                 InboxKind::Notice(n) => (n.title.clone(), IconKind::Notice),
@@ -243,6 +256,8 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
             };
             let cmd = match &i.kind {
                 InboxKind::InitOutcome { .. } => Cmd::Go(Route::Import),
+                // The session shows the question inline, with the conversation that led to it.
+                InboxKind::Question(q) => Cmd::Go(Route::Session(q.session_id.0.clone())),
                 _ => Cmd::Go(Route::Inbox),
             };
             Entry { label, keys: None, icon, keywords: vec!["inbox".into()], cmd }

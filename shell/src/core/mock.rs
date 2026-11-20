@@ -23,6 +23,29 @@ use super::types::*;
 use super::{fixtures_audit, fixtures_plugins};
 use super::{ChangesetDiff, CoreClient, CoreError, CoreResult, PluginFiles};
 
+/// Quick chats of the mock project, as `quick.list` returns them.
+fn quick_chats(sessions: &[Session]) -> QuickChats {
+    let mut out = QuickChats::default();
+    let mut chats: Vec<Session> = sessions.iter().filter(|s| s.is_quick()).cloned().collect();
+    chats.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    for s in chats {
+        out.upsert(s);
+    }
+    out
+}
+
+/// What the core answers when a quick chat is asked to stop or be taken over.
+fn quick_refusal(what: &str) -> CoreError {
+    CoreError { code: -32602, message: format!("a quick chat cannot be {what}; start another with quick.new"), refusal: None }
+}
+
+/// A creation time that sorts in creation order (sessions made within the same second too).
+fn now_rfc3339() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!("2026-11-20T12:00:00.{:09}Z", N.fetch_add(1, Ordering::Relaxed))
+}
+
 /// The panel fixtures the mock serves (`panel.fetch`).
 const WEBGL_HTML: &str = include_str!("../panels/fixtures/webgl.html");
 const BRIDGE_HTML: &str = include_str!("../panels/fixtures/bridge_test.html");
@@ -68,6 +91,9 @@ struct State {
     inbox: Vec<InboxItem>,
     /// Per-session transcript with the project-wide event seq of each entry.
     transcripts: HashMap<SessionId, Vec<(i64, TranscriptEvent)>>,
+    /// When live events were pushed (unix ms), by seq. Fixture history has none: its times are
+    /// made up on fetch.
+    times: HashMap<i64, i64>,
     /// Last event seq handed out (project-wide, like the core's event log).
     seq: i64,
     diffs: HashMap<ChangesetId, String>,
@@ -101,6 +127,9 @@ enum Step {
     Stream { id: String, parent: Option<String>, text: String },
     State(SessionState),
     AskPermission(InboxItem),
+    /// The agent asks the user (`AskUserQuestion` / plan approval): the item lands in the inbox
+    /// and the session waits for the answer.
+    AskQuestion(InboxItem),
     Notice(NoticeLevel, String),
     /// Audit/import sessions: tokens used so far; pauses the script at the limit.
     Gate(u64),
@@ -111,6 +140,20 @@ enum Step {
     Proposals(Vec<audit::Proposal>),
     /// An import session's validated results.
     Outcome(Box<audit::InitOutcome>),
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// What the real core would say about this event (the mock only has its transcript lines).
+fn mock_signal(e: &TranscriptEvent) -> Option<Signal> {
+    match e {
+        TranscriptEvent::TurnEnded { usage } => Some(Signal::TurnEnded { completed: true, output_tokens: usage.output_tokens }),
+        TranscriptEvent::System { text } if text.starts_with("Permission asked") => Some(Signal::Waiting),
+        TranscriptEvent::System { text } if text.starts_with("Allowed") || text.starts_with("Denied") => Some(Signal::Answered),
+        _ => None,
+    }
 }
 
 impl MockCore {
@@ -180,9 +223,11 @@ impl Inner {
             st.seq += 1;
             let seq = st.seq;
             st.transcripts.entry(session.to_string()).or_default().push((seq, event.clone()));
+            st.times.insert(seq, now_ms());
             seq
         };
-        self.emit(CoreEvent::Transcript { session_id: session.to_string(), seq, events: vec![event] });
+        let meta = EventMeta { at_ms: now_ms(), signal: mock_signal(&event) };
+        self.emit(CoreEvent::Transcript { session_id: session.to_string(), seq, meta, events: vec![event] });
         if turn_ended {
             // Usage changed.
             if let Some(s) = self.session(session) {
@@ -276,6 +321,11 @@ impl Inner {
                     s.state = SessionState::WaitingPermission;
                     s.pending_permission = Some(id);
                 });
+            }
+            Step::AskQuestion(item) => {
+                self.state.lock().inbox.push(item.clone());
+                self.emit(CoreEvent::InboxUpserted(item));
+                self.update_session(session, |s| s.state = SessionState::WaitingAnswer);
             }
             Step::Notice(level, text) => self.notice(level, text),
             Step::Gate(used) => {
@@ -484,10 +534,13 @@ impl Inner {
             backend: Backend::ClaudeCode,
             preset: Preset::Advisor,
             model: model.into(),
+            model_choice: Some(model.into()),
+            effort: None,
             state: SessionState::Starting,
             workspace: root,
             branch: None,
             started: "just now".into(),
+            created_at: now_rfc3339(),
             usage: Usage::default(),
             pending_permission: None,
             error: None,
@@ -498,10 +551,76 @@ impl Inner {
             reverse: false,
             token_gate: Some(audit::TokenGateStatus { used_tokens: 0, limit_tokens: limit, pause: false }),
             permission_classifier: false,
+            archived: false,
         };
         self.state.lock().sessions.push(session.clone());
         self.emit(CoreEvent::SessionUpserted(session.clone()));
         session
+    }
+
+    /// The project's active quick chat (not archived, not finished).
+    fn active_quick(&self) -> Option<Session> {
+        self.state.lock().sessions.iter().filter(|s| s.is_quick() && !s.archived && s.state != SessionState::Finished).max_by(|a, b| a.created_at.cmp(&b.created_at)).cloned()
+    }
+
+    /// Archives a quick chat like the core: a running turn is cut off, open prompts go away.
+    fn archive_quick(&self, id: &str) {
+        self.cancel(id);
+        self.withdraw_questions(id, "the quick chat was archived");
+        let pending: Vec<InboxId> = self
+            .state
+            .lock()
+            .inbox
+            .iter()
+            .filter(|i| matches!(&i.kind, InboxKind::Permission(p) if p.session_id == id))
+            .map(|i| i.id.clone())
+            .collect();
+        for p in pending {
+            self.remove_inbox(&p);
+        }
+        self.update_session(id, |s| {
+            s.pending_permission = None;
+            if s.state.is_active() {
+                s.state = SessionState::Interrupted;
+            }
+            s.live = false;
+            s.archived = true;
+        });
+    }
+
+    /// One quick-chat turn, scripted like the core's fake backend: `@bash <command>` asks to run
+    /// the command (Bash goes through the permission rules), `@ask` / `@plan` ask the user,
+    /// anything else gets a short answer.
+    fn quick_steps(&self, session: &Session, prompt: &str) -> Vec<Step> {
+        if let Some(steps) = self.question_steps(&session.id, prompt) {
+            return steps;
+        }
+        let turn = self.next_id("qt");
+        let mut steps = vec![Step::State(SessionState::Running), Step::Wait(300)];
+        if let Some(cmd) = prompt.trim().strip_prefix("@bash ").map(str::trim) {
+            let input = serde_json::to_string_pretty(&json!({ "command": cmd })).unwrap_or_default();
+            steps.push(Step::Stream { id: format!("live-{turn}"), parent: None, text: format!("Running `{cmd}`.") });
+            steps.push(Step::Event(TranscriptEvent::ToolCallStarted { call_id: format!("call-{turn}"), parent: None, name: "Bash".into(), input: input.clone() }));
+            steps.push(Step::AskPermission(InboxItem {
+                id: self.next_id("in"),
+                created: "just now".into(),
+                kind: InboxKind::Permission(PermissionRequest {
+                    session_id: session.id.clone(),
+                    session_title: format!("Quick chat: {}", session.title),
+                    tool: "Bash".into(),
+                    input,
+                    diff_preview: None,
+                }),
+                actions: vec![],
+            }));
+            return steps;
+        }
+        steps.push(Step::Stream { id: format!("live-{turn}"), parent: None, text: format!("(mock) You said: {}", prompt.trim()) });
+        steps.push(Step::Event(TranscriptEvent::TurnEnded {
+            usage: Usage { input_tokens: 1_200, output_tokens: 40, cache_read_tokens: 8_000, cost_usd: 0.004, duration_ms: 900 },
+        }));
+        steps.push(Step::State(SessionState::Idle));
+        steps
     }
 
     /// Plays `steps` for `session` on a background thread (or inline when not live).
@@ -570,6 +689,88 @@ impl Inner {
         }));
         steps.push(Step::State(SessionState::Idle));
         steps
+    }
+
+    /// `@ask`, `@ask {"questions": [...]}` or `@plan <plan>`: the agent asks the user, as the
+    /// core's fake backend does. `None` for any other message.
+    fn question_steps(&self, session: &str, prompt: &str) -> Option<Vec<Step>> {
+        let t = prompt.trim();
+        let (kind, rest) = match t.strip_prefix("@ask") {
+            Some(r) => (QuestionKind::Ask, r.trim()),
+            None => (QuestionKind::Plan, t.strip_prefix("@plan")?.trim()),
+        };
+        let (tool, input, questions, plan, lead) = match kind {
+            QuestionKind::Ask => {
+                let input = serde_json::from_str::<Value>(rest).ok().filter(|v| !mock_questions(v).is_empty()).unwrap_or_else(default_ask_input);
+                let questions = mock_questions(&input);
+                (MOCK_ASK_TOOL, input, questions, None, "Before I start I need a decision from you.")
+            }
+            QuestionKind::Plan => {
+                let plan = if rest.is_empty() { DEFAULT_PLAN.to_string() } else { rest.to_string() };
+                (MOCK_PLAN_TOOL, json!({ "plan": plan }), vec![mock_plan_question()], Some(plan), "Here is the plan. Approve it and I start.")
+            }
+        };
+        let project_id = self.state.lock().project.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "prj-1".into());
+        let n = self.next_id("q");
+        let call_id = format!("tq-{n}");
+        let req = QuestionRequest {
+            id: driver_proto::ids::QuestionRequestId::new(n.clone()),
+            project_id: driver_proto::ids::ProjectId::new(project_id),
+            session_id: driver_proto::ids::SessionId::new(session),
+            card_id: self.session(session).and_then(|s| s.card_id).map(driver_proto::ids::CardId::new),
+            kind,
+            tool_name: tool.into(),
+            tool_use_id: Some(call_id.clone()),
+            input: input.clone(),
+            questions: questions.clone(),
+            plan,
+            plan_file: None,
+            state: QuestionState::Pending,
+            answers: Vec::new(),
+            message: None,
+            created: "2026-11-18T10:00:00.000Z".into(),
+            resolved: None,
+        };
+        let item = InboxItem { id: format!("in-{n}"), created: "just now".into(), kind: InboxKind::Question(Box::new(req)), actions: vec![InboxAction::Dismiss] };
+        let turn = self.next_id("qa");
+        Some(vec![
+            Step::State(SessionState::Running),
+            Step::Wait(400),
+            Step::Stream { id: format!("live-{turn}"), parent: None, text: lead.into() },
+            Step::Wait(250),
+            Step::Event(TranscriptEvent::ToolCallStarted {
+                call_id,
+                parent: None,
+                name: tool.into(),
+                input: serde_json::to_string_pretty(&input).unwrap_or_default(),
+            }),
+            Step::Event(TranscriptEvent::System { text: crate::core::convert::question_asked_line(kind, &questions) }),
+            Step::AskQuestion(item),
+        ])
+    }
+
+    /// Open questions of a session, as (inbox item id, question).
+    fn open_questions(&self, session: &str) -> Vec<(InboxId, QuestionRequest)> {
+        self.state
+            .lock()
+            .inbox
+            .iter()
+            .filter_map(|i| match &i.kind {
+                InboxKind::Question(q) if q.session_id.0 == session => Some((i.id.clone(), (**q).clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Interrupt, stop, take over: open questions are withdrawn (nobody answered).
+    fn withdraw_questions(&self, session: &str, reason: &str) {
+        for (item, q) in self.open_questions(session) {
+            self.remove_inbox(&item);
+            self.push_transcript(
+                session,
+                TranscriptEvent::System { text: crate::core::convert::question_resolved_line(q.kind, QuestionState::Cancelled, &[], Some(reason)) },
+            );
+        }
     }
 
     /// Live continuation of session s-1 after the project opens: fixes the failing test, then
@@ -722,6 +923,136 @@ fn ready<T: Send + 'static>(value: anyhow::Result<T>) -> CoreResult<T> {
 /// Transcript page size of the mock (small, so paging is exercised with `--long-transcript`).
 const MOCK_PAGE: usize = 500;
 
+// ---------------------------------------------------------------------------------------------
+// Questions (`@ask` / `@plan` in a message, like the core's fake backend)
+
+const MOCK_ASK_TOOL: &str = "AskUserQuestion";
+const MOCK_PLAN_TOOL: &str = "ExitPlanMode";
+const DEFAULT_PLAN: &str = "## Plan\n\n1. Add `retention.keep_days` to the project settings (default 30).\n2. Prune discarded changesets older than that on core start.\n3. Tests: prunes old refs, keeps pinned and recent ones.";
+
+/// What `@ask` alone asks: one single-choice and one multiple-choice question.
+fn default_ask_input() -> Value {
+    json!({
+        "questions": [
+            {
+                "question": "How should I fix the failing retention test?",
+                "header": "Approach",
+                "multiSelect": false,
+                "options": [
+                    { "label": "Minimal fix", "description": "Match pinned refs by prefix; no other changes." },
+                    { "label": "Refactor", "description": "Move ref matching into one helper and use it everywhere." }
+                ]
+            },
+            {
+                "question": "What should I add while I am at it?",
+                "header": "Extras",
+                "multiSelect": true,
+                "options": [
+                    { "label": "Unit tests", "description": "Cover prefix matching." },
+                    { "label": "Docs", "description": "Note the retention rule in docs/ARCHITECTURE.md." },
+                    { "label": "Changelog", "description": "One line under Unreleased." }
+                ]
+            }
+        ]
+    })
+}
+
+/// The questions of an `AskUserQuestion` input (the CLI's camelCase field names).
+fn mock_questions(input: &Value) -> Vec<Question> {
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|qs| {
+            qs.iter()
+                .filter_map(|q| {
+                    let question = q.get("question").and_then(Value::as_str)?.trim().to_string();
+                    let options = q
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|os| {
+                            os.iter()
+                                .filter_map(|o| {
+                                    Some(QuestionOption {
+                                        label: o.get("label").and_then(Value::as_str)?.to_string(),
+                                        description: o.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(Question {
+                        question,
+                        header: q.get("header").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        options,
+                        multi_select: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn mock_plan_question() -> Question {
+    Question {
+        question: "Approve this plan?".into(),
+        header: "Plan".into(),
+        options: vec![
+            QuestionOption { label: crate::core::convert::PLAN_APPROVE.into(), description: "Leave plan mode and start working on it.".into() },
+            QuestionOption { label: crate::core::convert::PLAN_KEEP.into(), description: "Stay in plan mode; your note goes to the agent as feedback.".into() },
+        ],
+        multi_select: false,
+    }
+}
+
+/// The core's checks on `question.answer` (one answer per question, known labels, one pick for
+/// a single-choice question, nothing empty, no note with Approve).
+fn mock_validate(q: &QuestionRequest, answers: &[QuestionAnswer]) -> Result<Vec<QuestionAnswer>, String> {
+    if answers.len() != q.questions.len() {
+        return Err(format!("expected {} answer(s), one per question, got {}", q.questions.len(), answers.len()));
+    }
+    let mut out = Vec::new();
+    for (i, (question, a)) in q.questions.iter().zip(answers).enumerate() {
+        let n = i + 1;
+        if let Some(l) = a.selected.iter().find(|l| !question.options.iter().any(|o| o.label == **l)) {
+            return Err(format!("question {n}: {l:?} is not one of its options"));
+        }
+        if !question.multi_select && a.selected.len() > 1 {
+            return Err(format!("question {n} takes one option, got {}", a.selected.len()));
+        }
+        let a = QuestionAnswer { selected: a.selected.clone(), other: a.other.as_deref().map(str::trim).filter(|o| !o.is_empty()).map(str::to_string) };
+        if a.is_empty() {
+            return Err(format!("question {n} has no answer: pick an option or write one (or skip)"));
+        }
+        if q.kind == QuestionKind::Plan && a.selected.iter().any(|l| l == crate::core::convert::PLAN_APPROVE) && a.other.is_some() {
+            return Err("Approve takes no note; to send feedback, pick \"Keep planning\"".into());
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// What the agent's tool call returns for a settled question, worded as Claude Code words it.
+fn mock_question_result(q: &QuestionRequest, state: QuestionState, answers: &[QuestionAnswer], note: Option<&str>) -> (String, bool) {
+    let note = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(" The user's note: {n}")).unwrap_or_default();
+    match (q.kind, state) {
+        (QuestionKind::Ask, QuestionState::Answered) => {
+            let pairs: Vec<String> = q.questions.iter().zip(answers).map(|(q, a)| format!("\"{}\"=\"{}\"", q.question, a.text())).collect();
+            (format!("Your questions have been answered: {}. You can now continue with these answers in mind.", pairs.join(", ")), false)
+        }
+        (QuestionKind::Plan, QuestionState::Answered) => {
+            let a = answers.first().cloned().unwrap_or_default();
+            if a.selected.iter().any(|l| l == crate::core::convert::PLAN_APPROVE) {
+                ("User has approved exiting plan mode. You can now proceed.".into(), false)
+            } else {
+                let fb = a.other.map(|f| format!(" Their feedback: {f}")).unwrap_or_default();
+                (format!("The user did not approve the plan; keep planning.{fb}"), true)
+            }
+        }
+        (QuestionKind::Plan, _) => (format!("The user did not review the plan yet. Do not start implementing: stay in plan mode and end your turn.{note}"), true),
+        (QuestionKind::Ask, _) => (format!("The user declined to answer. Proceed without these answers.{note}"), true),
+    }
+}
+
 impl CoreClient for MockCore {
     fn subscribe(&self) -> Receiver<CoreEvent> {
         let (tx, rx) = smol::channel::unbounded();
@@ -742,7 +1073,13 @@ impl CoreClient for MockCore {
     }
 
     fn backends(&self) -> CoreResult<Vec<BackendStatus>> {
-        ready(Ok(vec![BackendStatus { backend: Backend::ClaudeCode, available: true, version: Some("mock".into()), not_ready: None }]))
+        ready(Ok(vec![BackendStatus {
+            backend: Backend::ClaudeCode,
+            available: true,
+            version: Some("mock".into()),
+            not_ready: None,
+            efforts: Effort::ALL.to_vec(),
+        }]))
     }
 
     fn open_project(&self, path: PathBuf) -> CoreResult<ProjectSnapshot> {
@@ -753,6 +1090,17 @@ impl CoreClient for MockCore {
         {
             let mut st = inner.state.lock();
             let project = fixtures::project(&path);
+            // Quick chats outlive a reopen, as they outlive a restart of the real core.
+            let same = st.project.as_ref().is_some_and(|p| p.root == project.root);
+            let quick: Vec<(Session, Vec<(i64, TranscriptEvent)>)> = if same {
+                st.sessions
+                    .iter()
+                    .filter(|s| s.is_quick())
+                    .map(|s| (Session { state: if s.state.is_active() { SessionState::Interrupted } else { s.state }, ..s.clone() }, st.transcripts.get(&s.id).cloned().unwrap_or_default()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             st.recent.retain(|r| r.path != path);
             st.recent.insert(0, RecentProject { name: project.name.clone(), path: path.clone(), last_opened: "just now".into() });
             st.project = Some(project);
@@ -807,6 +1155,10 @@ impl CoreClient for MockCore {
                 st.inbox.clear();
                 st.transcripts.clear();
             }
+            for (s, t) in quick {
+                st.transcripts.insert(s.id.clone(), t);
+                st.sessions.push(s);
+            }
         }
         if inner.options.empty_board {
             // A new project: no opening session to play.
@@ -822,9 +1174,10 @@ impl CoreClient for MockCore {
         ready(Ok(ProjectSnapshot {
             project: st.project.clone(),
             cards: st.cards.clone(),
-            sessions: st.sessions.clone(),
+            sessions: st.sessions.iter().filter(|s| !s.is_quick()).cloned().collect(),
             changesets: st.changesets.clone(),
             inbox: st.inbox.clone(),
+            quick: quick_chats(&st.sessions),
         }))
     }
 
@@ -984,6 +1337,7 @@ impl CoreClient for MockCore {
         let reverse = request.create_cards && card.is_none();
         // Like the core: only Pair and Implementer sessions use the classifier option.
         let project_classifier = inner.state.lock().project.as_ref().is_some_and(|p| p.settings.permission_classifier);
+        let project_effort = inner.state.lock().project.as_ref().and_then(|p| p.settings.default_effort);
         let permission_classifier = request.permission_classifier.unwrap_or(project_classifier)
             && matches!(request.preset, Preset::Pair | Preset::Implementer);
         let title = match (&card, reverse) {
@@ -998,10 +1352,13 @@ impl CoreClient for MockCore {
             backend: request.backend,
             preset: request.preset,
             model: request.model.clone(),
+            model_choice: Some(request.model.clone()).filter(|m| !m.is_empty() && m != "default"),
+            effort: request.effort.or(project_effort),
             state: SessionState::Starting,
             workspace,
             branch: implementer.then(|| format!("driver/{}", card.as_ref().map(|c| c.id.as_str()).unwrap_or(&id))),
             started: "just now".into(),
+            created_at: now_rfc3339(),
             usage: Usage::default(),
             pending_permission: None,
             error: None,
@@ -1012,6 +1369,7 @@ impl CoreClient for MockCore {
             reverse,
             token_gate: None,
             permission_classifier,
+            archived: false,
         };
         inner.state.lock().sessions.push(session.clone());
         inner.emit(CoreEvent::SessionUpserted(session));
@@ -1048,7 +1406,18 @@ impl CoreClient for MockCore {
         let more = rest.len() > MOCK_PAGE;
         let events: Vec<(i64, TranscriptEvent)> = rest.into_iter().take(MOCK_PAGE).cloned().collect();
         let last_seq = if more { events.last().map(|(s, _)| *s).unwrap_or(after) } else { st.seq.max(after) };
-        ready(Ok(TranscriptPage { events, last_seq, more }))
+        // Fixture history has no times: space it out over the minutes before now, a little
+        // unevenly, so the Trails view has a pace to show.
+        let n = all.len() as i64;
+        let meta = events
+            .iter()
+            .map(|(seq, e)| {
+                let ix = all.iter().position(|(s, _)| s == seq).unwrap_or(0) as i64;
+                let made_up = now_ms() - (n - ix) * 2_500 - (seq * 7919 % 1_800);
+                (*seq, EventMeta { at_ms: st.times.get(seq).copied().unwrap_or(made_up), signal: mock_signal(e) })
+            })
+            .collect();
+        ready(Ok(TranscriptPage { events, meta, last_seq, more }))
     }
 
     fn send_message(&self, session: SessionId, text: String) -> CoreResult<()> {
@@ -1059,17 +1428,128 @@ impl CoreClient for MockCore {
         if s.state == SessionState::WaitingPermission {
             return ready(Err(anyhow::anyhow!("answer the pending permission request first")));
         }
+        if s.state == SessionState::WaitingAnswer {
+            return ready(Err(anyhow::anyhow!("answer the agent's question first (or skip it)")));
+        }
         inner.cancel(&session);
         let id = inner.next_id("u");
         inner.push_transcript(&session, TranscriptEvent::UserMessage { id, text: text.clone() });
-        let steps = inner.reply_steps(&text);
+        let steps = if s.is_quick() { inner.quick_steps(&s, &text) } else { inner.question_steps(&session, &text).unwrap_or_else(|| inner.reply_steps(&text)) };
         inner.play(&session, steps);
+        ready(Ok(()))
+    }
+
+    fn set_session_options(&self, session: SessionId, model: Option<Option<String>>, effort: Option<Option<Effort>>) -> CoreResult<()> {
+        let inner = &self.inner;
+        let Some(s) = inner.session(&session) else {
+            return ready(Err(anyhow::anyhow!("unknown session {session}")));
+        };
+        if s.state.is_final() {
+            return ready(Err(CoreError { code: 1020, message: "the session has ended".into(), refusal: None }.into()));
+        }
+        inner.update_session(&session, |s| {
+            if let Some(m) = model {
+                let m = m.filter(|m| !m.trim().is_empty() && m != "default");
+                s.model = m.clone().unwrap_or_else(|| "default".into());
+                s.model_choice = m;
+            }
+            if let Some(e) = effort {
+                s.effort = e;
+            }
+        });
+        ready(Ok(()))
+    }
+
+    fn quick_list(&self) -> CoreResult<QuickChats> {
+        ready(Ok(quick_chats(&self.inner.state.lock().sessions)))
+    }
+
+    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>) -> CoreResult<SessionId> {
+        let inner = &self.inner;
+        if text.trim().is_empty() {
+            return ready(Err(CoreError { code: -32602, message: "empty message".into(), refusal: None }.into()));
+        }
+        let model = model.filter(|m| !m.trim().is_empty() && m != "default");
+        if let Some(s) = inner.active_quick() {
+            if model.is_some() || effort.is_some() {
+                drop(self.set_session_options(s.id.clone(), model.map(Some), effort.map(Some)));
+            }
+            let id = s.id.clone();
+            if matches!(s.state, SessionState::Interrupted | SessionState::Failed) {
+                // Like the core: a cut-off chat goes on through its resume.
+                return self.resume_session(id.clone(), Some(text)).map(move |r| r.map(|()| id)).boxed();
+            }
+            return self.send_message(id.clone(), text).map(move |r| r.map(|()| id)).boxed();
+        }
+        // The first message starts the chat, in the checkout, with the Pair preset.
+        let id = inner.next_id("s");
+        let (root, branch, default_effort) = {
+            let st = inner.state.lock();
+            let p = st.project.as_ref();
+            (p.map(|p| p.root.clone()).unwrap_or_default(), p.map(|p| p.base_branch.clone()), p.and_then(|p| p.settings.default_effort))
+        };
+        let title: String = text.trim().lines().next().unwrap_or("").chars().take(60).collect();
+        let session = Session {
+            id: id.clone(),
+            card_id: None,
+            title,
+            backend: Backend::ClaudeCode,
+            preset: Preset::Pair,
+            model: model.clone().unwrap_or_else(|| "default".into()),
+            model_choice: model,
+            effort: effort.or(default_effort),
+            state: SessionState::Starting,
+            workspace: root,
+            branch,
+            started: "just now".into(),
+            created_at: now_rfc3339(),
+            usage: Usage::default(),
+            pending_permission: None,
+            error: None,
+            changeset_id: None,
+            stopping: false,
+            live: true,
+            tool_scope: ToolScope::Quick,
+            reverse: false,
+            token_gate: None,
+            permission_classifier: false,
+            archived: false,
+        };
+        inner.state.lock().sessions.push(session.clone());
+        inner.emit(CoreEvent::SessionUpserted(session.clone()));
+        let uid = inner.next_id("u");
+        inner.push_transcript(&id, TranscriptEvent::UserMessage { id: uid, text: text.clone() });
+        let steps = inner.quick_steps(&session, &text);
+        inner.play(&id, steps);
+        ready(Ok(id))
+    }
+
+    fn quick_new(&self) -> CoreResult<()> {
+        if let Some(s) = self.inner.active_quick() {
+            self.inner.archive_quick(&s.id);
+        }
+        ready(Ok(()))
+    }
+
+    fn quick_open(&self, session: SessionId) -> CoreResult<()> {
+        let inner = &self.inner;
+        let Some(s) = inner.session(&session).filter(|s| s.is_quick()) else {
+            return ready(Err(CoreError { code: -32602, message: format!("{session} is not a quick chat of this project"), refusal: None }.into()));
+        };
+        if s.state == SessionState::Finished {
+            return ready(Err(CoreError { code: 1020, message: "the chat has finished".into(), refusal: None }.into()));
+        }
+        if let Some(a) = inner.active_quick().filter(|a| a.id != session) {
+            inner.archive_quick(&a.id);
+        }
+        inner.update_session(&session, |s| s.archived = false);
         ready(Ok(()))
     }
 
     fn interrupt(&self, session: SessionId) -> CoreResult<()> {
         let inner = &self.inner;
         inner.cancel(&session);
+        inner.withdraw_questions(&session, "interrupted by the user");
         inner.push_transcript(&session, TranscriptEvent::System { text: "Interrupted by you".into() });
         inner.update_session(&session, |s| s.state = SessionState::Interrupted);
         ready(Ok(()))
@@ -1083,6 +1563,9 @@ impl CoreClient for MockCore {
         if s.state.is_final() {
             return ready(Err(CoreError { code: 1020, message: "the session has already ended".into(), refusal: None }.into()));
         }
+        if s.is_quick() {
+            return ready(Err(quick_refusal("stopped").into()));
+        }
         if inner.state.lock().paused.contains_key(&session) {
             // Paused at its token limit: Stop keeps what the session found.
             return self.gate_answer(&session, false);
@@ -1092,6 +1575,7 @@ impl CoreClient for MockCore {
         if let Some(p) = pending {
             inner.remove_inbox(&p);
         }
+        inner.withdraw_questions(&session, "the session was stopped");
         inner.push_transcript(&session, TranscriptEvent::System { text: "Stopped by you".into() });
         // An implementer with work stays idle with its changeset queued (docs/RPC.md).
         let has_work = s.changeset_id.is_some();
@@ -1129,7 +1613,8 @@ impl CoreClient for MockCore {
             let id = inner.next_id("u");
             inner.push_transcript(&session, TranscriptEvent::UserMessage { id, text: t.clone() });
         }
-        let steps = inner.reply_steps(prompt.as_deref().unwrap_or("Continue where you left off"));
+        let prompt = prompt.as_deref().unwrap_or("Continue where you left off");
+        let steps = if s.is_quick() { inner.quick_steps(&s, prompt) } else { inner.reply_steps(prompt) };
         inner.play(&session, steps);
         ready(Ok(()))
     }
@@ -1139,7 +1624,12 @@ impl CoreClient for MockCore {
         let Some(s) = inner.session(&session) else {
             return ready(Err(anyhow::anyhow!("unknown session {session}")));
         };
+        if s.is_quick() {
+            return ready(Err(quick_refusal("taken over").into()));
+        }
         inner.cancel(&session);
+        let asked: Vec<String> = inner.open_questions(&session).into_iter().map(|(_, q)| q.summary()).collect();
+        inner.withdraw_questions(&session, "the user took over");
         inner.push_transcript(&session, TranscriptEvent::System { text: "Taken over: session interrupted, you are working by hand".into() });
         inner.update_session(&session, |s| s.state = SessionState::TakenOver);
         let card_title = s.card_id.as_ref().and_then(|cid| inner.state.lock().cards.iter().find(|c| &c.id == cid).map(|c| c.title.clone()));
@@ -1154,6 +1644,7 @@ impl CoreClient for MockCore {
                 _ => None,
             })
             .collect();
+        brief.open_permissions.extend(asked.into_iter().map(|q| format!("Question to you: {q}")));
         ready(Ok(brief))
     }
 
@@ -1415,8 +1906,10 @@ impl CoreClient for MockCore {
             };
             steps.push(Step::Event(TranscriptEvent::ToolCallFinished { call_id, result, is_error }));
         }
+        let quick = inner.session(&session).is_some_and(|s| s.is_quick());
         let follow = match decision {
             PermissionDecision::Deny => "Understood, I won't do that. Tell me how you'd like to proceed.",
+            _ if quick => "Done: the command ran and exited 0.",
             _ => "All green. The retention pass is ready for review.",
         };
         steps.push(Step::Stream { id: inner.next_id("a"), parent: None, text: follow.into() });
@@ -1425,6 +1918,51 @@ impl CoreClient for MockCore {
         }));
         steps.push(Step::State(SessionState::Idle));
         steps.push(Step::Notice(NoticeLevel::Info, format!("{}: {}", req.session_title, verdict.to_lowercase())));
+        inner.play(&session, steps);
+        ready(Ok(()))
+    }
+
+    fn answer_question(&self, request: String, answers: Vec<QuestionAnswer>, skip: bool, message: Option<String>) -> CoreResult<()> {
+        let inner = &self.inner;
+        let open = inner.state.lock().inbox.iter().find_map(|i| match &i.kind {
+            InboxKind::Question(q) if q.id.0 == request => Some((i.id.clone(), (**q).clone())),
+            _ => None,
+        });
+        let Some((item, q)) = open else {
+            return ready(Err(CoreError { code: 1020, message: format!("question {request} is no longer open"), refusal: None }.into()));
+        };
+        let (state, answers) = if skip {
+            (QuestionState::Skipped, Vec::new())
+        } else {
+            match mock_validate(&q, &answers) {
+                Ok(a) => (QuestionState::Answered, a),
+                Err(m) => return ready(Err(CoreError { code: -32602, message: m, refusal: None }.into())),
+            }
+        };
+        let note = if skip { message.as_deref() } else { None };
+        inner.remove_inbox(&item);
+        let session = q.session_id.0.clone();
+        inner.push_transcript(&session, TranscriptEvent::System { text: crate::core::convert::question_resolved_line(q.kind, state, &answers, note) });
+        inner.update_session(&session, |s| s.state = SessionState::Running);
+        let (result, is_error) = mock_question_result(&q, state, &answers, note);
+        let mut steps = vec![Step::Wait(300)];
+        if let Some(call_id) = q.tool_use_id.clone() {
+            steps.push(Step::Event(TranscriptEvent::ToolCallFinished { call_id, result, is_error }));
+        }
+        let follow = match (q.kind, state) {
+            (QuestionKind::Ask, QuestionState::Answered) => {
+                let picks: Vec<String> = answers.iter().map(QuestionAnswer::text).collect();
+                format!("Going with {}. Starting now.", picks.join("; "))
+            }
+            (QuestionKind::Plan, QuestionState::Answered) if !is_error => "Plan approved. Starting with step 1.".to_string(),
+            (QuestionKind::Plan, _) => "Understood, I stay in plan mode. Tell me how to go on.".to_string(),
+            (QuestionKind::Ask, _) => "No answer, so I go with the minimal fix and say so in the summary.".to_string(),
+        };
+        steps.push(Step::Stream { id: inner.next_id("a"), parent: None, text: follow });
+        steps.push(Step::Event(TranscriptEvent::TurnEnded {
+            usage: Usage { input_tokens: 6_200, output_tokens: 140, cache_read_tokens: 40_000, cost_usd: 0.02, duration_ms: 2_400 },
+        }));
+        steps.push(Step::State(SessionState::Idle));
         inner.play(&session, steps);
         ready(Ok(()))
     }
@@ -1449,6 +1987,8 @@ impl CoreClient for MockCore {
             }
             (InboxKind::TokenGate(g), InboxAction::Continue) => return self.audit_continue(g.session_id.clone()),
             (InboxKind::TokenGate(g), InboxAction::Stop) => return self.stop_session(g.session_id.clone()),
+            // Dismissing a question skips it: the agent is told the user declined to answer.
+            (InboxKind::Question(q), InboxAction::Dismiss) => return self.answer_question(q.id.0.clone(), Vec::new(), true, None),
             _ => {}
         }
         inner.remove_inbox(&item);
@@ -2530,5 +3070,250 @@ mod tests {
     #[test]
     fn first_json_value() {
         assert_eq!(first_line_of_json_value("{\"command\": \"cargo test\"}"), "cargo test");
+    }
+
+    /// The open question of `session`, as (inbox item id, question).
+    fn open_question(core: &MockCore, session: &str) -> Option<(InboxId, QuestionRequest)> {
+        core.inner.open_questions(session).into_iter().next()
+    }
+
+    fn state(core: &MockCore, session: &str) -> SessionState {
+        core.inner.session(session).unwrap().state
+    }
+
+    fn transcript_text(core: &MockCore, session: &str) -> String {
+        core.inner
+            .state
+            .lock()
+            .transcripts
+            .get(session)
+            .map(|t| {
+                t.iter()
+                    .map(|(_, e)| match e {
+                        TranscriptEvent::System { text } => text.clone(),
+                        TranscriptEvent::AssistantText { delta, .. } => delta.clone(),
+                        TranscriptEvent::ToolCallFinished { result, .. } => result.clone(),
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    fn answer(core: &MockCore, id: &str, answers: Vec<QuestionAnswer>, skip: bool) -> anyhow::Result<()> {
+        smol::block_on(core.answer_question(id.to_string(), answers, skip, None))
+    }
+
+    fn pick(labels: &[&str]) -> QuestionAnswer {
+        QuestionAnswer { selected: labels.iter().map(|l| l.to_string()).collect(), other: None }
+    }
+
+    #[test]
+    fn a_question_waits_for_the_answer_and_the_agent_goes_on_with_it() {
+        let core = core();
+        open(&core);
+        smol::block_on(core.send_message("s-2".into(), "@ask".into())).unwrap();
+        assert_eq!(state(&core, "s-2"), SessionState::WaitingAnswer);
+        let (item, q) = open_question(&core, "s-2").expect("an open question");
+        assert_eq!(q.kind, QuestionKind::Ask);
+        assert_eq!(q.questions.len(), 2);
+        assert!(q.questions[1].multi_select);
+        // Nothing else gets through while the agent waits.
+        assert!(smol::block_on(core.send_message("s-2".into(), "go on".into())).is_err());
+
+        // The core's checks: one answer per question, known labels, one pick for a single choice.
+        assert!(answer(&core, q.id.as_str(), vec![pick(&["Minimal fix"])], false).is_err());
+        assert!(answer(&core, q.id.as_str(), vec![pick(&["Minimal fix", "Refactor"]), pick(&["Docs"])], false).is_err());
+        assert!(answer(&core, q.id.as_str(), vec![pick(&["Nope"]), pick(&["Docs"])], false).is_err());
+        assert!(answer(&core, q.id.as_str(), vec![pick(&[]), pick(&["Docs"])], false).is_err());
+        assert_eq!(state(&core, "s-2"), SessionState::WaitingAnswer, "a refused answer leaves the question open");
+
+        let other = QuestionAnswer { selected: vec![], other: Some("Fix it in the matcher only".into()) };
+        answer(&core, q.id.as_str(), vec![other, pick(&["Unit tests", "Docs"])], false).unwrap();
+        assert!(open_question(&core, "s-2").is_none());
+        assert!(!core.inner.state.lock().inbox.iter().any(|i| i.id == item));
+        assert_eq!(state(&core, "s-2"), SessionState::Idle);
+        let text = transcript_text(&core, "s-2");
+        assert!(text.contains("Your questions have been answered"), "{text}");
+        assert!(text.contains("\"Fix it in the matcher only\""), "{text}");
+        assert!(text.contains("Unit tests, Docs"), "{text}");
+        // Answered once: a second answer is refused.
+        assert!(answer(&core, q.id.as_str(), vec![pick(&["Refactor"]), pick(&["Docs"])], false).is_err());
+    }
+
+    #[test]
+    fn dismissing_a_question_skips_it() {
+        let core = core();
+        open(&core);
+        smol::block_on(core.send_message("s-2".into(), "@ask".into())).unwrap();
+        let (item, _) = open_question(&core, "s-2").unwrap();
+        smol::block_on(core.resolve_inbox(item, InboxAction::Dismiss)).unwrap();
+        assert!(open_question(&core, "s-2").is_none());
+        assert_eq!(state(&core, "s-2"), SessionState::Idle);
+        assert!(transcript_text(&core, "s-2").contains("The user declined to answer"));
+    }
+
+    #[test]
+    fn a_plan_is_approved_or_sent_back_with_feedback() {
+        let core = core();
+        open(&core);
+        smol::block_on(core.send_message("s-2".into(), "@plan".into())).unwrap();
+        let (_, q) = open_question(&core, "s-2").unwrap();
+        assert_eq!(q.kind, QuestionKind::Plan);
+        assert!(q.plan.as_deref().is_some_and(|p| p.contains("retention")));
+        // Approve takes no note.
+        let approve_with_note = QuestionAnswer { selected: vec![crate::core::convert::PLAN_APPROVE.into()], other: Some("but faster".into()) };
+        assert!(answer(&core, q.id.as_str(), vec![approve_with_note], false).is_err());
+        // Feedback alone sends the plan back.
+        let feedback = QuestionAnswer { selected: vec![], other: Some("Keep the old refs too".into()) };
+        answer(&core, q.id.as_str(), vec![feedback], false).unwrap();
+        let text = transcript_text(&core, "s-2");
+        assert!(text.contains("did not approve the plan; keep planning. Their feedback: Keep the old refs too"), "{text}");
+
+        smol::block_on(core.send_message("s-2".into(), "@plan".into())).unwrap();
+        let (_, q) = open_question(&core, "s-2").unwrap();
+        answer(&core, q.id.as_str(), vec![pick(&[crate::core::convert::PLAN_APPROVE])], false).unwrap();
+        assert!(transcript_text(&core, "s-2").contains("User has approved exiting plan mode"));
+        assert_eq!(state(&core, "s-2"), SessionState::Idle);
+    }
+
+    /// Transcript text without the chunk boundaries (streamed text is split by words).
+    fn said(core: &MockCore, session: &str) -> String {
+        transcript_text(core, session).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn code(e: &anyhow::Error) -> Option<i64> {
+        e.downcast_ref::<CoreError>().map(|e| e.code)
+    }
+
+    #[test]
+    fn quick_chat_lives_outside_the_sessions() {
+        let core = core();
+        open(&core);
+        assert_eq!(smol::block_on(core.quick_list()).unwrap(), QuickChats::default());
+        let id = smol::block_on(core.quick_send("what branch is this?
+second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
+        let chat = core.inner.session(&id).unwrap();
+        assert!(chat.is_quick());
+        assert_eq!(chat.title, "what branch is this?");
+        assert_eq!(chat.preset, Preset::Pair);
+        assert_eq!((chat.model_choice.as_deref(), chat.effort), (Some("haiku"), Some(Effort::Low)));
+        assert_eq!(state(&core, &id), SessionState::Idle);
+        assert!(said(&core, &id).contains("(mock) You said: what branch is this?"));
+        // Not in the snapshot's sessions (Sessions list, board), but in its quick chats.
+        let snap = open(&core);
+        assert!(snap.sessions.iter().all(|s| s.id != id));
+        assert_eq!(snap.quick.active.as_ref().map(|s| s.id.clone()), Some(id.clone()));
+        // A second message goes to the same chat.
+        let again = smol::block_on(core.quick_send("and now?".into(), None, None)).unwrap();
+        assert_eq!(again, id);
+        assert!(said(&core, &id).contains("(mock) You said: and now?"));
+    }
+
+    #[test]
+    fn new_chat_archives_and_open_restores() {
+        let core = core();
+        open(&core);
+        let first = smol::block_on(core.quick_send("first".into(), None, None)).unwrap();
+        smol::block_on(core.quick_new()).unwrap();
+        let list = smol::block_on(core.quick_list()).unwrap();
+        assert!(list.active.is_none(), "new chat is lazy: nothing until the first message");
+        assert_eq!(list.archived.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![first.clone()]);
+        let second = smol::block_on(core.quick_send("second".into(), None, None)).unwrap();
+        assert_ne!(first, second);
+        smol::block_on(core.quick_new()).unwrap();
+        let list = smol::block_on(core.quick_list()).unwrap();
+        assert_eq!(list.archived.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![second.clone(), first.clone()], "newest first");
+        // Reopening one makes it active again.
+        smol::block_on(core.quick_open(first.clone())).unwrap();
+        let list = smol::block_on(core.quick_list()).unwrap();
+        assert_eq!(list.active.as_ref().map(|s| s.id.clone()), Some(first.clone()));
+        assert_eq!(list.archived.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![second.clone()]);
+        assert_eq!(smol::block_on(core.quick_send("back".into(), None, None)).unwrap(), first);
+        // Regular sessions are not quick chats.
+        assert_eq!(code(&smol::block_on(core.quick_open("s-2".into())).unwrap_err()), Some(-32602));
+    }
+
+    #[test]
+    fn quick_chat_asks_permission_and_cannot_be_stopped() {
+        let core = core();
+        open(&core);
+        let id = smol::block_on(core.quick_send("@bash git status".into(), None, None)).unwrap();
+        assert_eq!(state(&core, &id), SessionState::WaitingPermission);
+        let item = core.inner.state.lock().inbox.iter().find_map(|i| match &i.kind {
+            InboxKind::Permission(p) if p.session_id == id => Some((i.id.clone(), p.session_title.clone())),
+            _ => None,
+        });
+        let (item, title) = item.expect("a permission prompt");
+        assert_eq!(title, "Quick chat: @bash git status");
+        assert_eq!(code(&smol::block_on(core.stop_session(id.clone())).unwrap_err()), Some(-32602));
+        assert_eq!(code(&smol::block_on(core.take_over(id.clone())).unwrap_err()), Some(-32602));
+        smol::block_on(core.answer_permission(item, PermissionDecision::Allow, None)).unwrap();
+        assert!(said(&core, &id).contains("exited 0"));
+        // Archiving drops open prompts.
+        smol::block_on(core.quick_send("@bash ls".into(), None, None)).unwrap();
+        assert_eq!(state(&core, &id), SessionState::WaitingPermission);
+        smol::block_on(core.quick_new()).unwrap();
+        assert!(core.inner.state.lock().inbox.iter().all(|i| !matches!(&i.kind, InboxKind::Permission(p) if p.session_id == id)));
+        assert!(core.inner.session(&id).unwrap().archived);
+    }
+
+    #[test]
+    fn effort_is_recorded_and_changes_live() {
+        let core = core();
+        open(&core);
+        let req = StartSession {
+            card_id: Some("c-110".into()),
+            backend: Backend::ClaudeCode,
+            preset: Preset::Pair,
+            model: "sonnet".into(),
+            effort: Some(Effort::High),
+            extra_prompt: None,
+            create_cards: false,
+            permission_classifier: None,
+        };
+        let id = smol::block_on(core.start_session(req)).unwrap();
+        let s = core.inner.session(&id).unwrap();
+        assert_eq!(s.effort, Some(Effort::High));
+        smol::block_on(core.set_session_options(id.clone(), Some(Some("haiku".into())), Some(None))).unwrap();
+        let s = core.inner.session(&id).unwrap();
+        assert_eq!((s.model_choice.as_deref(), s.effort), (Some("haiku"), None));
+        // Absent fields stay as they are.
+        smol::block_on(core.set_session_options(id.clone(), None, Some(Some(Effort::Max)))).unwrap();
+        let s = core.inner.session(&id).unwrap();
+        assert_eq!((s.model_choice.as_deref(), s.effort), (Some("haiku"), Some(Effort::Max)));
+        let backends = smol::block_on(core.backends()).unwrap();
+        assert!(backends.iter().any(|b| b.efforts.len() == Effort::ALL.len()));
+    }
+
+    #[test]
+    fn quick_chats_upsert_keeps_history_newest_first() {
+        let mk = |id: &str, at: &str, archived: bool| Session { id: id.into(), created_at: at.into(), archived, tool_scope: ToolScope::Quick, ..fixtures::sessions()[0].clone() };
+        let mut q = QuickChats::default();
+        q.upsert(mk("a", "2026-01-01T00:00:00Z", false));
+        assert_eq!(q.active.as_ref().map(|s| s.id.as_str()), Some("a"));
+        q.upsert(mk("a", "2026-01-01T00:00:00Z", true));
+        q.upsert(mk("b", "2026-01-02T00:00:00Z", true));
+        q.upsert(mk("c", "2026-01-03T00:00:00Z", false));
+        assert!(q.active.as_ref().is_some_and(|s| s.id == "c"));
+        assert_eq!(q.archived.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
+        // Reopened: leaves the history.
+        q.upsert(mk("a", "2026-01-01T00:00:00Z", false));
+        assert_eq!(q.active.as_ref().map(|s| s.id.as_str()), Some("a"));
+        assert_eq!(q.archived.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["b"]);
+        assert!(q.find("b").is_some() && q.find("zzz").is_none());
+    }
+
+    #[test]
+    fn interrupting_withdraws_the_question() {
+        let core = core();
+        open(&core);
+        smol::block_on(core.send_message("s-2".into(), "@ask".into())).unwrap();
+        let (_, q) = open_question(&core, "s-2").unwrap();
+        smol::block_on(core.interrupt("s-2".into())).unwrap();
+        assert!(open_question(&core, "s-2").is_none());
+        assert_eq!(state(&core, "s-2"), SessionState::Interrupted);
+        assert!(answer(&core, q.id.as_str(), vec![pick(&["Refactor"]), pick(&["Docs"])], false).is_err());
     }
 }

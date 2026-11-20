@@ -200,6 +200,7 @@ pub fn capabilities() -> BackendCapabilities {
         usage: true,
         cost: true,
         model_selection: true,
+        effort_selection: true,
         system_prompt: true,
         plans: true,
         notes: vec![
@@ -229,6 +230,7 @@ impl BackendAdapter for ClaudeAdapter {
             version: self.version.lock().unwrap().clone(),
             capabilities: capabilities(),
             models: vec!["haiku".into(), "sonnet".into(), "opus".into()],
+            efforts: driver_proto::Effort::ALL.to_vec(),
         }
     }
 

@@ -255,6 +255,13 @@ pub async fn resolve(app: &Arc<App>, params: InboxResolveParams) -> CoreResult<I
             }
             "dismissed"
         }
+        (InboxKind::Question, InboxAction::Dismiss) => {
+            // Skip: the agent is told the user declined to answer.
+            if let Some(q) = &item.question {
+                crate::questions::dismiss(app, &p, &q.id);
+            }
+            "skipped"
+        }
         (InboxKind::Leftover, InboxAction::Delete) => {
             delete_leftover(&p, &item).await?;
             "deleted"

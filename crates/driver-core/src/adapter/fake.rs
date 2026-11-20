@@ -12,6 +12,8 @@
 //! | `@bash <command>`       | `Bash` tool call; asks the bridge, runs the command on allow |
 //! | `@blocked <command>`    | `Bash` tool call refused by the auto-mode classifier (classifier option only; otherwise like `@bash`) |
 //! | `@driver <verb> <json>` | `mcp__driver__driver` call with `{"verb": <verb>, ...<json>}` (no permission prompt, as with `--allowedTools`), e.g. `@driver call {"tool":"board.create","arguments":{"title":"x"}}` |
+//! | `@ask <json>`           | `AskUserQuestion` call with input `<json>` (`{"questions": [...]}`); asks the bridge (even with the classifier option) and answers with the CLI's wording: `ask: Your questions have been answered: "Q"="A". ...`, or `ask failed: <deny message>` |
+//! | `@plan <text>`          | `ExitPlanMode` call with `{"plan": <text>}`; `plan approved: ...` on allow, `plan not approved: <message>` on deny |
 //! | `@todo <text>`          | `TodoWrite` tool call (plan for the handoff brief)        |
 //! | `@sleep <ms>`           | waits; an interrupt ends the turn here                    |
 //! | `@fail <message>`       | ends the turn with an error                               |
@@ -73,11 +75,13 @@ impl BackendAdapter for FakeAdapter {
                 usage: true,
                 cost: true,
                 model_selection: true,
+                effort_selection: true,
                 system_prompt: true,
                 plans: true,
                 notes: vec!["Scripted backend for tests; see adapter::fake.".into()],
             },
             models: vec!["fake-model".into()],
+            efforts: driver_proto::Effort::ALL.to_vec(),
         }
     }
 
@@ -104,6 +108,14 @@ impl BackendAdapter for FakeAdapter {
             ),
             format!("--resumed {resumed}"),
         ];
+        // Model and effort as the Claude adapter passes them, so tests can assert them.
+        let mut args = args;
+        if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty()) {
+            args.push(format!("--model {m}"));
+        }
+        if let Some(e) = spec.effort {
+            args.push(format!("--effort {}", e.as_str()));
+        }
         let task = tokio::spawn(run(spec, ev_tx.clone(), in_rx, int_rx, exit_tx));
         let handle = FakeSession {
             input: Mutex::new(Some(in_tx)),
@@ -465,6 +477,27 @@ impl Ctx {
                     )
                     .await
                 }
+                // Worded like Claude Code 2.1.302 (see docs/claude-adapter-notes.md).
+                "AskUserQuestion" => match input.get("answers").and_then(Value::as_object) {
+                    Some(a) if !a.is_empty() => {
+                        let pairs: Vec<String> = a
+                            .iter()
+                            .map(|(q, v)| format!("\"{q}\"=\"{}\"", v.as_str().unwrap_or_default()))
+                            .collect();
+                        (
+                            format!(
+                                "Your questions have been answered: {}. You can now continue with these answers in mind.",
+                                pairs.join(", ")
+                            ),
+                            false,
+                        )
+                    }
+                    _ => ("The user did not answer the questions.".into(), false),
+                },
+                "ExitPlanMode" => (
+                    "User has approved exiting plan mode. You can now proceed.".into(),
+                    false,
+                ),
                 _ => ("ok".into(), false),
             }
         };
@@ -487,7 +520,11 @@ impl Ctx {
     /// Classifier option: would the CLI leave this call to its classifier (and the
     /// classifier accept it)? Only calls no agreement rule covers, except edits.
     fn classifier_accepts(&self, tool: &str, input: &Value) -> bool {
-        if !self.spec.permission_classifier || crate::agreement::is_edit_tool(tool) {
+        // Questions to the user always reach the prompt tool, in every mode (observed).
+        if !self.spec.permission_classifier
+            || crate::agreement::is_edit_tool(tool)
+            || crate::questions::is_question_tool(tool)
+        {
             return false;
         }
         let cmd = input
@@ -585,6 +622,26 @@ impl Ctx {
                     c.trim().to_string()
                 })
             }
+            "@ask" => match serde_json::from_str::<Value>(rest) {
+                Ok(input @ Value::Object(_)) => {
+                    let (c, err) = self.tool(crate::questions::ASK_TOOL, input).await;
+                    LineOutcome::Text(if err {
+                        format!("ask failed: {c}")
+                    } else {
+                        format!("ask: {c}")
+                    })
+                }
+                _ => LineOutcome::Text(format!("@ask: not a JSON object: {rest}")),
+            },
+            "@plan" => {
+                let input = json!({ "plan": rest.replace("\\n", "\n") });
+                let (c, err) = self.tool(crate::questions::PLAN_TOOL, input).await;
+                LineOutcome::Text(if err {
+                    format!("plan not approved: {c}")
+                } else {
+                    format!("plan approved: {c}")
+                })
+            }
             "@todo" => {
                 let id = self.tool_id();
                 let input = json!({"todos": [{"content": rest, "status": "in_progress", "activeForm": rest}]});
@@ -648,6 +705,8 @@ impl Ctx {
                 "Write".into(),
                 "Bash".into(),
                 "TodoWrite".into(),
+                crate::questions::ASK_TOOL.into(),
+                crate::questions::PLAN_TOOL.into(),
                 crate::gateway::GATEWAY_TOOL_CLI.into(),
             ],
             mcp_servers: vec![McpServerStatus {

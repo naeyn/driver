@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::agreement::Preset;
 use crate::audit::AuditSettings;
 use crate::ids::{BackendId, ProjectId};
+use crate::session::Effort;
 
 /// An open (or known) project.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +43,10 @@ pub struct ProjectSettings {
     /// Model passed to the backend when `session.start` names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Reasoning effort passed to the backend when `session.start` names none.
+    /// `None`: the backend's default (no flag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<Effort>,
     /// How approved changesets land on the base branch.
     #[serde(default)]
     pub merge_style: MergeStyle,
@@ -99,6 +104,7 @@ impl Default for ProjectSettings {
             default_backend: default_backend(),
             default_preset: default_preset(),
             default_model: None,
+            default_effort: None,
             merge_style: MergeStyle::default(),
             session_cap: None,
             commit_rule: CommitRule::default(),

@@ -1,11 +1,12 @@
-//! Inbox (spec: permission requests, leftovers, failed sessions, plugin activation,
-//! proposals, audit hints, token gates and init outcomes).
+//! Inbox (spec: permission requests, questions, leftovers, failed sessions, plugin
+//! activation, proposals, audit hints, token gates and init outcomes).
 
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{Hint, Proposal, TokenGateStatus};
 use crate::gateway::PluginRequest;
 use crate::ids::{CardId, ChangesetId, InboxItemId, PermissionRequestId, ProjectId, SessionId};
+use crate::question::QuestionRequest;
 use crate::Timestamp;
 
 /// What an inbox item is about.
@@ -44,6 +45,11 @@ pub enum InboxKind {
     /// An init session's validated outcome waits for the user (`init.outcome`,
     /// `init.apply`). Resolves itself on `init.apply`.
     InitOutcome,
+    /// The agent asked the user something (`question`: the questions, or the plan to
+    /// approve). Answer with `question.answer`; `inbox.resolve dismiss` skips it (the
+    /// agent is told the user declined to answer). Resolves itself when the question
+    /// is answered, skipped or withdrawn.
+    Question,
 }
 
 /// Actions `inbox.resolve` accepts. Each item lists the ones that apply.
@@ -126,6 +132,9 @@ pub struct InboxItem {
     /// Kind `token_gate`: where the session stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_gate: Option<TokenGateStatus>,
+    /// Kind `question`: the question as asked (`question.list` has the current state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionRequest>,
     pub actions: Vec<InboxAction>,
     pub state: InboxState,
     #[serde(default)]

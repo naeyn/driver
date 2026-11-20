@@ -56,6 +56,8 @@ pub struct Opts {
     pub term_cmd: Option<String>,
     /// Take over the session shown by --view session:<id> on start.
     pub takeover: bool,
+    /// Show the session from --view session:<id> as Trails.
+    pub trails: bool,
     /// Print time to first frame and exit (see SPIKE.md).
     pub probe_startup: bool,
     pub exit_after_ms: Option<u64>,
@@ -100,6 +102,7 @@ impl Opts {
                     o.terminal = true;
                 }
                 "--takeover" => o.takeover = true,
+                "--trails" => o.trails = true,
                 "--probe-startup" => o.probe_startup = true,
                 "--exit-after" => o.exit_after_ms = args.next().and_then(|v| v.parse().ok()),
                 "--scroll-test" => o.scroll_test = true,

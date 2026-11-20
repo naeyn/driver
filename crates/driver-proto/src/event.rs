@@ -10,10 +10,13 @@ use crate::audit::{CheckStatus, HintTrigger, ProposalAction, ProposalOrigin, Pro
 use crate::board::CardState;
 use crate::diff::DiffStats;
 use crate::gateway::{PluginState, ToolOp, ToolScope};
-use crate::ids::{BackendId, CardId, ChangesetId, PermissionRequestId, ProjectId, SessionId};
+use crate::ids::{
+    BackendId, CardId, ChangesetId, PermissionRequestId, ProjectId, QuestionRequestId, SessionId,
+};
 use crate::permission::PermissionDecision;
+use crate::question::{Question, QuestionAnswer, QuestionKind, QuestionState};
 use crate::review::{ChangesetState, Review};
-use crate::session::{SessionState, Usage, Workspace};
+use crate::session::{Effort, SessionState, Usage, Workspace};
 use crate::Timestamp;
 
 /// One event.
@@ -71,11 +74,14 @@ pub enum EventData {
         preset: Preset,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
         #[serde(default)]
         card_id: Option<CardId>,
         workspace: Workspace,
         /// Which gateway tools the session sees. Audit and init sessions are not
-        /// mined for audit signals and not counted for session-count hints.
+        /// mined for audit signals and not counted for session-count hints; quick
+        /// chats are mined for signals but not counted for session-count hints.
         #[serde(default, skip_serializing_if = "ToolScope::is_work")]
         tool_scope: ToolScope,
     },
@@ -218,6 +224,29 @@ pub enum EventData {
     },
     PermissionCancelled {
         request_id: PermissionRequestId,
+    },
+    /// The agent asked the user something (`AskUserQuestion`) or presented a plan for
+    /// approval (`ExitPlanMode`). Never decided by a rule: it waits for the user.
+    QuestionAsked {
+        request_id: QuestionRequestId,
+        kind: QuestionKind,
+        tool_name: String,
+        questions: Vec<Question>,
+        /// Kind `plan`: the plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
+    },
+    /// A question was answered, skipped or withdrawn.
+    QuestionResolved {
+        request_id: QuestionRequestId,
+        kind: QuestionKind,
+        state: QuestionState,
+        /// One per question, in order (state `answered`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answers: Vec<QuestionAnswer>,
+        /// Skipped: the user's note; cancelled: why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// The backend's own classifier refused a tool call (classifier option, Claude Code
     /// auto mode). The refusal never reached the core as a permission request; the
@@ -426,6 +455,8 @@ impl EventData {
             EventData::PermissionRequested { .. } => "permission_requested",
             EventData::PermissionDecided { .. } => "permission_decided",
             EventData::PermissionCancelled { .. } => "permission_cancelled",
+            EventData::QuestionAsked { .. } => "question_asked",
+            EventData::QuestionResolved { .. } => "question_resolved",
             EventData::ClassifierDenied { .. } => "classifier_denied",
             EventData::ClassifierInactive { .. } => "classifier_inactive",
             EventData::ChangesetUpdated { .. } => "changeset_updated",

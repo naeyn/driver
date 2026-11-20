@@ -1031,6 +1031,57 @@ async fn audit_rpcs_are_user_only() {
     assert_eq!(core.shutdown().await, 0);
 }
 
+/// Audit and init sessions can ask the user a question like any other session
+/// (`AskUserQuestion` through the fake's `@ask`).
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_and_init_sessions_can_ask() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let project = core.open_project(&f).await;
+    let pid = s(&project["id"]).to_string();
+    let root = s(&project["root"]).to_string();
+    write_transcript(&root, "q1", "Add a login page", "Added it.");
+    let audit = core
+        .call("audit.start", json!({"project_id": pid, "backend": "fake"}))
+        .await;
+    let init = core
+        .call("init.start", json!({"project_id": pid, "backend": "fake"}))
+        .await;
+    let ask = json!({"questions": [{"question": "Which one?", "header": "Pick", "options": [
+        {"label": "A", "description": "first"}, {"label": "B", "description": "second"}]}]});
+    for sess in [audit, init] {
+        let sid = s(&sess["id"]).to_string();
+        core.wait_state(&sid, &["idle"]).await;
+        core.call(
+            "session.send",
+            json!({"session_id": sid, "text": format!("@ask {ask}")}),
+        )
+        .await;
+        let q = wait_until!("a pending question", {
+            let r = core
+                .call("question.list", json!({"project_id": pid}))
+                .await;
+            r["questions"].as_array().unwrap().first().cloned()
+        });
+        assert_eq!(q["session_id"], sid.as_str(), "{}", sess["tool_scope"]);
+        assert_eq!(core.session(&sid).await["state"], "waiting_answer");
+        core.call(
+            "question.answer",
+            json!({"request_id": q["id"], "answers": [{"selected": ["B"]}]}),
+        )
+        .await;
+        let t = wait_until!("the answer to reach the agent", {
+            texts(&core, &sid)
+                .await
+                .into_iter()
+                .find(|t| t.contains("\"Which one?\"=\"B\""))
+        });
+        assert!(t.starts_with("ask: Your questions have been answered"), "{t}");
+        core.wait_state(&sid, &["idle"]).await;
+    }
+    assert_eq!(core.shutdown().await, 0);
+}
+
 /// Work sessions do not see the audit and init tools at all; an audit session does not
 /// see the init tools. (The unit test `gateway_tools_never_write_user_only_state`
 /// checks that none of them writes user-only state.)

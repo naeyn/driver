@@ -25,6 +25,8 @@ use crate::inbox;
 use crate::permissions;
 use crate::plugins;
 use crate::project;
+use crate::questions;
+use crate::quick;
 use crate::review::{blocking, flow, Git};
 use crate::sessions;
 use crate::util;
@@ -215,11 +217,19 @@ pub async fn dispatch(
             sessions::send(app, &s, &p.text, MessageOrigin::User).await
         },
         SessionInterrupt => |p: SessionRef| async move { sessions::interrupt(app, &app.session(&p.session_id)?).await },
-        SessionStop => |p: SessionRef| async move { sessions::stop(app, &app.session(&p.session_id)?).await },
+        SessionStop => |p: SessionRef| async move {
+            let s = app.session(&p.session_id)?;
+            quick::refuse(&s.snapshot(), "stopped")?;
+            sessions::stop(app, &s).await
+        },
         SessionResume => |p: SessionResumeParams| async move {
             sessions::resume(app, &app.session(&p.session_id)?, p.text).await
         },
-        SessionTakeOver => |p: SessionRef| async move { sessions::take_over(app, &app.session(&p.session_id)?).await },
+        SessionTakeOver => |p: SessionRef| async move {
+            let s = app.session(&p.session_id)?;
+            quick::refuse(&s.snapshot(), "taken over")?;
+            sessions::take_over(app, &s).await
+        },
         SessionHandBack => |p: SessionHandBackParams| async move {
             sessions::hand_back(app, &app.session(&p.session_id)?, p.note).await
         },
@@ -228,6 +238,19 @@ pub async fn dispatch(
             let s = app.session(&p.session_id)?;
             s.project.store.query(Some(&p.session_id), p.after_seq, p.limit, None)
         },
+        SessionSetOptions => |p: SessionSetOptionsParams| async move {
+            let s = app.session(&p.session_id)?;
+            sessions::set_options(app, &s, p.model, p.effort)
+        },
+
+        QuickGet => |p: ProjectRef| async move { quick::get(app, &p.project_id) },
+        QuickSend => |p| quick::send(app, p),
+        QuickNew => |p: ProjectRef| async move {
+            quick::new_chat(app, &p.project_id).await?;
+            Ok(Empty {})
+        },
+        QuickList => |p: ProjectRef| async move { quick::list(app, &p.project_id) },
+        QuickOpen => |p| quick::open(app, p),
 
         PermissionList => |p: PermissionListParams| async move {
             let mut requests = Vec::new();
@@ -237,6 +260,14 @@ pub async fn dispatch(
             Ok(PermissionListResult { requests })
         },
         PermissionAnswer => |p| permissions::answer(app, p),
+        QuestionList => |p: QuestionListParams| async move {
+            let mut questions = Vec::new();
+            for ctx in app.projects_filtered(p.project_id.as_ref())? {
+                questions.extend(questions::list(&ctx, p.session_id.as_ref(), p.include_resolved));
+            }
+            Ok(QuestionListResult { questions })
+        },
+        QuestionAnswer => |p: QuestionAnswerParams| async move { questions::answer(app, p) },
         BridgePermission => |p: BridgePermissionParams| async move {
             conn.check_bridge_session(&p.session_id)?;
             Ok(permissions::on_bridge(app, p).await)
@@ -475,6 +506,7 @@ async fn project_snapshot(
         queue: flow::queue(app, &ctx, p.include_final),
         inbox: inbox::list(&ctx, false),
         permissions: permissions::list(&ctx, None, false),
+        questions: questions::list(&ctx, None, false),
         last_seq,
     })
 }
@@ -730,6 +762,9 @@ mod tests {
             // Sends a prepared message to a session: the user's decision, never an agent's.
             "review.resolve_conflicts",
             "review.request_update",
+            // Answers to the agent's own questions come from the user only.
+            "question.list",
+            "question.answer",
         ] {
             assert!(forbidden(authorize(dir, bridge.clone(), user_only)), "{user_only}");
             assert!(authorize(dir, Role::User, user_only).is_ok());

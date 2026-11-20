@@ -19,6 +19,7 @@ pub struct Sidebar {
     store: Entity<Store>,
     pub route: Route,
     pub terminal_open: bool,
+    pub quick_open: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -27,7 +28,7 @@ impl EventEmitter<Nav> for Sidebar {}
 impl Sidebar {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         let subs = vec![cx.observe(&store, |_, _, cx| cx.notify())];
-        Self { store, route: Route::Board, terminal_open: false, _subs: subs }
+        Self { store, route: Route::Board, terminal_open: false, quick_open: false, _subs: subs }
     }
 
     fn nav_item(
@@ -85,6 +86,10 @@ impl Sidebar {
             .when(s.pending_permission.is_some(), |d| {
                 d.child(Icon::new(IconName::TriangleAlert).xsmall().text_color(warn_text(cx)))
             })
+            // The agent asked a question and waits for the answer.
+            .when(s.state == SessionState::WaitingAnswer, |d| {
+                d.child(Icon::new(X::MessageCircleQuestionMark).xsmall().text_color(warn_text(cx)))
+            })
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::Go(Route::Session(id.clone())))))
     }
 }
@@ -100,7 +105,8 @@ impl Render for Sidebar {
         let recent = store.recent.clone();
         let review = store.review_count();
         let inbox = store.inbox_count();
-        let perms = store.permission_count();
+        // Permissions and questions both block an agent on you: the inbox badge turns urgent.
+        let perms = store.permission_count() + store.question_count();
         // An import is running or has results to look at.
         let import_badge = match store.init_status.state {
             InitState::Running => Some(dot(cx.theme().blue).size(px(7.))),
@@ -118,6 +124,7 @@ impl Render for Sidebar {
                     SessionState::Starting
                         | SessionState::Running
                         | SessionState::WaitingPermission
+                        | SessionState::WaitingAnswer
                         | SessionState::Idle
                         | SessionState::Interrupted
                         | SessionState::TakenOver
@@ -266,6 +273,17 @@ impl Render for Sidebar {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Settings)))),
                     )
                     .child(div().flex_1())
+                    .when(has_project, |d| {
+                        d.child(
+                            Button::new("sb-quick")
+                                .ghost()
+                                .small()
+                                .icon(X::MessageSquare)
+                                .selected(self.quick_open)
+                                .tooltip("Quick chat in the checkout (Ctrl+J)")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::ToggleQuickChat))),
+                        )
+                    })
                     .child(
                         Button::new("sb-theme")
                             .ghost()

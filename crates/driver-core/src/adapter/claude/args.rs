@@ -87,6 +87,10 @@ pub fn build(spec: &SessionSpec) -> CoreResult<Invocation> {
         args.push("--model".into());
         args.push(m.to_string());
     }
+    if let Some(e) = spec.effort {
+        args.push("--effort".into());
+        args.push(e.as_str().into());
+    }
 
     // Permission flags compiled from the working agreement.
     let compiled = spec
@@ -233,6 +237,7 @@ mod tests {
             project_id: "p-1".into(),
             workspace: dir.to_path_buf(),
             model: Some("haiku".into()),
+            effort: None,
             compiled,
             append_system_prompt: Some("Work in the worktree.".into()),
             bridge: BridgeSpec {
@@ -452,6 +457,18 @@ mod tests {
             .iter()
             .any(|v| v == "Bash(git push:*)"));
         assert!(!a.contains("--strict-mcp-config"), "user MCP servers are inherited");
+    }
+
+    #[test]
+    fn effort_flag_only_when_set() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sp = spec(d.path(), Preset::Pair, Some("abc"));
+        let a = build(&sp).unwrap().args.join(" ");
+        assert!(!a.contains("--effort"), "no flag: the CLI's default effort");
+        sp.effort = Some(driver_proto::Effort::Xhigh);
+        let a = build(&sp).unwrap().args.join(" ");
+        assert!(a.contains("--resume abc"));
+        assert!(a.contains("--model haiku --effort xhigh"));
     }
 
     #[test]

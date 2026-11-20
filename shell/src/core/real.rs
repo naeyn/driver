@@ -101,8 +101,13 @@ impl Mirror {
             .map(|r| r.id.0.clone())
     }
 
+    /// How inbox items name the session; quick chats say so.
     fn session_title(&self, session: &str) -> String {
-        self.sessions.get(session).map(|s| s.title.clone()).unwrap_or_else(|| session.to_string())
+        self.title_of(session).unwrap_or_else(|| session.to_string())
+    }
+
+    fn title_of(&self, session: &str) -> Option<String> {
+        self.sessions.get(session).map(|s| if s.tool_scope.is_quick() { format!("Quick chat: {}", s.title) } else { s.title.clone() })
     }
 
     fn ours(&self, project: &p::ids::ProjectId) -> bool {
@@ -206,11 +211,16 @@ impl Inner {
         self.mirror.lock().project.as_ref().map(|p| p.id.clone()).ok_or_else(no_project)
     }
 
-    /// Replaces the mirror with a snapshot and returns it in view-model form.
-    fn apply_snapshot(&self, snap: m::ProjectSnapshotResult) -> ProjectSnapshot {
+    /// The project's quick chats (`quick.list`); empty from a core without quick chat.
+    async fn quick_chats(&self, project_id: p::ids::ProjectId) -> m::QuickListResult {
+        self.call::<m::QuickList>(m::ProjectRef { project_id }).await.unwrap_or_default()
+    }
+
+    /// Replaces the mirror with a snapshot (and the quick chats) and returns it in view-model form.
+    fn apply_snapshot(&self, snap: m::ProjectSnapshotResult, quick: m::QuickListResult) -> ProjectSnapshot {
         let mut mx = self.mirror.lock();
         mx.project = Some(snap.project.clone());
-        mx.sessions = snap.sessions.iter().map(|s| (s.id.0.clone(), s.clone())).collect();
+        mx.sessions = snap.sessions.iter().chain(quick.active.iter()).chain(quick.archived.iter()).map(|s| (s.id.0.clone(), s.clone())).collect();
         mx.permissions = snap
             .permissions
             .iter()
@@ -221,13 +231,18 @@ impl Inner {
         let mut perms: Vec<&p::permission::PermissionRequest> = mx.permissions.values().collect();
         perms.sort_by(|a, b| a.created.cmp(&b.created));
         let mut inbox: Vec<InboxItem> = perms.into_iter().map(|r| cv::permission_item(r, &mx.session_title(&r.session_id.0))).collect();
-        inbox.extend(snap.inbox.iter().filter_map(|i| cv::inbox_item(i, |sid| mx.sessions.get(sid).map(|s| s.title.clone()))));
+        inbox.extend(snap.inbox.iter().filter_map(|i| cv::inbox_item(i, |sid| mx.title_of(sid))));
+        let quick = QuickChats {
+            active: quick.active.as_ref().map(|s| cv::session(s, mx.pending_for(&s.id.0))),
+            archived: quick.archived.iter().map(|s| cv::session(s, mx.pending_for(&s.id.0))).collect(),
+        };
         ProjectSnapshot {
             project: Some(cv::project(&snap.project)),
             cards: snap.cards.iter().enumerate().map(|(i, c)| cv::card(c, i)).collect(),
             sessions,
             changesets: snap.queue.iter().filter(|e| cv::in_queue(&e.changeset)).map(|e| cv::changeset(&e.changeset)).collect(),
             inbox,
+            quick,
         }
     }
 
@@ -283,7 +298,7 @@ impl Inner {
                 if let Some(sid) = &ev.session_id {
                     let events = cv::transcript(&ev);
                     if !events.is_empty() {
-                        self.emit(CoreEvent::Transcript { session_id: sid.0.clone(), seq: ev.seq, events });
+                        self.emit(CoreEvent::Transcript { session_id: sid.0.clone(), seq: ev.seq, meta: cv::event_meta(&ev), events });
                     }
                 }
             }
@@ -340,7 +355,7 @@ impl Inner {
                     if !mx.ours(&i.project_id) || i.kind == p::inbox::InboxKind::PermissionRequest {
                         return;
                     }
-                    match cv::inbox_item(&i, |sid| mx.sessions.get(sid).map(|s| s.title.clone())) {
+                    match cv::inbox_item(&i, |sid| mx.title_of(sid)) {
                         Some(item) => CoreEvent::InboxUpserted(item),
                         None => CoreEvent::InboxRemoved(i.id.0.clone()),
                     }
@@ -458,7 +473,8 @@ async fn resync(inner: Arc<Inner>) {
     }
     match res {
         Ok(snap) => {
-            let s = inner.apply_snapshot(snap);
+            let quick = inner.quick_chats(snap.project.id.clone()).await;
+            let s = inner.apply_snapshot(snap, quick);
             inner.emit(CoreEvent::ProjectOpened(s));
             inner.emit(CoreEvent::Resynced);
         }
@@ -960,7 +976,8 @@ impl CoreClient for RealCore {
             };
             let snap = inner.call::<m::ProjectSnapshot>(params).await?;
             let id = snap.project.id.clone();
-            let out = inner.apply_snapshot(snap);
+            let quick = inner.quick_chats(id.clone()).await;
+            let out = inner.apply_snapshot(snap, quick);
             // Narrow the subscription to this project. The snapshot was taken while subscribed
             // to everything, so nothing in between is lost.
             let sub = m::SubscribeParams { project_ids: Some(vec![id]), events: true, session_ids: None };
@@ -990,7 +1007,7 @@ impl CoreClient for RealCore {
                 .backends
                 .into_iter()
                 .filter(|b| b.id == driver_proto::BackendId::claude_code())
-                .map(|b| BackendStatus { backend: Backend::ClaudeCode, available: b.available, version: b.version, not_ready: b.problem })
+                .map(|b| BackendStatus { backend: Backend::ClaudeCode, available: b.available, version: b.version, not_ready: b.problem, efforts: b.efforts })
                 .collect())
         }
         .boxed()
@@ -1098,7 +1115,8 @@ impl CoreClient for RealCore {
                 card_id: request.card_id.map(Into::into),
                 backend: Some(p::ids::BackendId::claude_code()),
                 preset: Some(cv::preset_to_proto(request.preset)),
-                model: Some(request.model.trim().to_string()).filter(|m| !m.is_empty()),
+                model: model_param(&request.model),
+                effort: request.effort,
                 prompt: request.extra_prompt.filter(|p| !p.trim().is_empty()),
                 review_changeset: None,
             };
@@ -1144,7 +1162,8 @@ impl CoreClient for RealCore {
                 page.last_seq.max(last_event.unwrap_or(i64::MIN)).max(after_seq.unwrap_or(0))
             };
             let events = page.events.iter().flat_map(|e| cv::transcript(e).into_iter().map(move |t| (e.seq, t))).collect();
-            Ok(TranscriptPage { events, last_seq, more: page.more })
+            let meta = page.events.iter().map(|e| (e.seq, cv::event_meta(e))).collect();
+            Ok(TranscriptPage { events, meta, last_seq, more: page.more })
         }
         .boxed()
     }
@@ -1153,6 +1172,69 @@ impl CoreClient for RealCore {
         let inner = self.inner.clone();
         async move {
             let s = inner.call::<m::SessionSend>(m::SessionSendParams { session_id: session.into(), text }).await?;
+            inner.upsert_session(s);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn set_session_options(&self, session: SessionId, model: Option<Option<String>>, effort: Option<Option<Effort>>) -> CoreResult<()> {
+        let inner = self.inner.clone();
+        async move {
+            let model = model.map(|m| m.as_deref().and_then(model_param));
+            let s = inner.call::<m::SessionSetOptions>(m::SessionSetOptionsParams { session_id: session.into(), model, effort }).await?;
+            inner.upsert_session(s);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn quick_list(&self) -> CoreResult<QuickChats> {
+        let inner = self.inner.clone();
+        async move {
+            let project_id = inner.project_id()?;
+            let r = inner.call::<m::QuickList>(m::ProjectRef { project_id }).await?;
+            let mut mx = inner.mirror.lock();
+            for s in r.active.iter().chain(r.archived.iter()) {
+                mx.sessions.insert(s.id.0.clone(), s.clone());
+            }
+            Ok(QuickChats {
+                active: r.active.as_ref().map(|s| cv::session(s, mx.pending_for(&s.id.0))),
+                archived: r.archived.iter().map(|s| cv::session(s, mx.pending_for(&s.id.0))).collect(),
+            })
+        }
+        .boxed()
+    }
+
+    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>) -> CoreResult<SessionId> {
+        let inner = self.inner.clone();
+        async move {
+            let project_id = inner.project_id()?;
+            let model = model.as_deref().and_then(model_param);
+            let s = inner.call::<m::QuickSend>(m::QuickSendParams { project_id, text, model, effort }).await?;
+            let id = s.id.0.clone();
+            inner.upsert_session(s);
+            Ok(id)
+        }
+        .boxed()
+    }
+
+    fn quick_new(&self) -> CoreResult<()> {
+        let inner = self.inner.clone();
+        async move {
+            let project_id = inner.project_id()?;
+            // The archived chat arrives as `session.updated`.
+            inner.call::<m::QuickNew>(m::ProjectRef { project_id }).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn quick_open(&self, session: SessionId) -> CoreResult<()> {
+        let inner = self.inner.clone();
+        async move {
+            let project_id = inner.project_id()?;
+            let s = inner.call::<m::QuickOpen>(m::QuickOpenParams { project_id, session_id: session.into() }).await?;
             inner.upsert_session(s);
             Ok(())
         }
@@ -1299,6 +1381,17 @@ impl CoreClient for RealCore {
             updated_input: None,
         });
         // The resolution arrives as `permission.resolved`.
+        async move { fut.await.map(|_| ()) }.boxed()
+    }
+
+    fn answer_question(&self, request: String, answers: Vec<QuestionAnswer>, skip: bool, message: Option<String>) -> CoreResult<()> {
+        let fut = self.inner.call::<m::QuestionAnswer>(m::QuestionAnswerParams {
+            request_id: request.into(),
+            answers,
+            skip,
+            message: message.filter(|m| !m.trim().is_empty()),
+        });
+        // The inbox item leaves with `inbox.updated` (resolved) and the session's state follows.
         async move { fut.await.map(|_| ()) }.boxed()
     }
 

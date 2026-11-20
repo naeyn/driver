@@ -32,6 +32,7 @@ use crate::views::instructions::{InstrKind, InstructionsView};
 use crate::views::plugins::PluginsView;
 use crate::views::skills::SkillsView;
 use crate::views::palette::{self, Cmd};
+use crate::views::quick::{QuickChatView, QuickEvent};
 use crate::views::start_session::StartSessionForm;
 use crate::views::project::{SettingsView, WelcomeView};
 use crate::views::review::ReviewView;
@@ -67,6 +68,11 @@ pub struct Workspace {
     panels: Entity<PanelHost>,
     dock_h: Entity<ResizableState>,
     dock_v: Entity<ResizableState>,
+    /// The quick chat drawer (Ctrl+J), docked below or beside the main view.
+    quick: Entity<QuickChatView>,
+    quick_open: bool,
+    quick_h: Entity<ResizableState>,
+    quick_v: Entity<ResizableState>,
     focus: FocusHandle,
     started: Instant,
     first_frame_seen: bool,
@@ -153,6 +159,9 @@ impl Workspace {
         let panels = cx.new(|cx| PanelHost::new(store.clone(), window, cx));
         let dock_h = cx.new(|_| ResizableState::default());
         let dock_v = cx.new(|_| ResizableState::default());
+        let quick = cx.new(|cx| QuickChatView::new(store.clone(), window, cx));
+        let quick_h = cx.new(|_| ResizableState::default());
+        let quick_v = cx.new(|_| ResizableState::default());
 
         let mut subs = Vec::new();
         // Theme: follow the OS unless forced on the command line.
@@ -214,6 +223,11 @@ impl Workspace {
             subs.push(cx.subscribe_in(v, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         }
         subs.push(cx.subscribe_in(&import, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
+        subs.push(cx.subscribe_in(&quick, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
+        subs.push(cx.subscribe_in(&quick, window, |this, _, ev: &QuickEvent, window, cx| match ev {
+            QuickEvent::Close => this.hide_quick(window, cx),
+            QuickEvent::Dock(_) => cx.notify(),
+        }));
         subs.push(cx.subscribe_in(&terminal, window, |this, _, ev: &PaneEvent, window, cx| match ev {
             PaneEvent::Empty | PaneEvent::Hide => this.hide_terminal(window, cx),
         }));
@@ -249,6 +263,10 @@ impl Workspace {
             panels,
             dock_h,
             dock_v,
+            quick,
+            quick_open: false,
+            quick_h,
+            quick_v,
             focus: cx.focus_handle(),
             started,
             first_frame_seen: false,
@@ -538,6 +556,12 @@ impl Workspace {
             let (plugin, panel) = (plugin.to_string(), panel.to_string());
             self.panels.update(cx, |p, cx| p.open_when_ready(plugin, panel, opts.panel_popout, cx));
         }
+        if opts.trails {
+            if let Route::Session(id) = self.route.clone() {
+                let view = self.ensure_session_view(&id, window, cx);
+                view.update(cx, |v, cx| v.set_trails(true, cx));
+            }
+        }
         if opts.takeover {
             if let Route::Session(id) = self.route.clone() {
                 let view = self.ensure_session_view(&id, window, cx);
@@ -564,9 +588,11 @@ impl Workspace {
     fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
         let route = self.route.clone();
         let open = self.terminal_open;
+        let quick = self.quick_open;
         self.sidebar.update(cx, |s, cx| {
             s.route = route;
             s.terminal_open = open;
+            s.quick_open = quick;
             cx.notify();
         });
     }
@@ -579,6 +605,13 @@ impl Workspace {
         // starts a fresh review.
         let live: Vec<ChangesetId> = self.store.read(cx).changesets.iter().map(|c| c.id.clone()).collect();
         self.review_views.retain(|id, _| live.contains(id));
+        // Quick chats have no session page: their links (inbox, palette) open the drawer.
+        if let Route::Session(id) = &route {
+            if self.store.read(cx).is_quick_chat(id) {
+                self.show_quick(window, cx);
+                return;
+            }
+        }
         match &route {
             Route::Session(id) => {
                 self.ensure_session_view(id, window, cx);
@@ -683,6 +716,7 @@ impl Workspace {
                 self.open_terminal(cwd, "editor".into(), Some(line), window, cx);
             }
             Nav::ToggleTerminal => self.toggle_terminal(window, cx),
+            Nav::ToggleQuickChat => self.toggle_quick(window, cx),
             Nav::ToggleTheme => self.toggle_theme(window, cx),
             Nav::OpenFolder => self.open_folder(window, cx),
             Nav::SessionEvent { session_id, seq } => {
@@ -792,6 +826,58 @@ impl Workspace {
         cx.notify();
     }
 
+    fn show_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).project.is_none() {
+            return;
+        }
+        self.quick_open = true;
+        self.quick.update(cx, |q, cx| q.focus_input(window, cx));
+        self.sync_sidebar(cx);
+        cx.notify();
+    }
+
+    fn hide_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_open {
+            return;
+        }
+        self.quick_open = false;
+        let h = self.view_focus(cx);
+        window.focus(&h, cx);
+        self.sync_sidebar(cx);
+        cx.notify();
+    }
+
+    /// Ctrl+J: opens the drawer, moves the keyboard into it when it is open elsewhere, and closes
+    /// it when it already has the keyboard.
+    fn toggle_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open && self.quick.read(cx).has_focus(window, cx) {
+            self.hide_quick(window, cx);
+        } else {
+            self.show_quick(window, cx);
+        }
+    }
+
+    /// The main view with the quick chat drawer below or beside it.
+    fn with_quick(&mut self, main: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        if !self.quick_open || self.store.read(cx).project.is_none() {
+            return main;
+        }
+        let main = resizable_panel().child(div().size_full().child(main));
+        let drawer = self.quick.clone();
+        match self.quick.read(cx).side {
+            DockSide::Right => h_resizable("quick-h")
+                .with_state(&self.quick_h)
+                .child(main)
+                .child(resizable_panel().size(px(460.)).size_range(px(320.)..px(1400.)).child(drawer))
+                .into_any_element(),
+            DockSide::Bottom => v_resizable("quick-v")
+                .with_state(&self.quick_v)
+                .child(main)
+                .child(resizable_panel().size(px(340.)).size_range(px(180.)..px(1200.)).child(drawer))
+                .into_any_element(),
+        }
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = if cx.theme().is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
         Theme::change(mode, Some(window), cx);
@@ -866,6 +952,7 @@ impl Workspace {
             Cmd::PopOutPanel => self.panels.update(cx, |p, cx| p.pop_out(None, cx)),
             Cmd::ReloadPanel => self.panels.update(cx, |p, cx| p.reload(None, cx)),
             Cmd::ToggleTerminal => self.toggle_terminal(window, cx),
+            Cmd::ToggleQuickChat => self.toggle_quick(window, cx),
             Cmd::NewTerminalTab => {
                 let cwd = self.project_root(cx);
                 self.open_terminal(cwd, "shell".into(), None, window, cx);
@@ -940,6 +1027,7 @@ impl Workspace {
         let store = self.store.read(cx);
         let running = store.sessions.iter().filter(|s| s.is_running()).count();
         let perms = store.permission_count();
+        let questions = store.question_count();
         let branch = store.project.as_ref().map(|p| p.base_branch.clone());
         let theme = cx.theme();
         h_flex()
@@ -957,9 +1045,17 @@ impl Workspace {
             .when(perms > 0, |d| {
                 d.child(div().text_color(warn_text(cx)).child(format!("{perms} waiting for permission")))
             })
+            .when(questions > 0, |d| {
+                d.child(div().text_color(warn_text(cx)).child(if questions == 1 {
+                    "1 question for you".to_string()
+                } else {
+                    format!("{questions} questions for you")
+                }))
+            })
             .child(div().flex_1())
             .child(key_hint("ctrl-shift-p", "commands", cx))
             .child(key_hint(crate::actions::terminal_keys(cx), "terminal", cx))
+            .child(key_hint("ctrl-j", "quick chat", cx))
             .child(self.connection_pill(cx))
     }
 }
@@ -995,6 +1091,7 @@ impl Render for Workspace {
         }
         let main = self.render_main(window, cx);
         let main = self.with_dock(main, cx);
+        let main = self.with_quick(main, cx);
         let theme = cx.theme();
         h_flex()
             .id("workspace")
@@ -1005,6 +1102,7 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| this.toggle_terminal(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleQuickChat, window, cx| this.toggle_quick(window, cx)))
             .on_action(cx.listener(|this, _: &NewTerminalTab, window, cx| {
                 let cwd = this.project_root(cx);
                 this.open_terminal(cwd, "shell".into(), None, window, cx)

@@ -16,7 +16,7 @@ use std::time::Duration;
 use driver_proto::methods::{BridgePermissionResult, SessionListParams, SessionStartParams};
 use driver_proto::notifications::SessionUpdated;
 use driver_proto::{
-    Behavior, CardState, CardsMode, CompiledAgreement, ErrorCode, EventData, HandoffBrief,
+    Behavior, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
     MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
     SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind,
 };
@@ -43,6 +43,9 @@ pub const HANDBACK_DIFF_CHARS: usize = 12_000;
 struct Live {
     gen: u64,
     handle: Arc<dyn BackendSession>,
+    /// Model and effort the process was started with: a send after
+    /// `session.set_options` changed them restarts an idle process.
+    opts: (Option<String>, Option<Effort>),
 }
 
 pub struct SessionEntry {
@@ -123,6 +126,37 @@ fn pending_prompt(s: &SessionEntry) -> Option<PendingPrompt> {
 /// The last turn was cut off with no process left: `session.resume` continues it.
 fn mark_cut_off(s: &SessionEntry) {
     set_pending_prompt(s, CONTINUE_PROMPT, MessageOrigin::Core, false);
+}
+
+/// A question the agent asked died with its process (core stop or restart): the
+/// continue prompt of `session.resume` tells the agent it was never answered. Leaves a
+/// first prompt that never reached the backend alone.
+pub(crate) fn note_unanswered_question(p: &ProjectCtx, sid: &SessionId, question: &str) {
+    let key = kv_pending_prompt(sid);
+    let existing: Option<PendingPrompt> = p
+        .store
+        .kv_get(&key)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::from_str(&j).ok());
+    if existing
+        .as_ref()
+        .is_some_and(|e| !e.text.starts_with(CONTINUE_PROMPT))
+    {
+        return;
+    }
+    let text = format!(
+        "{CONTINUE_PROMPT} Your question to the user ({question}) was never answered: Agentic Driver stopped while it was open. Ask it again if you still need the answer."
+    );
+    let pp = PendingPrompt {
+        text,
+        origin: MessageOrigin::Core,
+    };
+    if let Ok(j) = serde_json::to_string(&pp) {
+        if let Err(e) = p.store.kv_set(&key, &j) {
+            tracing::warn!("session {sid}: cannot remember the continue prompt: {e}");
+        }
+    }
 }
 
 impl SessionEntry {
@@ -314,6 +348,15 @@ impl SessionEntry {
 
 // ---------------------------------------------------------------------- start
 
+/// How inbox items name the session: its title, marked when it is a quick chat.
+pub fn label(rec: &Session) -> String {
+    if rec.tool_scope.is_quick() {
+        format!("Quick chat: {}", rec.title)
+    } else {
+        rec.title.clone()
+    }
+}
+
 fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
     let w = &rec.workspace;
     let mut s = String::from("You are running inside Agentic Driver, a desktop app in which a developer supervises coding agents.\n");
@@ -328,6 +371,9 @@ fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
             "Your workspace is the user's own checkout at {}. Do not commit, stash, reset or switch branches unless the user asks.\n",
             w.path
         )),
+    }
+    if rec.tool_scope.is_quick() {
+        s.push_str("This is a quick chat: the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked.\n");
     }
     s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\nWorking agreement:\n");
     for line in &c.summary {
@@ -357,6 +403,12 @@ pub async fn start(
     params: SessionStartParams,
     extra: SessionStartExtra,
 ) -> CoreResult<Session> {
+    // Quick chats are made by `quick.send` only (one active chat per project).
+    if extra.tool_scope.is_some_and(|t| t.is_quick()) {
+        return Err(CoreError::invalid_params(
+            "quick chats start with quick.send",
+        ));
+    }
     start_with(app, params, extra, StartOpts::default()).await
 }
 
@@ -405,7 +457,18 @@ pub async fn start_with(
         params.preset,
         card.as_ref().map(|c| &c.id),
     );
-    if !extra.tool_scope.unwrap_or_default().is_work()
+    let quick = extra.tool_scope.is_some_and(|t| t.is_quick());
+    if quick
+        && (card.is_some()
+            || cards.is_some()
+            || params.review_changeset.is_some()
+            || preset != Preset::Pair)
+    {
+        return Err(CoreError::invalid_params(
+            "a quick chat is a pair conversation without a card",
+        ));
+    }
+    if extra.tool_scope.unwrap_or_default().is_audit_like()
         && matches!(preset, Preset::Pair | Preset::Implementer)
     {
         return Err(CoreError::invalid_params(
@@ -450,8 +513,13 @@ pub async fn start_with(
         tracing::info!(project = %p.id, backend = %backend, "session not started: {why}");
         return Err(CoreError::backend(why));
     }
-    let others = app.sessions_of(Some(&p.id));
-    if let Some(cap) = settings.session_cap {
+    // Quick chats neither count against the cap nor block the checkout.
+    let others: Vec<_> = app
+        .sessions_of(Some(&p.id))
+        .into_iter()
+        .filter(|s| !s.snapshot().tool_scope.is_quick())
+        .collect();
+    if let Some(cap) = settings.session_cap.filter(|_| !quick) {
         let active = others
             .iter()
             .map(|s| s.snapshot())
@@ -469,7 +537,7 @@ pub async fn start_with(
     } else {
         preset.workspace_kind()
     };
-    if kind == WorkspaceKind::Checkout && preset == Preset::Pair {
+    if kind == WorkspaceKind::Checkout && preset == Preset::Pair && !quick {
         if let Some(o) = others.iter().map(|s| s.snapshot()).find(|r| {
             r.preset == Preset::Pair
                 && !r.state.is_final()
@@ -559,7 +627,7 @@ pub async fn start_with(
         .permission_classifier
         .unwrap_or(settings.permission_classifier)
         && matches!(preset, Preset::Pair | Preset::Implementer)
-        && tool_scope.is_work()
+        && (tool_scope.is_work() || tool_scope.is_quick())
         && review_cs.is_none();
     let now = util::now();
     let rec = Session {
@@ -573,6 +641,7 @@ pub async fn start_with(
             .model
             .clone()
             .or_else(|| settings.default_model.clone()),
+        effort: params.effort.or(settings.default_effort),
         state: SessionState::Starting,
         live: false,
         workspace: workspace.clone(),
@@ -590,6 +659,7 @@ pub async fn start_with(
         cards,
         token_gate: None,
         permission_classifier,
+        archived: false,
     };
     let s = SessionEntry::new(p.clone(), rec.clone(), compiled.clone(), Vec::new());
     s.set_compiled(compiled);
@@ -606,6 +676,7 @@ pub async fn start_with(
             backend,
             preset,
             model: rec.model.clone(),
+            effort: rec.effort,
             card_id: rec.card_id.clone(),
             workspace,
             tool_scope: rec.tool_scope,
@@ -630,6 +701,7 @@ pub async fn start_with(
         preset = ?preset,
         backend = %rec.backend,
         model = ?rec.model,
+        effort = ?rec.effort,
         workspace = %rec.workspace.path,
         "session started"
     );
@@ -737,6 +809,7 @@ async fn spawn(
         project_id: p.id.clone(),
         workspace: PathBuf::from(&rec.workspace.path),
         model: rec.model.clone(),
+        effort: rec.effort,
         append_system_prompt: Some(system_prompt(&rec, &compiled)),
         compiled,
         bridge: BridgeSpec {
@@ -770,6 +843,7 @@ async fn spawn(
     *s.live.lock().unwrap() = Some(Live {
         gen,
         handle: handle.clone(),
+        opts: (rec.model.clone(), rec.effort),
     });
     app.record(
         p,
@@ -1038,7 +1112,7 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
             };
             s.set_state(app, to, reason);
             let rec = s.snapshot();
-            if !rec.tool_scope.is_work() {
+            if rec.tool_scope.is_audit_like() {
                 // Audit / init: token gate, audit bookkeeping.
                 crate::audit::on_turn_end(app, s, outcome);
             }
@@ -1192,6 +1266,7 @@ pub async fn send(
     if text.trim().is_empty() {
         return Err(CoreError::invalid_params("empty message"));
     }
+    restart_for_options(app, s).await;
     let h = match ensure_live(app, s).await {
         Ok(h) => h,
         Err(e) => {
@@ -1209,7 +1284,9 @@ pub async fn send(
             origin,
         },
     );
-    s.set_state(app, SessionState::Running, None);
+    // A message sent while the agent waits for an answer or a permission is queued by
+    // the backend; the session still waits, so the state stays.
+    s.set_state_if(app, |st| !st.is_waiting(), SessionState::Running, None);
     if let Err(e) = h.send(text).await {
         s.set_state(app, SessionState::Idle, Some(format!("send failed: {e}")));
         return Err(e);
@@ -1217,6 +1294,73 @@ pub async fn send(
     // A delivered message supersedes the first prompt or continue note `resume` kept.
     let _ = s.project.store.kv_delete(&kv_pending_prompt(&s.id));
     Ok(s.snapshot())
+}
+
+/// `session.set_options`: change model and/or effort (`None`: unchanged,
+/// `Some(None)`: the backend's default). Applies from the next message (see
+/// [`restart_for_options`]).
+pub fn set_options(
+    app: &App,
+    s: &SessionEntry,
+    model: Option<Option<String>>,
+    effort: Option<Option<Effort>>,
+) -> CoreResult<Session> {
+    let rec = s.snapshot();
+    if rec.state == SessionState::Finished {
+        return Err(CoreError::invalid_state("the session has finished"));
+    }
+    let model = model.map(|m| m.filter(|m| !m.trim().is_empty()));
+    if effort.flatten().is_some() {
+        let info = app.adapter(&rec.backend)?.info();
+        if !info.capabilities.effort_selection {
+            return Err(CoreError::invalid_params(format!(
+                "{} has no effort levels",
+                info.name
+            )));
+        }
+    }
+    let changed = model.as_ref().is_some_and(|m| *m != rec.model)
+        || effort.is_some_and(|e| e != rec.effort);
+    if !changed {
+        return Ok(rec);
+    }
+    tracing::info!(session = %s.id, model = ?model, effort = ?effort, "session options changed");
+    Ok(s.update(app, |r| {
+        if let Some(m) = model {
+            r.model = m;
+        }
+        if let Some(e) = effort {
+            r.effort = e;
+        }
+    }))
+}
+
+/// Model and effort are command-line flags: when `session.set_options` changed them
+/// since the live process started, end that process before the next message so it
+/// starts again through the backend's resume with the new flags. Only while nothing
+/// runs (a running turn, an open prompt or a background task keep the old process).
+async fn restart_for_options(app: &Arc<App>, s: &Arc<SessionEntry>) {
+    let _g = s.proc_lock.lock().await;
+    let rec = s.snapshot();
+    let stale = s
+        .live
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|l| l.opts != (rec.model.clone(), rec.effort));
+    if !stale
+        || rec.state.is_busy()
+        || rec.background_tasks > 0
+        || rec.backend_session_id.is_none()
+    {
+        return;
+    }
+    let Some(l) = s.take_live() else {
+        return;
+    };
+    tracing::info!(session = %s.id, model = ?rec.model, effort = ?rec.effort, "restarting the backend for new options");
+    l.handle.shutdown(EXIT_GRACE).await;
+    s.update(app, |r| r.live = false);
 }
 
 /// End the running turn; the session stays resumable.
@@ -1232,9 +1376,17 @@ pub async fn interrupt(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Sess
 /// Shut the process down without changing the session's state (core exit, project
 /// close). Busy sessions become `interrupted`.
 pub async fn detach(app: &Arc<App>, s: &Arc<SessionEntry>) {
+    park(app, s, "the core is stopping", "the core stopped").await;
+}
+
+/// [`detach`] with reasons: `why` for cancelled prompts, `state_reason` for a busy
+/// session becoming `interrupted`. Also used to archive a quick chat.
+pub async fn park(app: &Arc<App>, s: &Arc<SessionEntry>, why: &str, state_reason: &str) {
     let _g = s.proc_lock.lock().await;
     let live = s.take_live();
-    permissions::cancel_session(app, &s.project, &s.id, "the core is stopping");
+    // Open questions die with the process; the continue prompt says so.
+    crate::questions::cancel_session(app, &s.project, &s.id, why, true);
+    permissions::cancel_session(app, &s.project, &s.id, why);
     if let Some(l) = live {
         l.handle.shutdown(EXIT_GRACE).await;
         s.update(app, |r| r.live = false);
@@ -1244,7 +1396,7 @@ pub async fn detach(app: &Arc<App>, s: &Arc<SessionEntry>) {
         s.set_state(
             app,
             SessionState::Interrupted,
-            Some("the core stopped".into()),
+            Some(state_reason.into()),
         );
     }
 }
@@ -1841,6 +1993,13 @@ pub async fn brief(_app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Handoff
             md.push_str(&format!("- {}\n", r.summary));
         }
     }
+    let asked = crate::questions::list(p, Some(&s.id), false);
+    if !asked.is_empty() {
+        md.push_str("\n## Open questions to the user\n\n");
+        for q in &asked {
+            md.push_str(&format!("- {}\n", q.summary()));
+        }
+    }
     Ok(HandoffBrief {
         session_id: rec.id.clone(),
         task,
@@ -1858,10 +2017,13 @@ pub async fn brief(_app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Handoff
 
 // ---------------------------------------------------------------------- list / recovery
 
+/// Sessions for `session.list` and the project snapshot. Quick chats are left out
+/// (`quick.list` lists them).
 pub fn list(app: &App, q: &SessionListParams) -> Vec<Session> {
     app.sessions_of(q.project_id.as_ref())
         .into_iter()
         .map(|s| s.snapshot())
+        .filter(|r| !r.tool_scope.is_quick())
         .filter(|r| q.include_final || !r.state.is_final())
         .filter(|r| q.card_id.is_none() || r.card_id == q.card_id)
         .collect()

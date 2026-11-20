@@ -13,6 +13,10 @@ pub use driver_proto::gateway::{
 /// Audit, proposal, skill, check and init types, shown as they come. Used qualified
 /// (`audit::CheckResult`) since a few names clash with the review's own check summary.
 pub use driver_proto::audit;
+/// Questions the agent asks the user (`AskUserQuestion`, plan approval), shown as they come.
+pub use driver_proto::question::{Question, QuestionAnswer, QuestionKind, QuestionOption, QuestionRequest, QuestionState};
+/// Reasoning effort (`--effort`), shown as it comes.
+pub use driver_proto::Effort;
 
 pub type CardId = String;
 pub type SessionId = String;
@@ -54,6 +58,8 @@ pub struct BackendStatus {
     /// Installed but unable to run a session now (Claude Code not logged in), as the core
     /// words it.
     pub not_ready: Option<String>,
+    /// Effort levels the backend accepts, lowest first (empty: no effort choice).
+    pub efforts: Vec<Effort>,
 }
 
 impl BackendStatus {
@@ -122,6 +128,8 @@ pub struct ProjectSettings {
     pub default_backend: Backend,
     pub default_preset: Preset,
     pub default_model: String,
+    /// Effort for new sessions; `None`: the backend's own default (no flag).
+    pub default_effort: Option<Effort>,
     pub merge_style: MergeStyle,
     /// Sessions also start the user's own (global) MCP servers. Off: only Agentic Driver's own
     /// server (`--strict-mcp-config`).
@@ -162,6 +170,41 @@ pub struct ProjectSnapshot {
     pub sessions: Vec<Session>,
     pub changesets: Vec<Changeset>,
     pub inbox: Vec<InboxItem>,
+    /// The project's quick chats (not part of `sessions`).
+    pub quick: QuickChats,
+}
+
+/// The quick chats of a project (`quick.list`): the active one (absent while it is empty, before
+/// its first message) and the archived ones, newest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuickChats {
+    pub active: Option<Session>,
+    pub archived: Vec<Session>,
+}
+
+impl QuickChats {
+    /// Applies an update of one chat: archived chats move to the history (kept newest first),
+    /// the others become the active chat.
+    pub fn upsert(&mut self, s: Session) {
+        if s.archived || s.state == SessionState::Finished {
+            if self.active.as_ref().is_some_and(|a| a.id == s.id) {
+                self.active = None;
+            }
+            self.archived.retain(|a| a.id != s.id);
+            if s.state != SessionState::Finished {
+                let at = self.archived.iter().position(|a| a.created_at < s.created_at).unwrap_or(self.archived.len());
+                self.archived.insert(at, s);
+            }
+        } else {
+            self.archived.retain(|a| a.id != s.id);
+            // A newer active chat replaces the current one (the core archives it first).
+            self.active = Some(s);
+        }
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Session> {
+        self.active.iter().chain(self.archived.iter()).find(|s| s.id == id)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -230,6 +273,8 @@ pub enum SessionState {
     Running,
     /// Blocked on a permission request in the inbox.
     WaitingPermission,
+    /// The agent asked the user a question (or for plan approval) and waits for the answer.
+    WaitingAnswer,
     /// Turn finished, waiting for the user's next message.
     Idle,
     /// The user stopped the current turn; the session can be resumed with a message.
@@ -248,6 +293,7 @@ impl SessionState {
             SessionState::Starting => "Starting",
             SessionState::Running => "Running",
             SessionState::WaitingPermission => "Needs permission",
+            SessionState::WaitingAnswer => "Needs answer",
             SessionState::Idle => "Idle",
             SessionState::Interrupted => "Interrupted",
             SessionState::TakenOver => "Taken over",
@@ -257,7 +303,10 @@ impl SessionState {
         }
     }
     pub fn is_active(self) -> bool {
-        matches!(self, SessionState::Starting | SessionState::Running | SessionState::WaitingPermission)
+        matches!(
+            self,
+            SessionState::Starting | SessionState::Running | SessionState::WaitingPermission | SessionState::WaitingAnswer
+        )
     }
     /// Finished or failed: no backend process, nothing more will happen on its own.
     pub fn is_final(self) -> bool {
@@ -291,12 +340,19 @@ pub struct Session {
     pub title: String,
     pub backend: Backend,
     pub preset: Preset,
+    /// The model as shown: what the backend reported, else the chosen one, else "default".
     pub model: String,
+    /// The model the user chose (an alias such as "haiku"); `None`: the backend's default.
+    pub model_choice: Option<String>,
+    /// Effort the session runs with; `None`: the backend's default.
+    pub effort: Option<Effort>,
     pub state: SessionState,
     /// Directory the agent works in: a worktree for Implementer, the checkout otherwise.
     pub workspace: PathBuf,
     pub branch: Option<String>,
     pub started: String,
+    /// Creation time as the core sent it (RFC 3339), for ordering.
+    pub created_at: String,
     pub usage: Usage,
     /// Open permission request blocking this session, if any.
     pub pending_permission: Option<InboxId>,
@@ -319,9 +375,15 @@ pub struct Session {
     pub token_gate: Option<audit::TokenGateStatus>,
     /// Claude Code's classifier decides what would otherwise be asked (Pair / Implementer).
     pub permission_classifier: bool,
+    /// A quick chat that is not the project's active one.
+    pub archived: bool,
 }
 
 impl Session {
+    pub fn is_quick(&self) -> bool {
+        self.tool_scope == ToolScope::Quick
+    }
+
     /// Counted as running (status bar, Sessions header): a backend process is alive or a turn is
     /// in progress. The core keeps the two in agreement (an interrupted session has no process).
     pub fn is_running(&self) -> bool {
@@ -335,6 +397,8 @@ pub struct StartSession {
     pub backend: Backend,
     pub preset: Preset,
     pub model: String,
+    /// `None`: the project's default effort.
+    pub effort: Option<Effort>,
     pub extra_prompt: Option<String>,
     /// Reverse mode (`cards: "create"`): no card yet; the session writes its own.
     pub create_cards: bool,
@@ -349,8 +413,34 @@ pub struct StartSession {
 #[derive(Clone, Debug, Default)]
 pub struct TranscriptPage {
     pub events: Vec<(i64, TranscriptEvent)>,
+    /// When each core event of the page happened, by seq (one entry per core event).
+    pub meta: Vec<(i64, EventMeta)>,
     pub last_seq: i64,
     pub more: bool,
+}
+
+/// When a core event happened and what it means for the Trails view: transcript events carry
+/// no time, and lifecycle events only arrive as system lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventMeta {
+    /// Unix time in milliseconds.
+    pub at_ms: i64,
+    pub signal: Option<Signal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    /// A permission request or a question waits on the user.
+    Waiting,
+    /// It was decided (by the user, a rule or the backend), answered or withdrawn.
+    Answered,
+    Changeset { additions: u32, deletions: u32 },
+    Check { passed: bool },
+    TaskStarted,
+    TaskFinished,
+    /// End of a turn; `completed` is false when it was interrupted or failed.
+    TurnEnded { completed: bool, output_tokens: u64 },
+    Error,
 }
 
 /// One event in a session transcript. Live updates arrive as `CoreEvent::Transcript`; history is
@@ -535,6 +625,9 @@ pub struct InboxNotice {
 #[derive(Clone, Debug, PartialEq)]
 pub enum InboxKind {
     Permission(PermissionRequest),
+    /// The agent asked the user something (`AskUserQuestion`) or waits for plan approval.
+    /// Answered, not resolved.
+    Question(Box<QuestionRequest>),
     Leftover(Leftover),
     FailedSession(FailedSession),
     Notice(InboxNotice),
@@ -616,7 +709,7 @@ pub enum CoreEvent {
     SessionUpserted(Session),
     /// A live transcript event. `seq` grows strictly; a view that fetched history up to
     /// `last_seq` skips `seq <= last_seq`.
-    Transcript { session_id: SessionId, seq: i64, events: Vec<TranscriptEvent> },
+    Transcript { session_id: SessionId, seq: i64, meta: EventMeta, events: Vec<TranscriptEvent> },
     ChangesetUpserted(Changeset),
     ChangesetRemoved(ChangesetId),
     InboxUpserted(InboxItem),

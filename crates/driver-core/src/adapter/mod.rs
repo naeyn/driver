@@ -81,6 +81,8 @@ pub struct SessionSpec {
     /// Directory the backend runs in.
     pub workspace: PathBuf,
     pub model: Option<String>,
+    /// Reasoning effort; `None`: the backend's default (no flag).
+    pub effort: Option<driver_proto::Effort>,
     pub compiled: CompiledAgreement,
     /// Extra system-prompt text (workspace and review rules).
     pub append_system_prompt: Option<String>,

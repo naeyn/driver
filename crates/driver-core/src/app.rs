@@ -87,6 +87,8 @@ pub struct App {
     pub bus: Bus,
     pub registry: Registry,
     pub broker: Broker,
+    /// Questions the agents asked that a backend call waits on.
+    pub questions: crate::questions::Broker,
     /// Caller token and bridge secrets.
     pub auth: Auth,
     adapters: Vec<Arc<dyn BackendAdapter>>,
@@ -123,6 +125,7 @@ impl App {
             cfg,
             bus: Bus::new(),
             broker: Broker::default(),
+            questions: crate::questions::Broker::default(),
             auth,
             adapters,
             projects: Mutex::new(HashMap::new()),

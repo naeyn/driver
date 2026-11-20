@@ -27,8 +27,9 @@ use crate::ids::*;
 use crate::inbox::{InboxAction, InboxItem};
 use crate::permission::{Behavior, PermissionRequest};
 use crate::project::{MergeStyle, Project, ProjectSettings};
+use crate::question::QuestionRequest;
 use crate::review::{Changeset, QueueEntry, ReviewComment};
-use crate::session::{BackendInfo, HandoffBrief, Session, WorkspaceKind};
+use crate::session::{BackendInfo, Effort, HandoffBrief, Session, WorkspaceKind};
 
 /// Ties a method name to its params and result types.
 pub trait Method {
@@ -132,11 +133,35 @@ methods! {
     SessionBrief = "session.brief" (SessionRef) -> HandoffBrief;
     /// Recorded events of one session, for replay by a late client.
     SessionTranscript = "session.transcript" (SessionTranscriptParams) -> EventPage;
+    /// Change the model and/or effort of a session. They apply from the next message:
+    /// an idle backend process is restarted through the backend's resume before it;
+    /// a running turn finishes with the old values.
+    SessionSetOptions = "session.set_options" (SessionSetOptionsParams) -> Session;
+
+    /// Quick chat: the project's active chat (`chat: null` while it is empty).
+    QuickGet = "quick.get" (ProjectRef) -> QuickGetResult;
+    /// Send a message to the active quick chat, creating it (and starting the backend)
+    /// on the first message. `model`/`effort` set the chat's options (absent:
+    /// unchanged; for a new chat the project's defaults).
+    QuickSend = "quick.send" (QuickSendParams) -> Session;
+    /// Archive the active chat (its process is shut down) and start an empty one.
+    QuickNew = "quick.new" (ProjectRef) -> Empty;
+    /// The active chat and the archived ones, newest first.
+    QuickList = "quick.list" (ProjectRef) -> QuickListResult;
+    /// Make an archived chat the active one again (the current one is archived).
+    QuickOpen = "quick.open" (QuickOpenParams) -> Session;
 
     /// Permission requests, pending ones by default.
     PermissionList = "permission.list" (PermissionListParams) -> PermissionListResult;
     /// Decide a pending request. Unblocks the agent.
     PermissionAnswer = "permission.answer" (PermissionAnswerParams) -> PermissionRequest;
+
+    /// Questions the agent asked (`AskUserQuestion`, plan approval), pending ones by
+    /// default.
+    QuestionList = "question.list" (QuestionListParams) -> QuestionListResult;
+    /// User only. Answer a pending question, or skip it (`skip: true`: the agent is
+    /// told the user declined to answer). Unblocks the agent.
+    QuestionAnswer = "question.answer" (QuestionAnswerParams) -> QuestionRequest;
 
     /// Used by `driver-core mcp-bridge`: a backend asks for permission. Blocks until
     /// decided by a rule or by the user.
@@ -446,6 +471,9 @@ pub struct ProjectSnapshotResult {
     pub inbox: Vec<InboxItem>,
     /// Pending permission requests.
     pub permissions: Vec<PermissionRequest>,
+    /// Pending questions.
+    #[serde(default)]
+    pub questions: Vec<QuestionRequest>,
     /// Highest event seq in the project's log when the snapshot was taken. Events of
     /// the snapshot's objects up to here are reflected; fetch transcripts with
     /// `after_seq` and de-duplicate `event` notifications by `seq`.
@@ -560,6 +588,9 @@ pub struct SessionStartParams {
     /// Default: the project's `default_model`, then the backend's default.
     #[serde(default)]
     pub model: Option<String>,
+    /// Default: the project's `default_effort`, then the backend's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// Extra text after the card text; required for a free-standing session.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -594,6 +625,65 @@ pub struct SessionRef {
 pub struct SessionSendParams {
     pub session_id: SessionId,
     pub text: String,
+}
+
+/// Fields of [`SessionSetOptionsParams`]: absent leaves the value unchanged, `null`
+/// goes back to the backend's default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionSetOptionsParams {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub model: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub effort: Option<Option<Effort>>,
+}
+
+/// `Option<Option<T>>` on the wire: absent = `None`, `null` = `Some(None)`.
+pub mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &Option<Option<T>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(inner) => inner.serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickGetResult {
+    /// `None` while the active chat is empty (no message sent yet).
+    #[serde(default)]
+    pub chat: Option<Session>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickSendParams {
+    pub project_id: ProjectId,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuickListResult {
+    #[serde(default)]
+    pub active: Option<Session>,
+    /// Archived chats, newest first.
+    #[serde(default)]
+    pub archived: Vec<Session>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuickOpenParams {
+    pub project_id: ProjectId,
+    pub session_id: SessionId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -667,6 +757,39 @@ pub struct PermissionAnswerParams {
     /// Allow with a changed tool input.
     #[serde(default)]
     pub updated_input: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestionListParams {
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// Include answered, skipped and cancelled questions.
+    #[serde(default)]
+    pub include_resolved: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestionListResult {
+    pub questions: Vec<QuestionRequest>,
+}
+
+/// Answer a pending question. Without `skip`, `answers` has one entry per question,
+/// in order; each picks existing option labels (at most one unless the question is
+/// `multi_select`) and/or gives free text in `other`, and none may be empty. For a
+/// plan, pick `Approve` or `Keep planning` (free text: feedback for the agent).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionAnswerParams {
+    pub request_id: QuestionRequestId,
+    #[serde(default)]
+    pub answers: Vec<crate::question::QuestionAnswer>,
+    /// Decline to answer; the agent is told so (with `message`, if given).
+    #[serde(default)]
+    pub skip: bool,
+    /// With `skip`: a note for the agent.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

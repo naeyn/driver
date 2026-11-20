@@ -223,6 +223,80 @@ async fn claude_permission_round_trip() {
     assert_eq!(core.shutdown().await, 0);
 }
 
+/// `AskUserQuestion` through the real CLI: the question arrives as a question (not a
+/// permission request), the session waits for an answer, and the answer reaches the
+/// model, which acts on it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "calls the real claude CLI"]
+async fn claude_ask_user_question_round_trip() {
+    let f = Fixture::new();
+    let core = start_core_with(&f, config(&f)).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let sess = start_claude(
+        &core,
+        &pid,
+        None,
+        "pair",
+        "Use the AskUserQuestion tool to ask me exactly one question: \"Which file should I create?\" with header \"File\" and two options: \"alpha.txt\" and \"beta.txt\". Then use the Write tool to create the file I picked in the current directory with the content: ok\nDo nothing else. Do not explain.",
+    )
+    .await;
+    let sid = s(&sess["id"]).to_string();
+    let q = loop {
+        for r in core.pending_permissions(&pid).await {
+            eprintln!("allow: early {} request: {}", r["tool_name"], r["summary"]);
+            answer(&core, &r, "allow").await;
+        }
+        let qs = core
+            .call("question.list", json!({"project_id": pid}))
+            .await;
+        if let Some(q) = qs["questions"].as_array().unwrap().first() {
+            break q.clone();
+        }
+        let st = core.session(&sid).await;
+        assert!(
+            st["state"] != "idle" && st["state"] != "failed",
+            "no question was asked: {st}\n{:#?}",
+            core.transcript(&sid).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    eprintln!("question: {q}");
+    assert_eq!(q["session_id"], sid.as_str());
+    assert_eq!(q["kind"], "ask");
+    assert_eq!(core.session(&sid).await["state"], "waiting_answer");
+    let labels: Vec<&str> = q["questions"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| s(&o["label"]))
+        .collect();
+    let beta = labels
+        .iter()
+        .find(|l| l.contains("beta"))
+        .unwrap_or_else(|| panic!("no beta option: {labels:?}"));
+    core.call(
+        "question.answer",
+        json!({"request_id": q["id"], "answers": [{"selected": [beta]}]}),
+    )
+    .await;
+    settle(&core, &pid, &sid, "allow").await;
+    assert!(f.repo.join("beta.txt").exists(), "the model acted on the answer");
+    assert!(!f.repo.join("alpha.txt").exists());
+    let results = core.events_of(&sid, "tool_result").await;
+    let answered = results
+        .iter()
+        .find(|r| s(&r["content"]).contains("beta"))
+        .unwrap_or_else(|| panic!("no tool result with the answer: {results:#?}"));
+    eprintln!("tool result: {}", answered["content"]);
+    assert!(
+        !s(&answered["content"]).contains("did not answer"),
+        "{answered}"
+    );
+    let usage = &core.session(&sid).await["usage"];
+    eprintln!("usage: {usage}");
+    assert_eq!(core.shutdown().await, 0);
+}
+
 /// Interrupt while the CLI waits for a permission: the request is cancelled (the CLI
 /// sends `notifications/cancelled` to the bridge), nothing is written, the turn ends
 /// interrupted.
@@ -734,5 +808,85 @@ async fn claude_classifier_runs_a_harmless_command() {
         "{results:?}"
     );
     eprintln!("cost: ${:.4} usage: {}", cost(&st), st["usage"]);
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// Quick chat through the real CLI: the first `quick.send` starts haiku in the
+/// checkout (with an effort level); a shell command no rule allows (and that the CLI
+/// does not treat as read-only: `git rev-parse` runs as `accept/config`) asks, is
+/// allowed and runs; after a core restart the second message resumes the same conversation, which
+/// remembers the output. No card, branch or changeset; not in `session.list`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "calls the real claude CLI"]
+async fn claude_quick_chat_round_trip() {
+    let f = Fixture::new();
+    let core = start_core_with(&f, config(&f)).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let chat = core
+        .call(
+            "quick.send",
+            json!({"project_id": pid, "model": "haiku", "effort": "low",
+                   "text": "Run this exact shell command with the Bash tool once: python -c \"print(6*7)\"\nThen reply with its output only."}),
+        )
+        .await;
+    let sid = s(&chat["id"]).to_string();
+    assert_eq!(chat["tool_scope"], "quick");
+    assert_eq!(chat["workspace"]["kind"], "checkout");
+    let req = wait_until!("the Bash request", {
+        let st = core.session(&sid).await;
+        if matches!(st["state"].as_str(), Some("idle" | "failed")) {
+            panic!("no request: {st}
+{:#?}", core.transcript(&sid).await);
+        }
+        core.pending_permissions(&pid)
+            .await
+            .into_iter()
+            .find(|r| r["tool_name"] == "Bash")
+    });
+    assert!(s(&req["summary"]).contains("print(6*7)"), "{req}");
+    let item = core
+        .inbox(&pid)
+        .await
+        .into_iter()
+        .find(|i| i["permission_request_id"] == req["id"])
+        .expect("inbox item");
+    assert!(s(&item["detail"]).starts_with("Quick chat: "), "{item}");
+    answer(&core, &req, "allow").await;
+    let st = settle(&core, &pid, &sid, "deny").await;
+    let started = core.events_of(&sid, "backend_started").await;
+    let args = started[0]["args"].as_array().unwrap();
+    assert!(
+        args.windows(2).any(|w| w[0] == "--effort" && w[1] == "low"),
+        "{args:?}"
+    );
+    let results = core.events_of(&sid, "tool_result").await;
+    assert!(
+        results.iter().any(|r| s(&r["content"]).contains("42")),
+        "{results:?}"
+    );
+    let first_cost = cost(&st);
+    let list = core.call("session.list", json!({"project_id": pid})).await;
+    assert_eq!(list["sessions"], json!([]));
+    assert!(f.driver_branches().is_empty());
+    assert!(core.queue(&pid, true).await.is_empty());
+
+    assert_eq!(core.shutdown().await, 0);
+    let core = start_core_with(&f, config(&f)).await;
+    let g = core.call("quick.get", json!({"project_id": pid})).await;
+    assert_eq!(g["chat"]["id"], sid.as_str(), "{g}");
+    core.call(
+        "quick.send",
+        json!({"project_id": pid, "text": "What did that command print? Reply with just that number. Do not use tools."}),
+    )
+    .await;
+    let st = settle(&core, &pid, &sid, "deny").await;
+    let started = core.events_of(&sid, "backend_started").await;
+    assert_eq!(started.last().unwrap()["resumed"], true, "{started:?}");
+    let texts = core.events_of(&sid, "assistant_text").await;
+    assert!(
+        s(&texts.last().unwrap()["text"]).contains("42"),
+        "the resumed chat remembers: {texts:?}"
+    );
+    eprintln!("cost: ${:.4} (first turn ${first_cost:.4}) usage: {}", cost(&st), st["usage"]);
     assert_eq!(core.shutdown().await, 0);
 }

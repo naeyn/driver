@@ -12,6 +12,8 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         GitBranch,
+        Activity,
+        CircleArrowDown,
         GitMerge,
         GitPullRequest,
         GitCompare,
@@ -88,6 +90,7 @@ gpui_kit::assets::icon_assets!(
         SquareCheck,
         SquareKanban,
         SquarePlus,
+        MessageCircleQuestionMark,
     ]
 );
 

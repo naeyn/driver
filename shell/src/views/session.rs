@@ -2,7 +2,7 @@
 //! hand back with the handoff brief.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
@@ -16,9 +16,13 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::common::*;
+use super::question::{QuestionEvent, QuestionForm, question_icon};
+use super::run_options::RunOptions;
+use super::trails::{TrailsEvent, TrailsView};
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
+use crate::model::trail::TrailLog;
 use crate::model::transcript::{NodeKind, Part, RowUpdate, Transcript, clip_summary, tool_summary, tool_summary_line, usage_line};
 use crate::store::{self, Store, StoreEvent};
 use crate::Opts;
@@ -35,6 +39,10 @@ pub struct SessionView {
     prompt: Entity<TextareaState>,
     handback_note: Entity<InputState>,
     perm_message: Entity<InputState>,
+    /// The form for the question the agent waits on (kept while the same question is open).
+    question: Option<(Entity<QuestionForm>, Subscription)>,
+    /// Model and effort for the next turn (header).
+    options: Entity<RunOptions>,
     /// Transcript cursor: everything up to this project seq is applied, so live events at or
     /// below it are duplicates of fetched history.
     last_seq: i64,
@@ -49,7 +57,12 @@ pub struct SessionView {
     /// Fetching what was missed while disconnected (after a resync).
     catching_up: bool,
     /// Live events that arrived while history was being fetched.
-    buffer: Vec<(i64, Vec<TranscriptEvent>)>,
+    buffer: Vec<(i64, EventMeta, Vec<TranscriptEvent>)>,
+    /// The same events folded for the Trails view, fed whichever view is shown.
+    trail: Entity<TrailLog>,
+    /// Trails instead of the transcript; created the first time it is shown.
+    trails: Option<Entity<TrailsView>>,
+    show_trails: bool,
     /// Message to send with "Resume" on a failed or interrupted session.
     resume_note: Entity<InputState>,
     /// A stop or resume the core has not answered yet. Until then (and while the core reports
@@ -87,7 +100,14 @@ impl EventEmitter<Nav> for SessionView {}
 impl Focusable for SessionView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         let taken = self.store.read(cx).session(&self.session_id).map(|s| s.state == SessionState::TakenOver).unwrap_or(false);
-        if taken { self.focus.clone() } else { self.prompt.focus_handle(cx) }
+        if taken {
+            self.focus.clone()
+        } else if let Some((form, _)) = &self.question {
+            // The agent waits on an answer: the keys pick options there.
+            form.focus_handle(cx)
+        } else {
+            self.prompt.focus_handle(cx)
+        }
     }
 }
 
@@ -104,6 +124,10 @@ impl SessionView {
         let handback_note = cx.new(|cx| InputState::new(window, cx).placeholder("What did you change? Sent to the agent with the hand back."));
         let perm_message = cx.new(|cx| InputState::new(window, cx).placeholder("Optional message to the agent"));
         let resume_note = cx.new(|cx| InputState::new(window, cx).placeholder("Optional message for the resumed agent"));
+        let options = {
+            let store = store.clone();
+            cx.new(|cx| RunOptions::new(store, window, cx))
+        };
         let subs = vec![
             cx.subscribe(&store, Self::on_store_event),
             cx.observe(&store, |this, _, cx| {
@@ -129,6 +153,8 @@ impl SessionView {
             prompt,
             handback_note,
             perm_message,
+            question: None,
+            options,
             last_seq: 0,
             loading: true,
             history: Vec::new(),
@@ -136,6 +162,9 @@ impl SessionView {
             highlight: None,
             catching_up: false,
             buffer: Vec::new(),
+            trail: cx.new(|_| TrailLog::default()),
+            trails: None,
+            show_trails: false,
             resume_note,
             pending: None,
             brief: None,
@@ -184,6 +213,11 @@ impl SessionView {
     }
 
     fn got_page(&mut self, page: TranscriptPage, cx: &mut Context<Self>) {
+        self.trail.update(cx, |t, cx| {
+            if t.apply_page(&page.events, &page.meta) {
+                cx.notify();
+            }
+        });
         if self.loading {
             self.history.extend(page.events);
             self.last_seq = self.last_seq.max(page.last_seq);
@@ -261,21 +295,21 @@ impl SessionView {
     }
 
     fn flush_buffer(&mut self, cx: &mut Context<Self>) {
-        for (seq, events) in std::mem::take(&mut self.buffer) {
-            self.live(seq, events, cx);
+        for (seq, meta, events) in std::mem::take(&mut self.buffer) {
+            self.live(seq, meta, events, cx);
         }
     }
 
     fn on_store_event(&mut self, _: Entity<Store>, ev: &StoreEvent, cx: &mut Context<Self>) {
         match ev {
-            StoreEvent::Transcript { session_id, seq, events } => {
+            StoreEvent::Transcript { session_id, seq, meta, events } => {
                 if *session_id != self.session_id {
                     return;
                 }
                 if self.loading || self.catching_up {
-                    self.buffer.push((*seq, events.clone()));
+                    self.buffer.push((*seq, *meta, events.clone()));
                 } else {
-                    self.live(*seq, events.clone(), cx);
+                    self.live(*seq, *meta, events.clone(), cx);
                 }
             }
             // Reconnected: fetch what was streamed while we were away.
@@ -287,13 +321,34 @@ impl SessionView {
         }
     }
 
-    fn live(&mut self, seq: i64, events: Vec<TranscriptEvent>, cx: &mut Context<Self>) {
+    fn live(&mut self, seq: i64, meta: EventMeta, events: Vec<TranscriptEvent>, cx: &mut Context<Self>) {
         if seq <= self.last_seq {
             return; // already part of the fetched history
         }
+        self.trail.update(cx, |t, cx| {
+            if t.apply(seq, meta, &events) {
+                cx.notify();
+            }
+        });
         self.last_seq = seq;
         let up = self.transcript.apply_seq(seq, events);
         self.apply_rows(up, cx);
+    }
+
+    pub fn set_trails(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_trails = on;
+        if on && self.trails.is_none() {
+            let (store, id, log) = (self.store.clone(), self.session_id.clone(), self.trail.clone());
+            let view = cx.new(|cx| TrailsView::new(store, id, log, cx));
+            self._subs.push(cx.subscribe(&view, |this, _, ev: &TrailsEvent, cx| match ev {
+                TrailsEvent::Reveal(seq) => {
+                    this.set_trails(false, cx);
+                    this.reveal_seq(*seq, cx);
+                }
+            }));
+            self.trails = Some(view);
+        }
+        cx.notify();
     }
 
     fn apply_rows(&mut self, up: RowUpdate, cx: &mut Context<Self>) {
@@ -349,6 +404,10 @@ impl SessionView {
             }
             Some(SessionState::WaitingPermission) => {
                 self.store.update(cx, |s, cx| s.error("Answer the permission request first.".into(), cx));
+                return;
+            }
+            Some(SessionState::WaitingAnswer) => {
+                self.store.update(cx, |s, cx| s.error("The agent waits for your answer: answer its question above, or skip it.".into(), cx));
                 return;
             }
             Some(SessionState::Finished) => {
@@ -456,6 +515,7 @@ impl SessionView {
             ToolScope::Init => "The import",
             ToolScope::Audit => "The audit",
             ToolScope::Work => "The session",
+            ToolScope::Quick => "The chat",
         };
         if !gate.pause {
             return h_flex()
@@ -635,6 +695,77 @@ impl SessionView {
         self.perm_message.update(cx, |m, cx| m.set_value("", window, cx));
         let fut = self.store.read(cx).core().answer_permission(item, decision, (!msg.is_empty()).then_some(msg));
         store::fire(&self.store, cx, "Answering the permission request", fut);
+    }
+
+    /// Keeps the question form in step with the question the agent waits on. A new question
+    /// takes the keyboard when the user is in this view and not in the middle of a message.
+    fn sync_question(&mut self, q: Option<QuestionRequest>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(q) = q else {
+            if let Some((form, _)) = self.question.take() {
+                // Answered or withdrawn: give the keys back to the message field.
+                if form.read(cx).contains_focus(window, cx) {
+                    self.prompt.focus_handle(cx).focus(window, cx);
+                }
+            }
+            return;
+        };
+        if self.question.as_ref().is_some_and(|(f, _)| f.read(cx).id() == q.id.as_str()) {
+            return;
+        }
+        // The message field counts too: on the first frame of a freshly opened session it holds the
+        // focus before this view's own focus tree exists, so `contains_focused` is still false.
+        let in_prompt = self.prompt.focus_handle(cx).is_focused(window);
+        let here = in_prompt || self.focus.contains_focused(window, cx) || self.question.as_ref().is_some_and(|(f, _)| f.read(cx).contains_focus(window, cx));
+        let typing = in_prompt && !self.prompt.read(cx).value().trim().is_empty();
+        let form = cx.new(|cx| QuestionForm::new(self.store.clone(), q, false, window, cx));
+        let sub = cx.subscribe_in(&form, window, |this, _, ev: &QuestionEvent, window, cx| match ev {
+            QuestionEvent::Done => {
+                this.prompt.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+        });
+        if here && !typing {
+            let h = form.focus_handle(cx);
+            window.focus(&h, cx);
+        }
+        self.question = Some((form, sub));
+    }
+
+    fn render_question(&self, form: &Entity<QuestionForm>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let r = &form.read(cx).request;
+        let title = match r.kind {
+            QuestionKind::Plan => "The agent presents a plan for your approval".to_string(),
+            QuestionKind::Ask if r.questions.len() > 1 => format!("The agent asks you {} questions", r.questions.len()),
+            QuestionKind::Ask => "The agent asks you".to_string(),
+        };
+        v_flex()
+            .flex_none()
+            .mx_5()
+            .mt_3()
+            .p_3()
+            .gap_2()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.warning.opacity(0.6))
+            .bg(theme.warning.opacity(0.07))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(question_icon().small().text_color(warn_text(cx)))
+                    .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child("It waits until you answer"))
+                    .child(
+                        Button::new("question-inbox")
+                            .xsmall()
+                            .ghost()
+                            .label("Inbox")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Inbox)))),
+                    ),
+            )
+            // Long plans and many questions scroll inside the banner; the transcript keeps room.
+            .child(form.clone())
     }
 
     fn open_editor(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
@@ -830,6 +961,7 @@ impl SessionView {
             .child(s.preset.label())
             .child("·")
             .child(s.model.clone())
+            .children(s.effort.map(|e| h_flex().gap_1().child("·").child(format!("effort {}", e.as_str()))))
             .children(s.branch.clone().map(|b| h_flex().gap_1().child("·").child(Icon::new(X::GitBranch).xsmall()).child(b)))
             // Claude Code's classifier decides what would otherwise be asked.
             .when(s.permission_classifier, |d| {
@@ -880,6 +1012,32 @@ impl SessionView {
                     .label("Open review")
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::Go(Route::Review(cs.clone())))))
             }))
+            // Model and effort for the next turn (Claude Code restarts with them when idle).
+            .when(!s.state.is_final() && !taken, |d| d.child(self.options.clone()))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .child(
+                        Button::new("mode-transcript")
+                            .small()
+                            .ghost()
+                            .icon(X::ScrollText)
+                            .label("Transcript")
+                            .selected(!self.show_trails)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_trails(false, cx))),
+                    )
+                    .child(
+                        Button::new("mode-trails")
+                            .small()
+                            .ghost()
+                            .icon(X::Activity)
+                            .label("Trails")
+                            .selected(self.show_trails)
+                            .tooltip("Where the agent's attention goes, and how fast")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_trails(true, cx))),
+                    ),
+            )
             .child(
                 Button::new("session-terminal")
                     .small()
@@ -1205,6 +1363,10 @@ impl SessionView {
                 Icon::new(X::ShieldAlert).xsmall().text_color(warn_text(cx)).into_any_element(),
                 "Waiting for your permission".into(),
             ),
+            SessionState::WaitingAnswer => (
+                question_icon().xsmall().text_color(warn_text(cx)).into_any_element(),
+                "Waiting for your answer to the question above".into(),
+            ),
             SessionState::Idle => (dot(muted).into_any_element(), "Idle. Your turn.".into()),
             SessionState::Interrupted => (
                 dot(theme.warning).into_any_element(),
@@ -1226,7 +1388,7 @@ impl SessionView {
             ),
             (None, false) => (status_icon, status),
         };
-        let blocked = matches!(s.state, SessionState::WaitingPermission | SessionState::Finished) || s.stopping;
+        let blocked = matches!(s.state, SessionState::WaitingPermission | SessionState::WaitingAnswer | SessionState::Finished) || s.stopping;
         v_flex()
             .flex_none()
             .mx_5()
@@ -1235,7 +1397,7 @@ impl SessionView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(div().px_1().pt_1().child(Textarea::new(&self.prompt).appearance(false)))
+            .child(tab_leaves(div().px_1().pt_1()).child(Textarea::new(&self.prompt).appearance(false)))
             .child(
                 h_flex()
                     .px_3()
@@ -1350,9 +1512,15 @@ impl Render for SessionView {
         };
         let changeset = store.changeset_for_session(&session.id).map(|c| c.id.clone());
         let perm = store.permission_for_session(&session.id).map(|(i, p)| (i.clone(), p.clone()));
+        let asked = store.question_for_session(&session.id).map(|(_, q)| q.clone());
         let taken = session.state == SessionState::TakenOver;
+        self.sync_question(asked, window, cx);
+        self.options.update(cx, |o, cx| o.bind(Some(&session), window, cx));
+        let question = self.question.as_ref().map(|(f, _)| f.clone());
 
-        let transcript: AnyElement = if self.loading {
+        let transcript: AnyElement = if let Some(trails) = self.trails.clone().filter(|_| self.show_trails) {
+            trails.into_any_element()
+        } else if self.loading {
             h_flex().size_full().justify_center().items_center().gap_2().text_sm().text_color(cx.theme().muted_foreground).child(Spinner::new().small()).child("Loading transcript").into_any_element()
         } else {
             MessageScroller::new("transcript", self.scroller.clone(), cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)))
@@ -1370,6 +1538,7 @@ impl Render for SessionView {
             // The budget matters while the session runs or waits at the limit, not after it ended.
             .children(session.token_gate.filter(|g| session.is_running() || (g.pause && session.state == SessionState::Idle)).map(|g| self.render_token_gate(&session, g, cx)))
             .children(perm.map(|(i, p)| self.render_permission(&i, &p, cx)))
+            .children(question.map(|f| self.render_question(&f, cx)))
             .when(matches!(session.state, SessionState::Failed | SessionState::Interrupted), |d| d.child(self.render_stopped(&session, cx)))
             .child(div().flex_1().min_h_0().child(transcript))
             .child(self.render_composer(&session, cx));

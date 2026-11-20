@@ -25,6 +25,31 @@ use crate::store::Store;
 /// Models offered in the picker. "Default" defers to the project setting / backend default.
 pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 
+/// Labels of the effort picker: "Default" (no `--effort`, the backend decides) and the levels.
+pub fn effort_options() -> Vec<SharedString> {
+    std::iter::once(SharedString::from("Default")).chain(Effort::ALL.iter().map(|e| SharedString::from(e.as_str()))).collect()
+}
+
+/// The effort at picker row `ix` (row 0: the default).
+pub fn effort_at(ix: usize) -> Option<Effort> {
+    ix.checked_sub(1).and_then(|i| Effort::ALL.get(i).copied())
+}
+
+/// The picker row of `effort`.
+pub fn effort_index(effort: Option<Effort>) -> usize {
+    effort.and_then(|e| Effort::ALL.iter().position(|x| *x == e)).map_or(0, |i| i + 1)
+}
+
+/// The model picker row of `model` (a chosen alias; `None`: the default).
+pub fn model_index(model: Option<&str>) -> usize {
+    model.and_then(|m| MODELS.iter().position(|x| *x == m)).unwrap_or(0)
+}
+
+/// The model labels of the picker.
+pub fn model_options() -> Vec<SharedString> {
+    MODELS.iter().map(|m| if *m == "default" { "Default".into() } else { (*m).into() }).collect()
+}
+
 type Started = Rc<dyn Fn(SessionId, &mut App)>;
 
 pub struct StartSessionForm {
@@ -32,6 +57,8 @@ pub struct StartSessionForm {
     card: Option<Card>,
     backend: Entity<SelectState<Vec<SharedString>>>,
     model: Entity<SelectState<Vec<SharedString>>>,
+    /// Reasoning effort; starts at the project's default effort.
+    effort: Entity<SelectState<Vec<SharedString>>>,
     preset: Preset,
     prompt: Entity<TextareaState>,
     starting: bool,
@@ -56,11 +83,9 @@ impl StartSessionForm {
         let backends: Vec<SharedString> = Backend::ALL.iter().map(|b| b.label().into()).collect();
         let backend_ix = settings.as_ref().and_then(|s| Backend::ALL.iter().position(|b| *b == s.default_backend)).unwrap_or(0);
         let backend = cx.new(|cx| SelectState::new(backends, Some(IndexPath::new(backend_ix)), window, cx));
-        let models: Vec<SharedString> = MODELS
-            .iter()
-            .map(|m| if *m == "default" { "Default".into() } else { (*m).into() })
-            .collect();
-        let model = cx.new(|cx| SelectState::new(models, Some(IndexPath::new(model_ix)), window, cx));
+        let model = cx.new(|cx| SelectState::new(model_options(), Some(IndexPath::new(model_ix)), window, cx));
+        let effort_ix = effort_index(settings.as_ref().and_then(|s| s.default_effort));
+        let effort = cx.new(|cx| SelectState::new(effort_options(), Some(IndexPath::new(effort_ix)), window, cx));
         let prompt = cx.new(|cx| {
             let t = TextareaState::new(window, cx).soft_wrap(true);
             if reverse {
@@ -96,7 +121,7 @@ impl StartSessionForm {
         })
         .detach();
         let backend_problem = store.read(cx).backend_problem.clone();
-        Self { store, card, backend, model, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
+        Self { store, card, backend, model, effort, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
     }
 
     /// "New session" (reverse mode): the prompt is required; the session creates its own cards.
@@ -164,12 +189,14 @@ impl StartSessionForm {
             .and_then(|i| Backend::ALL.get(i.row).copied())
             .unwrap_or(Backend::ClaudeCode);
         let model = self.model.read(cx).selected_index(cx).map_or(0, |i| i.row);
+        let effort = effort_at(self.effort.read(cx).selected_index(cx).map_or(0, |i| i.row));
         let extra = self.prompt.read(cx).value().trim().to_string();
         let req = StartSession {
             card_id: self.card.as_ref().map(|c| c.id.clone()),
             backend,
             preset: self.preset,
             model: MODELS.get(model).unwrap_or(&"default").to_string(),
+            effort,
             extra_prompt: (!extra.is_empty()).then_some(extra),
             create_cards: self.reverse,
             permission_classifier: classifier_preset(self.preset).then_some(self.classifier),
@@ -239,14 +266,15 @@ impl Render for StartSessionForm {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Claude Code cannot run sessions yet"))
                     .child(div().text_color(cx.theme().muted_foreground).child(p))
             }))
-            .when(self.reverse, |d| d.child(v_flex().gap_1p5().child(section_label("Prompt", cx)).child(Textarea::new(&self.prompt).h(px(140.)))))
+            .when(self.reverse, |d| d.child(v_flex().gap_1p5().child(section_label("Prompt", cx)).child(tab_leaves(div()).child(Textarea::new(&self.prompt).h(px(140.))))))
             .child(target)
             .child(
                 h_flex()
                     .gap_4()
                     .items_start()
                     .child(v_flex().flex_1().gap_1p5().child(section_label("Backend", cx)).child(Select::new(&self.backend).small()))
-                    .child(v_flex().flex_1().gap_1p5().child(section_label("Model", cx)).child(Select::new(&self.model).small())),
+                    .child(v_flex().flex_1().gap_1p5().child(section_label("Model", cx)).child(Select::new(&self.model).small()))
+                    .child(v_flex().flex_1().gap_1p5().child(section_label("Effort", cx)).child(Select::new(&self.effort).small())),
             )
             .child(
                 v_flex().gap_1p5().child(section_label("Preset", cx)).child(
@@ -293,7 +321,7 @@ impl Render for StartSessionForm {
                         ),
                 )
             })
-            .when(!self.reverse, |d| d.child(v_flex().gap_1p5().child(section_label("Extra prompt", cx)).child(Textarea::new(&self.prompt).h(px(96.)))))
+            .when(!self.reverse, |d| d.child(v_flex().gap_1p5().child(section_label("Extra prompt", cx)).child(tab_leaves(div()).child(Textarea::new(&self.prompt).h(px(96.))))))
 
     }
 }
@@ -301,4 +329,30 @@ impl Render for StartSessionForm {
 /// Presets that can let Claude Code's classifier decide (the core ignores the option for others).
 fn classifier_preset(p: Preset) -> bool {
     matches!(p, Preset::Pair | Preset::Implementer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effort_at, effort_index, effort_options, model_index, model_options, MODELS};
+    use crate::core::Effort;
+
+    #[test]
+    fn effort_rows_round_trip() {
+        assert_eq!(effort_options().len(), Effort::ALL.len() + 1);
+        assert_eq!(effort_at(0), None);
+        assert_eq!(effort_index(None), 0);
+        for e in Effort::ALL {
+            assert_eq!(effort_at(effort_index(Some(e))), Some(e));
+            assert_eq!(effort_options()[effort_index(Some(e))].as_ref(), e.as_str());
+        }
+        assert_eq!(effort_at(99), None);
+    }
+
+    #[test]
+    fn model_rows_follow_the_aliases() {
+        assert_eq!(model_options().len(), MODELS.len());
+        assert_eq!(model_index(None), 0);
+        assert_eq!(model_index(Some("haiku")), MODELS.iter().position(|m| *m == "haiku").unwrap());
+        assert_eq!(model_index(Some("unknown")), 0);
+    }
 }

@@ -6,6 +6,14 @@ use gpui_kit::*;
 
 use crate::core::*;
 
+/// Wraps a message field: Tab / Shift+Tab move to the next / previous control instead of
+/// indenting the text (the binding is `TabLeaves > Input` in `actions.rs`).
+pub fn tab_leaves(d: Div) -> Div {
+    d.key_context("TabLeaves")
+        .on_action(|_: &crate::actions::NextField, window, cx| window.focus_next(cx))
+        .on_action(|_: &crate::actions::PrevField, window, cx| window.focus_prev(cx))
+}
+
 /// A navigation request a view raises; the workspace routes it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -46,6 +54,8 @@ pub enum Nav {
     /// Open the user's editor at `files` inside `cwd` (runs in a terminal tab).
     Editor { cwd: std::path::PathBuf, files: Vec<String> },
     ToggleTerminal,
+    /// Show or hide the quick chat drawer.
+    ToggleQuickChat,
     ToggleTheme,
     /// Show the folder picker to open a project.
     OpenFolder,
@@ -55,7 +65,8 @@ pub fn state_color(state: SessionState, cx: &App) -> Hsla {
     let t = cx.theme();
     match state {
         SessionState::Starting | SessionState::Running => t.blue,
-        SessionState::WaitingPermission => t.warning,
+        // Both block the agent on the user.
+        SessionState::WaitingPermission | SessionState::WaitingAnswer => t.warning,
         SessionState::Idle => t.muted_foreground,
         SessionState::Interrupted => t.warning,
         SessionState::TakenOver => t.magenta,

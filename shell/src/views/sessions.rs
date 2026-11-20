@@ -30,7 +30,7 @@ impl Focusable for SessionsView {
 pub fn ordered(sessions: &[Session]) -> Vec<Session> {
     let mut v = sessions.to_vec();
     v.sort_by_key(|s| match s.state {
-        SessionState::WaitingPermission => 0,
+        SessionState::WaitingPermission | SessionState::WaitingAnswer => 0,
         SessionState::TakenOver => 1,
         SessionState::Starting | SessionState::Running => 2,
         SessionState::Idle | SessionState::Interrupted => 3,
@@ -72,7 +72,8 @@ impl Render for SessionsView {
         let cards: Vec<Option<String>> = list.iter().map(|s| s.card_id.as_ref().and_then(|c| store.card(c)).map(|c| c.title.clone())).collect();
         self.selected = self.selected.min(list.len().saturating_sub(1));
         let running = list.iter().filter(|s| s.is_running()).count();
-        let total: f64 = list.iter().map(|s| s.usage.cost_usd).sum();
+        // fold from 0.0: an empty float sum is -0.0, which prints as "-0.00".
+        let total: f64 = list.iter().fold(0.0, |a, s| a + s.usage.cost_usd);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let focused = self.focus.is_focused(_window);

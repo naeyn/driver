@@ -1,5 +1,5 @@
-//! The inbox: things that need the user (permission requests, leftovers after a
-//! crash, failed sessions, changesets that need an update, notices, audit hints,
+//! The inbox: things that need the user (permission requests, questions, leftovers
+//! after a crash, failed sessions, changesets that need an update, notices, audit hints,
 //! proposals, token gates, init outcomes). Items live in
 //! the project's store; every change is published as `inbox.updated`.
 
@@ -28,6 +28,7 @@ pub fn new_item(p: &ProjectCtx, kind: InboxKind, title: &str) -> InboxItem {
         hint: None,
         proposal: None,
         token_gate: None,
+        question: None,
         actions: vec![InboxAction::Dismiss],
         state: InboxState::Open,
         resolution: None,
@@ -47,6 +48,7 @@ fn same_subject(a: &InboxItem, b: &InboxItem) -> bool {
         && a.plugin.as_ref().map(|r| &r.name) == b.plugin.as_ref().map(|r| &r.name)
         && a.hint.as_ref().map(|h| &h.id) == b.hint.as_ref().map(|h| &h.id)
         && a.proposal.as_ref().map(|p| &p.id) == b.proposal.as_ref().map(|p| &p.id)
+        && a.question.as_ref().map(|q| &q.id) == b.question.as_ref().map(|q| &q.id)
 }
 
 /// Add an item. An open item about the same thing is updated instead of duplicated.
