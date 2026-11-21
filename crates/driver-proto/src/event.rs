@@ -76,6 +76,9 @@ pub enum EventData {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<Effort>,
+        /// Claude Code's advisor tool model (`--advisor`); absent: no advisor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advisor_model: Option<String>,
         #[serde(default)]
         card_id: Option<CardId>,
         workspace: Workspace,

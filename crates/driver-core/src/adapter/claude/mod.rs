@@ -201,6 +201,7 @@ pub fn capabilities() -> BackendCapabilities {
         cost: true,
         model_selection: true,
         effort_selection: true,
+        advisor_selection: true,
         system_prompt: true,
         plans: true,
         notes: vec![
@@ -229,8 +230,11 @@ impl BackendAdapter for ClaudeAdapter {
                 .then(login_required_message),
             version: self.version.lock().unwrap().clone(),
             capabilities: capabilities(),
-            models: vec!["haiku".into(), "sonnet".into(), "opus".into()],
+            models: vec!["haiku".into(), "sonnet".into(), "opus".into(), "fable".into()],
             efforts: driver_proto::Effort::ALL.to_vec(),
+            // Claude Code's advisor candidates; it rejects an advisor that is not
+            // stronger than the session's model.
+            advisor_models: vec!["sonnet".into(), "opus".into(), "fable".into()],
         }
     }
 

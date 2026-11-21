@@ -76,12 +76,14 @@ impl BackendAdapter for FakeAdapter {
                 cost: true,
                 model_selection: true,
                 effort_selection: true,
+                advisor_selection: true,
                 system_prompt: true,
                 plans: true,
                 notes: vec!["Scripted backend for tests; see adapter::fake.".into()],
             },
             models: vec!["fake-model".into()],
             efforts: driver_proto::Effort::ALL.to_vec(),
+            advisor_models: vec!["fake-advisor".into()],
         }
     }
 
@@ -115,6 +117,9 @@ impl BackendAdapter for FakeAdapter {
         }
         if let Some(e) = spec.effort {
             args.push(format!("--effort {}", e.as_str()));
+        }
+        if let Some(a) = spec.advisor_model.as_deref().filter(|a| !a.is_empty()) {
+            args.push(format!("--advisor {a}"));
         }
         let task = tokio::spawn(run(spec, ev_tx.clone(), in_rx, int_rx, exit_tx));
         let handle = FakeSession {

@@ -170,10 +170,16 @@ pub trait CoreClient: Send + Sync + 'static {
 
     // Live session options and quick chat (`session.set_options`, `quick.*`). The defaults
     // answer like a core without them.
-    /// `session.set_options`: model and/or effort for the session's next turn. `None` leaves a
-    /// value as it is, `Some(None)` goes back to the backend's default. An idle backend process
-    /// restarts through its resume on the next message.
-    fn set_session_options(&self, _session: SessionId, _model: Option<Option<String>>, _effort: Option<Option<Effort>>) -> CoreResult<()> {
+    /// `session.set_options`: model, effort and/or advisor model for the session's next turn.
+    /// `None` leaves a value as it is, `Some(None)` goes back to the backend's default (no
+    /// advisor). An idle backend process restarts through its resume on the next message.
+    fn set_session_options(
+        &self,
+        _session: SessionId,
+        _model: Option<Option<String>>,
+        _effort: Option<Option<Effort>>,
+        _advisor: Option<Option<String>>,
+    ) -> CoreResult<()> {
         unsupported("session.set_options")
     }
     /// `quick.list`: the active quick chat and the archived ones (newest first). The shell gets
@@ -184,7 +190,8 @@ pub trait CoreClient: Send + Sync + 'static {
     }
     /// `quick.send`: a message to the active quick chat, starting it (in the user's checkout)
     /// when it is empty. Returns the chat's session id.
-    fn quick_send(&self, _text: String, _model: Option<String>, _effort: Option<Effort>) -> CoreResult<SessionId> {
+    /// `advisor`: `Some("")` turns the advisor off, `None` leaves it as it is.
+    fn quick_send(&self, _text: String, _model: Option<String>, _effort: Option<Effort>, _advisor: Option<String>) -> CoreResult<SessionId> {
         unsupported("quick.send")
     }
     /// `quick.new`: archives the active chat; the next message starts a new one.

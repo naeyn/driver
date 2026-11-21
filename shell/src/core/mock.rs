@@ -536,6 +536,7 @@ impl Inner {
             model: model.into(),
             model_choice: Some(model.into()),
             effort: None,
+            advisor_model: None,
             state: SessionState::Starting,
             workspace: root,
             branch: None,
@@ -1354,6 +1355,7 @@ impl CoreClient for MockCore {
             model: request.model.clone(),
             model_choice: Some(request.model.clone()).filter(|m| !m.is_empty() && m != "default"),
             effort: request.effort.or(project_effort),
+            advisor_model: request.advisor_model.clone().filter(|a| !a.trim().is_empty()),
             state: SessionState::Starting,
             workspace,
             branch: implementer.then(|| format!("driver/{}", card.as_ref().map(|c| c.id.as_str()).unwrap_or(&id))),
@@ -1439,7 +1441,13 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn set_session_options(&self, session: SessionId, model: Option<Option<String>>, effort: Option<Option<Effort>>) -> CoreResult<()> {
+    fn set_session_options(
+        &self,
+        session: SessionId,
+        model: Option<Option<String>>,
+        effort: Option<Option<Effort>>,
+        advisor: Option<Option<String>>,
+    ) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(s) = inner.session(&session) else {
             return ready(Err(anyhow::anyhow!("unknown session {session}")));
@@ -1456,6 +1464,9 @@ impl CoreClient for MockCore {
             if let Some(e) = effort {
                 s.effort = e;
             }
+            if let Some(a) = advisor {
+                s.advisor_model = a.filter(|a| !a.trim().is_empty());
+            }
         });
         ready(Ok(()))
     }
@@ -1464,15 +1475,16 @@ impl CoreClient for MockCore {
         ready(Ok(quick_chats(&self.inner.state.lock().sessions)))
     }
 
-    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>) -> CoreResult<SessionId> {
+    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>, advisor: Option<String>) -> CoreResult<SessionId> {
         let inner = &self.inner;
         if text.trim().is_empty() {
             return ready(Err(CoreError { code: -32602, message: "empty message".into(), refusal: None }.into()));
         }
         let model = model.filter(|m| !m.trim().is_empty() && m != "default");
         if let Some(s) = inner.active_quick() {
-            if model.is_some() || effort.is_some() {
-                drop(self.set_session_options(s.id.clone(), model.map(Some), effort.map(Some)));
+            if model.is_some() || effort.is_some() || advisor.is_some() {
+                let advisor = advisor.map(|a| Some(a).filter(|a| !a.trim().is_empty()));
+                drop(self.set_session_options(s.id.clone(), model.map(Some), effort.map(Some), advisor));
             }
             let id = s.id.clone();
             if matches!(s.state, SessionState::Interrupted | SessionState::Failed) {
@@ -1483,10 +1495,15 @@ impl CoreClient for MockCore {
         }
         // The first message starts the chat, in the checkout, with the Pair preset.
         let id = inner.next_id("s");
-        let (root, branch, default_effort) = {
+        let (root, branch, default_effort, default_advisor) = {
             let st = inner.state.lock();
             let p = st.project.as_ref();
-            (p.map(|p| p.root.clone()).unwrap_or_default(), p.map(|p| p.base_branch.clone()), p.and_then(|p| p.settings.default_effort))
+            (
+                p.map(|p| p.root.clone()).unwrap_or_default(),
+                p.map(|p| p.base_branch.clone()),
+                p.and_then(|p| p.settings.default_effort),
+                p.and_then(|p| p.settings.default_advisor_model.clone()),
+            )
         };
         let title: String = text.trim().lines().next().unwrap_or("").chars().take(60).collect();
         let session = Session {
@@ -1498,6 +1515,7 @@ impl CoreClient for MockCore {
             model: model.clone().unwrap_or_else(|| "default".into()),
             model_choice: model,
             effort: effort.or(default_effort),
+            advisor_model: advisor.or(default_advisor).filter(|a| !a.trim().is_empty()),
             state: SessionState::Starting,
             workspace: root,
             branch,
@@ -3193,12 +3211,13 @@ mod tests {
         open(&core);
         assert_eq!(smol::block_on(core.quick_list()).unwrap(), QuickChats::default());
         let id = smol::block_on(core.quick_send("what branch is this?
-second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
+second line".into(), Some("haiku".into()), Some(Effort::Low), Some("opus".into()))).unwrap();
         let chat = core.inner.session(&id).unwrap();
         assert!(chat.is_quick());
         assert_eq!(chat.title, "what branch is this?");
         assert_eq!(chat.preset, Preset::Pair);
         assert_eq!((chat.model_choice.as_deref(), chat.effort), (Some("haiku"), Some(Effort::Low)));
+        assert_eq!(chat.advisor_model.as_deref(), Some("opus"));
         assert_eq!(state(&core, &id), SessionState::Idle);
         assert!(said(&core, &id).contains("(mock) You said: what branch is this?"));
         // Not in the snapshot's sessions (Sessions list, board), but in its quick chats.
@@ -3206,7 +3225,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
         assert!(snap.sessions.iter().all(|s| s.id != id));
         assert_eq!(snap.quick.active.as_ref().map(|s| s.id.clone()), Some(id.clone()));
         // A second message goes to the same chat.
-        let again = smol::block_on(core.quick_send("and now?".into(), None, None)).unwrap();
+        let again = smol::block_on(core.quick_send("and now?".into(), None, None, None)).unwrap();
         assert_eq!(again, id);
         assert!(said(&core, &id).contains("(mock) You said: and now?"));
     }
@@ -3215,12 +3234,12 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
     fn new_chat_archives_and_open_restores() {
         let core = core();
         open(&core);
-        let first = smol::block_on(core.quick_send("first".into(), None, None)).unwrap();
+        let first = smol::block_on(core.quick_send("first".into(), None, None, None)).unwrap();
         smol::block_on(core.quick_new()).unwrap();
         let list = smol::block_on(core.quick_list()).unwrap();
         assert!(list.active.is_none(), "new chat is lazy: nothing until the first message");
         assert_eq!(list.archived.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![first.clone()]);
-        let second = smol::block_on(core.quick_send("second".into(), None, None)).unwrap();
+        let second = smol::block_on(core.quick_send("second".into(), None, None, None)).unwrap();
         assert_ne!(first, second);
         smol::block_on(core.quick_new()).unwrap();
         let list = smol::block_on(core.quick_list()).unwrap();
@@ -3230,7 +3249,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
         let list = smol::block_on(core.quick_list()).unwrap();
         assert_eq!(list.active.as_ref().map(|s| s.id.clone()), Some(first.clone()));
         assert_eq!(list.archived.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), vec![second.clone()]);
-        assert_eq!(smol::block_on(core.quick_send("back".into(), None, None)).unwrap(), first);
+        assert_eq!(smol::block_on(core.quick_send("back".into(), None, None, None)).unwrap(), first);
         // Regular sessions are not quick chats.
         assert_eq!(code(&smol::block_on(core.quick_open("s-2".into())).unwrap_err()), Some(-32602));
     }
@@ -3239,7 +3258,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
     fn quick_chat_asks_permission_and_cannot_be_stopped() {
         let core = core();
         open(&core);
-        let id = smol::block_on(core.quick_send("@bash git status".into(), None, None)).unwrap();
+        let id = smol::block_on(core.quick_send("@bash git status".into(), None, None, None)).unwrap();
         assert_eq!(state(&core, &id), SessionState::WaitingPermission);
         let item = core.inner.state.lock().inbox.iter().find_map(|i| match &i.kind {
             InboxKind::Permission(p) if p.session_id == id => Some((i.id.clone(), p.session_title.clone())),
@@ -3252,7 +3271,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
         smol::block_on(core.answer_permission(item, PermissionDecision::Allow, None)).unwrap();
         assert!(said(&core, &id).contains("exited 0"));
         // Archiving drops open prompts.
-        smol::block_on(core.quick_send("@bash ls".into(), None, None)).unwrap();
+        smol::block_on(core.quick_send("@bash ls".into(), None, None, None)).unwrap();
         assert_eq!(state(&core, &id), SessionState::WaitingPermission);
         smol::block_on(core.quick_new()).unwrap();
         assert!(core.inner.state.lock().inbox.iter().all(|i| !matches!(&i.kind, InboxKind::Permission(p) if p.session_id == id)));
@@ -3269,6 +3288,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
             preset: Preset::Pair,
             model: "sonnet".into(),
             effort: Some(Effort::High),
+            advisor_model: Some("opus".into()),
             extra_prompt: None,
             create_cards: false,
             permission_classifier: None,
@@ -3276,13 +3296,16 @@ second line".into(), Some("haiku".into()), Some(Effort::Low))).unwrap();
         let id = smol::block_on(core.start_session(req)).unwrap();
         let s = core.inner.session(&id).unwrap();
         assert_eq!(s.effort, Some(Effort::High));
-        smol::block_on(core.set_session_options(id.clone(), Some(Some("haiku".into())), Some(None))).unwrap();
+        assert_eq!(s.advisor_model.as_deref(), Some("opus"));
+        smol::block_on(core.set_session_options(id.clone(), Some(Some("haiku".into())), Some(None), Some(Some("fable".into())))).unwrap();
         let s = core.inner.session(&id).unwrap();
-        assert_eq!((s.model_choice.as_deref(), s.effort), (Some("haiku"), None));
+        assert_eq!((s.model_choice.as_deref(), s.effort, s.advisor_model.as_deref()), (Some("haiku"), None, Some("fable")));
         // Absent fields stay as they are.
-        smol::block_on(core.set_session_options(id.clone(), None, Some(Some(Effort::Max)))).unwrap();
+        smol::block_on(core.set_session_options(id.clone(), None, Some(Some(Effort::Max)), None)).unwrap();
         let s = core.inner.session(&id).unwrap();
-        assert_eq!((s.model_choice.as_deref(), s.effort), (Some("haiku"), Some(Effort::Max)));
+        assert_eq!((s.model_choice.as_deref(), s.effort, s.advisor_model.as_deref()), (Some("haiku"), Some(Effort::Max), Some("fable")));
+        smol::block_on(core.set_session_options(id.clone(), None, None, Some(None))).unwrap();
+        assert_eq!(core.inner.session(&id).unwrap().advisor_model, None);
         let backends = smol::block_on(core.backends()).unwrap();
         assert!(backends.iter().any(|b| b.efforts.len() == Effort::ALL.len()));
     }

@@ -133,7 +133,7 @@ methods! {
     SessionBrief = "session.brief" (SessionRef) -> HandoffBrief;
     /// Recorded events of one session, for replay by a late client.
     SessionTranscript = "session.transcript" (SessionTranscriptParams) -> EventPage;
-    /// Change the model and/or effort of a session. They apply from the next message:
+    /// Change the model, effort and/or advisor model of a session. They apply from the next message:
     /// an idle backend process is restarted through the backend's resume before it;
     /// a running turn finishes with the old values.
     SessionSetOptions = "session.set_options" (SessionSetOptionsParams) -> Session;
@@ -141,7 +141,7 @@ methods! {
     /// Quick chat: the project's active chat (`chat: null` while it is empty).
     QuickGet = "quick.get" (ProjectRef) -> QuickGetResult;
     /// Send a message to the active quick chat, creating it (and starting the backend)
-    /// on the first message. `model`/`effort` set the chat's options (absent:
+    /// on the first message. `model`/`effort`/`advisor_model` set the chat's options (absent:
     /// unchanged; for a new chat the project's defaults).
     QuickSend = "quick.send" (QuickSendParams) -> Session;
     /// Archive the active chat (its process is shut down) and start an empty one.
@@ -591,6 +591,10 @@ pub struct SessionStartParams {
     /// Default: the project's `default_effort`, then the backend's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Model of the backend's advisor tool (Claude Code: `--advisor`), which the agent
+    /// consults at key moments. Default: the project's `default_advisor_model`, then none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_model: Option<String>,
     /// Extra text after the card text; required for a free-standing session.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -636,6 +640,9 @@ pub struct SessionSetOptionsParams {
     pub model: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
     pub effort: Option<Option<Effort>>,
+    /// `null`: no advisor.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub advisor_model: Option<Option<String>>,
 }
 
 /// `Option<Option<T>>` on the wire: absent = `None`, `null` = `Some(None)`.
@@ -669,6 +676,9 @@ pub struct QuickSendParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// `Some("")` turns the advisor off; absent leaves it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

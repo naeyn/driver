@@ -43,9 +43,9 @@ pub const HANDBACK_DIFF_CHARS: usize = 12_000;
 struct Live {
     gen: u64,
     handle: Arc<dyn BackendSession>,
-    /// Model and effort the process was started with: a send after
+    /// Model, effort and advisor model the process was started with: a send after
     /// `session.set_options` changed them restarts an idle process.
-    opts: (Option<String>, Option<Effort>),
+    opts: (Option<String>, Option<Effort>, Option<String>),
 }
 
 pub struct SessionEntry {
@@ -643,6 +643,11 @@ pub async fn start_with(
             .clone()
             .or_else(|| settings.default_model.clone()),
         effort: params.effort.or(settings.default_effort),
+        advisor_model: params
+            .advisor_model
+            .clone()
+            .or_else(|| settings.default_advisor_model.clone())
+            .filter(|a| !a.trim().is_empty()),
         state: SessionState::Starting,
         live: false,
         workspace: workspace.clone(),
@@ -678,6 +683,7 @@ pub async fn start_with(
             preset,
             model: rec.model.clone(),
             effort: rec.effort,
+            advisor_model: rec.advisor_model.clone(),
             card_id: rec.card_id.clone(),
             workspace,
             tool_scope: rec.tool_scope,
@@ -703,6 +709,7 @@ pub async fn start_with(
         backend = %rec.backend,
         model = ?rec.model,
         effort = ?rec.effort,
+        advisor_model = ?rec.advisor_model,
         workspace = %rec.workspace.path,
         "session started"
     );
@@ -811,6 +818,7 @@ async fn spawn(
         workspace: PathBuf::from(&rec.workspace.path),
         model: rec.model.clone(),
         effort: rec.effort,
+        advisor_model: rec.advisor_model.clone(),
         append_system_prompt: Some(system_prompt(&rec, &compiled)),
         compiled,
         bridge: BridgeSpec {
@@ -844,7 +852,7 @@ async fn spawn(
     *s.live.lock().unwrap() = Some(Live {
         gen,
         handle: handle.clone(),
-        opts: (rec.model.clone(), rec.effort),
+        opts: (rec.model.clone(), rec.effort, rec.advisor_model.clone()),
     });
     app.record(
         p,
@@ -1297,20 +1305,22 @@ pub async fn send(
     Ok(s.snapshot())
 }
 
-/// `session.set_options`: change model and/or effort (`None`: unchanged,
-/// `Some(None)`: the backend's default). Applies from the next message (see
-/// [`restart_for_options`]).
+/// `session.set_options`: change model, effort and/or advisor model (`None`:
+/// unchanged, `Some(None)`: the backend's default, no advisor). Applies from the next
+/// message (see [`restart_for_options`]).
 pub fn set_options(
     app: &App,
     s: &SessionEntry,
     model: Option<Option<String>>,
     effort: Option<Option<Effort>>,
+    advisor_model: Option<Option<String>>,
 ) -> CoreResult<Session> {
     let rec = s.snapshot();
     if rec.state == SessionState::Finished {
         return Err(CoreError::invalid_state("the session has finished"));
     }
     let model = model.map(|m| m.filter(|m| !m.trim().is_empty()));
+    let advisor_model = advisor_model.map(|a| a.filter(|a| !a.trim().is_empty()));
     if effort.flatten().is_some() {
         let info = app.adapter(&rec.backend)?.info();
         if !info.capabilities.effort_selection {
@@ -1320,12 +1330,22 @@ pub fn set_options(
             )));
         }
     }
+    if advisor_model.as_ref().is_some_and(Option::is_some) {
+        let info = app.adapter(&rec.backend)?.info();
+        if !info.capabilities.advisor_selection {
+            return Err(CoreError::invalid_params(format!(
+                "{} has no advisor tool",
+                info.name
+            )));
+        }
+    }
     let changed = model.as_ref().is_some_and(|m| *m != rec.model)
-        || effort.is_some_and(|e| e != rec.effort);
+        || effort.is_some_and(|e| e != rec.effort)
+        || advisor_model.as_ref().is_some_and(|a| *a != rec.advisor_model);
     if !changed {
         return Ok(rec);
     }
-    tracing::info!(session = %s.id, model = ?model, effort = ?effort, "session options changed");
+    tracing::info!(session = %s.id, model = ?model, effort = ?effort, advisor_model = ?advisor_model, "session options changed");
     Ok(s.update(app, |r| {
         if let Some(m) = model {
             r.model = m;
@@ -1333,10 +1353,13 @@ pub fn set_options(
         if let Some(e) = effort {
             r.effort = e;
         }
+        if let Some(a) = advisor_model {
+            r.advisor_model = a;
+        }
     }))
 }
 
-/// Model and effort are command-line flags: when `session.set_options` changed them
+/// Model, effort and advisor model are command-line flags: when `session.set_options` changed them
 /// since the live process started, end that process before the next message so it
 /// starts again through the backend's resume with the new flags. Only while nothing
 /// runs (a running turn, an open prompt or a background task keep the old process).
@@ -1348,7 +1371,7 @@ async fn restart_for_options(app: &Arc<App>, s: &Arc<SessionEntry>) {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|l| l.opts != (rec.model.clone(), rec.effort));
+        .is_some_and(|l| l.opts != (rec.model.clone(), rec.effort, rec.advisor_model.clone()));
     if !stale
         || rec.state.is_busy()
         || rec.background_tasks > 0
@@ -1359,7 +1382,7 @@ async fn restart_for_options(app: &Arc<App>, s: &Arc<SessionEntry>) {
     let Some(l) = s.take_live() else {
         return;
     };
-    tracing::info!(session = %s.id, model = ?rec.model, effort = ?rec.effort, "restarting the backend for new options");
+    tracing::info!(session = %s.id, model = ?rec.model, effort = ?rec.effort, advisor_model = ?rec.advisor_model, "restarting the backend for new options");
     l.handle.shutdown(EXIT_GRACE).await;
     s.update(app, |r| r.live = false);
 }

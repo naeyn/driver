@@ -922,6 +922,7 @@ pub async fn start(app: &Arc<App>, params: AuditStartParams) -> CoreResult<Sessi
             preset: Some(Preset::Advisor),
             model: params.model.clone(),
             effort: None,
+            advisor_model: None,
             prompt: Some(brief),
             review_changeset: None,
         },

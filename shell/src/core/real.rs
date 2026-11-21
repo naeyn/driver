@@ -1131,6 +1131,8 @@ impl CoreClient for RealCore {
                 preset: Some(cv::preset_to_proto(request.preset)),
                 model: model_param(&request.model),
                 effort: request.effort,
+                // Always explicit: "" is no advisor, even when the project has a default.
+                advisor_model: Some(request.advisor_model.unwrap_or_default()),
                 prompt: request.extra_prompt.filter(|p| !p.trim().is_empty()),
                 review_changeset: None,
             };
@@ -1192,11 +1194,20 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn set_session_options(&self, session: SessionId, model: Option<Option<String>>, effort: Option<Option<Effort>>) -> CoreResult<()> {
+    fn set_session_options(
+        &self,
+        session: SessionId,
+        model: Option<Option<String>>,
+        effort: Option<Option<Effort>>,
+        advisor: Option<Option<String>>,
+    ) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
             let model = model.map(|m| m.as_deref().and_then(model_param));
-            let s = inner.call::<m::SessionSetOptions>(m::SessionSetOptionsParams { session_id: session.into(), model, effort }).await?;
+            let advisor_model = advisor.map(|a| a.as_deref().and_then(model_param));
+            let s = inner
+                .call::<m::SessionSetOptions>(m::SessionSetOptionsParams { session_id: session.into(), model, effort, advisor_model })
+                .await?;
             inner.upsert_session(s);
             Ok(())
         }
@@ -1220,12 +1231,12 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>) -> CoreResult<SessionId> {
+    fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>, advisor_model: Option<String>) -> CoreResult<SessionId> {
         let inner = self.inner.clone();
         async move {
             let project_id = inner.project_id()?;
             let model = model.as_deref().and_then(model_param);
-            let s = inner.call::<m::QuickSend>(m::QuickSendParams { project_id, text, model, effort }).await?;
+            let s = inner.call::<m::QuickSend>(m::QuickSendParams { project_id, text, model, effort, advisor_model }).await?;
             let id = s.id.0.clone();
             inner.upsert_session(s);
             Ok(id)

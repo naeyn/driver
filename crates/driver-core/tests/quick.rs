@@ -200,6 +200,79 @@ async fn effort_default_start_and_set_options() {
     assert_eq!(core.shutdown().await, 0);
 }
 
+/// The advisor tool model (`--advisor`): `default_advisor_model` applies to a start
+/// without one, an explicit `""` starts without an advisor, `session.set_options`
+/// changes it for the next message (`null`: off), and `quick.send` takes one.
+#[tokio::test(flavor = "multi_thread")]
+async fn advisor_model_default_start_and_set_options() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+
+    let backends = core.call("backend.list", json!({})).await;
+    let fake = backends["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == "fake")
+        .unwrap()
+        .clone();
+    assert_eq!(fake["capabilities"]["advisor_selection"], true, "{fake}");
+    assert_eq!(fake["advisor_models"], json!(["fake-advisor"]));
+
+    update_settings(&core, &pid, |st| st["default_advisor_model"] = json!("opus")).await;
+    let a = core.start(&pid, None, "hello").await;
+    let a_id = s(&a["id"]).to_string();
+    assert_eq!(a["advisor_model"], "opus", "{a}");
+    core.wait_state(&a_id, &["idle"]).await;
+    assert!(starts(&core, &a_id).await[0].1.contains("--advisor opus"));
+    let started = core.events_of(&a_id, "session_started").await;
+    assert_eq!(started[0]["advisor_model"], "opus", "{started:?}");
+
+    // An explicit "" overrides the project default.
+    let b = core
+        .call(
+            "session.start",
+            json!({"project_id": pid, "backend": "fake", "preset": "advisor",
+                   "prompt": "hi", "advisor_model": ""}),
+        )
+        .await;
+    let b_id = s(&b["id"]).to_string();
+    assert!(b.get("advisor_model").is_none(), "{b}");
+    core.wait_state(&b_id, &["idle"]).await;
+    assert!(!starts(&core, &b_id).await[0].1.contains("--advisor"));
+
+    // Live change on the next message; null turns it off again.
+    let r = core
+        .call(
+            "session.set_options",
+            json!({"session_id": b_id, "advisor_model": "fable"}),
+        )
+        .await;
+    assert_eq!(r["advisor_model"], "fable");
+    send(&core, &b_id, "again").await;
+    let st = starts(&core, &b_id).await;
+    assert_eq!(st.len(), 2, "{st:?}");
+    assert!(st[1].0 && st[1].1.contains("--advisor fable"), "{st:?}");
+    let r = core
+        .call(
+            "session.set_options",
+            json!({"session_id": b_id, "advisor_model": null}),
+        )
+        .await;
+    assert!(r.get("advisor_model").is_none(), "{r}");
+    send(&core, &b_id, "off").await;
+    let st = starts(&core, &b_id).await;
+    assert_eq!(st.len(), 3, "{st:?}");
+    assert!(!st[2].1.contains("--advisor"), "{st:?}");
+
+    let chat = quick_send(&core, &pid, "hi", json!({"advisor_model": "sonnet"})).await;
+    assert_eq!(chat["advisor_model"], "sonnet", "{chat}");
+    let q = s(&chat["id"]).to_string();
+    assert!(starts(&core, &q).await[0].1.contains("--advisor sonnet"));
+    assert_eq!(core.shutdown().await, 0);
+}
+
 /// The quick chat: lazy start on the first message in the checkout, Pair permissions
 /// (Bash asks, labelled in the inbox), multi-turn, model/effort per message, no card,
 /// branch, changeset or review, not in `session.list` / the snapshot, not blocking a

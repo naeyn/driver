@@ -15,7 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::common::*;
-use super::start_session::{effort_at, effort_index, effort_options, MODELS};
+use super::start_session::{advisor_at, advisor_index, advisor_options, effort_at, effort_index, effort_options, MODELS};
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
@@ -351,6 +351,8 @@ pub struct SettingsView {
     model: Entity<SelectState<Vec<SharedString>>>,
     /// Default reasoning effort ("Default": no `--effort`).
     effort: Entity<SelectState<Vec<SharedString>>>,
+    /// Default advisor tool model ("No advisor": no `--advisor`).
+    advisor: Entity<SelectState<Vec<SharedString>>>,
     /// Number fields; saved on Enter or when they lose focus.
     nums: Vec<(NumKey, Entity<InputState>)>,
     /// Fields whose text did not parse, with the reason.
@@ -389,6 +391,7 @@ impl SettingsView {
         let models: Vec<SharedString> = MODELS.iter().map(|m| model_label(m)).collect();
         let model = cx.new(|cx| SelectState::new(models, Some(IndexPath::new(0)), window, cx));
         let effort = cx.new(|cx| SelectState::new(effort_options(), Some(IndexPath::new(0)), window, cx));
+        let advisor = cx.new(|cx| SelectState::new(advisor_options(), Some(IndexPath::new(0)), window, cx));
         let nums: Vec<(NumKey, Entity<InputState>)> =
             NumKey::ALL.iter().map(|k| (*k, cx.new(|cx| InputState::new(window, cx).placeholder(k.placeholder())))).collect();
         let mut subs = vec![
@@ -415,6 +418,11 @@ impl SettingsView {
                 let e = effort_at(effort.read(cx).selected_index(cx).map_or(0, |i| i.row));
                 this.save(cx, move |s| s.default_effort = e);
             }),
+            cx.subscribe(&advisor, |this, advisor, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                let a = advisor_at(advisor.read(cx).selected_index(cx).map_or(0, |i| i.row));
+                this.save(cx, move |s| s.default_advisor_model = a);
+            }),
         ];
         for (key, state) in &nums {
             let key = *key;
@@ -429,6 +437,7 @@ impl SettingsView {
             backend,
             model,
             effort,
+            advisor,
             nums,
             num_errors: Vec::new(),
             synced_for: None,
@@ -471,6 +480,8 @@ impl SettingsView {
         self.model.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(m)), window, cx));
         let e = effort_index(p.settings.default_effort);
         self.effort.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(e)), window, cx));
+        let a = advisor_index(p.settings.default_advisor_model.as_deref());
+        self.advisor.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(a)), window, cx));
     }
 
     fn save(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ProjectSettings)) {
@@ -675,6 +686,12 @@ impl Render for SettingsView {
                         "Default effort",
                         Some("How hard the agent thinks (--effort). \"Default\" lets the backend pick.".into()),
                         div().w(px(260.)).child(Select::new(&self.effort).small()),
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Default advisor",
+                        Some("A stronger model the agent consults at key moments (Claude Code's advisor tool, --advisor). It must be stronger than the session's model.".into()),
+                        div().w(px(260.)).child(Select::new(&self.advisor).small()),
                         cx,
                     ))
                     .child(Self::row(

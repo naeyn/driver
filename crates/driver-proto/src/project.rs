@@ -47,6 +47,9 @@ pub struct ProjectSettings {
     /// `None`: the backend's default (no flag).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<Effort>,
+    /// Advisor tool model for new sessions (Claude Code: `--advisor`). `None`: no advisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_advisor_model: Option<String>,
     /// How approved changesets land on the base branch.
     #[serde(default)]
     pub merge_style: MergeStyle,
@@ -105,6 +108,7 @@ impl Default for ProjectSettings {
             default_preset: default_preset(),
             default_model: None,
             default_effort: None,
+            default_advisor_model: None,
             merge_style: MergeStyle::default(),
             session_cap: None,
             commit_rule: CommitRule::default(),

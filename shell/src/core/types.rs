@@ -130,6 +130,8 @@ pub struct ProjectSettings {
     pub default_model: String,
     /// Effort for new sessions; `None`: the backend's own default (no flag).
     pub default_effort: Option<Effort>,
+    /// Advisor tool model for new sessions (`--advisor`); `None`: no advisor.
+    pub default_advisor_model: Option<String>,
     pub merge_style: MergeStyle,
     /// Sessions also start the user's own (global) MCP servers. Off: only Agentic Driver's own
     /// server (`--strict-mcp-config`).
@@ -346,6 +348,8 @@ pub struct Session {
     pub model_choice: Option<String>,
     /// Effort the session runs with; `None`: the backend's default.
     pub effort: Option<Effort>,
+    /// Model of Claude Code's advisor tool (`--advisor`); `None`: no advisor.
+    pub advisor_model: Option<String>,
     pub state: SessionState,
     /// Directory the agent works in: a worktree for Implementer, the checkout otherwise.
     pub workspace: PathBuf,
@@ -399,6 +403,9 @@ pub struct StartSession {
     pub model: String,
     /// `None`: the project's default effort.
     pub effort: Option<Effort>,
+    /// Advisor tool model; `None`: no advisor (sent explicitly, so the project default does
+    /// not apply: the form starts from it).
+    pub advisor_model: Option<String>,
     pub extra_prompt: Option<String>,
     /// Reverse mode (`cards: "create"`): no card yet; the session writes its own.
     pub create_cards: bool,

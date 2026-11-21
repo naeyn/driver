@@ -1051,6 +1051,7 @@ impl SessionView {
             .child("·")
             .child(s.model.clone())
             .children(s.effort.map(|e| h_flex().gap_1().child("·").child(format!("effort {}", e.as_str()))))
+            .children(s.advisor_model.clone().map(|a| h_flex().gap_1().child("·").child(format!("advisor {a}"))))
             .children(s.branch.clone().map(|b| h_flex().gap_1().child("·").child(Icon::new(X::GitBranch).xsmall()).child(b)))
             // Claude Code's classifier decides what would otherwise be asked.
             .when(s.permission_classifier, |d| {
@@ -1101,7 +1102,7 @@ impl SessionView {
                     .label("Open review")
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::Go(Route::Review(cs.clone())))))
             }))
-            // Model and effort for the next turn (Claude Code restarts with them when idle).
+            // Model, effort and advisor for the next turn (Claude Code restarts with them when idle).
             .when(!s.state.is_final() && !taken, |d| d.child(self.options.clone()))
             .child(
                 h_flex()

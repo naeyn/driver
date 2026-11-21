@@ -83,6 +83,9 @@ pub struct SessionSpec {
     pub model: Option<String>,
     /// Reasoning effort; `None`: the backend's default (no flag).
     pub effort: Option<driver_proto::Effort>,
+    /// Model of the advisor tool the agent consults (Claude Code: `--advisor`);
+    /// `None`: no advisor.
+    pub advisor_model: Option<String>,
     pub compiled: CompiledAgreement,
     /// Extra system-prompt text (workspace and review rules).
     pub append_system_prompt: Option<String>,

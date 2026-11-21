@@ -161,6 +161,10 @@ pub struct Session {
     /// `session.set_options` changes it (and `model`) from the next message on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Model of the backend's advisor tool (Claude Code: `--advisor`); `None`: no
+    /// advisor. `session.set_options` changes it like `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_model: Option<String>,
     pub state: SessionState,
     /// A backend process (or connection) is running for this session right now.
     #[serde(default)]
@@ -327,6 +331,9 @@ pub struct BackendCapabilities {
     /// A per-session reasoning effort can be chosen ([`BackendInfo::efforts`]).
     #[serde(default)]
     pub effort_selection: bool,
+    /// An advisor tool model can be chosen ([`BackendInfo::advisor_models`]).
+    #[serde(default)]
+    pub advisor_selection: bool,
     /// Extra text can be appended to the system prompt.
     pub system_prompt: bool,
     /// Plan/todo tool calls are reported (used by the handoff brief).
@@ -352,6 +359,9 @@ pub struct BackendInfo {
     /// `effort_selection`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<Effort>,
+    /// Model aliases the advisor tool accepts (empty without `advisor_selection`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisor_models: Vec<String>,
     /// Installed but unable to run a session right now (e.g. Claude Code is not logged
     /// in): what the user should do. Absent when it is ready or the core cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]

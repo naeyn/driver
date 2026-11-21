@@ -240,7 +240,7 @@ pub async fn dispatch(
         },
         SessionSetOptions => |p: SessionSetOptionsParams| async move {
             let s = app.session(&p.session_id)?;
-            sessions::set_options(app, &s, p.model, p.effort)
+            sessions::set_options(app, &s, p.model, p.effort, p.advisor_model)
         },
 
         QuickGet => |p: ProjectRef| async move { quick::get(app, &p.project_id) },

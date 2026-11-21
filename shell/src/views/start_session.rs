@@ -23,7 +23,27 @@ use crate::core::*;
 use crate::store::Store;
 
 /// Models offered in the picker. "Default" defers to the project setting / backend default.
-pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
+pub const MODELS: [&str; 5] = ["default", "fable", "opus", "sonnet", "haiku"];
+
+/// Advisor models offered in the picker (Claude Code's `--advisor`): the agent consults the
+/// advisor at key moments. "off" runs without one. Claude Code rejects an advisor that is not
+/// stronger than the session's model.
+pub const ADVISOR_MODELS: [&str; 4] = ["off", "fable", "opus", "sonnet"];
+
+/// Labels of the advisor picker.
+pub fn advisor_options() -> Vec<SharedString> {
+    ADVISOR_MODELS.iter().map(|m| if *m == "off" { "No advisor".into() } else { format!("Advisor: {m}").into() }).collect()
+}
+
+/// The advisor model at picker row `ix` (row 0: none).
+pub fn advisor_at(ix: usize) -> Option<String> {
+    ADVISOR_MODELS.get(ix).filter(|m| **m != "off").map(|m| m.to_string())
+}
+
+/// The advisor picker row of `advisor` (`None`: none).
+pub fn advisor_index(advisor: Option<&str>) -> usize {
+    advisor.and_then(|a| ADVISOR_MODELS.iter().position(|x| *x == a)).unwrap_or(0)
+}
 
 /// Labels of the effort picker: "Default" (no `--effort`, the backend decides) and the levels.
 pub fn effort_options() -> Vec<SharedString> {
@@ -59,6 +79,8 @@ pub struct StartSessionForm {
     model: Entity<SelectState<Vec<SharedString>>>,
     /// Reasoning effort; starts at the project's default effort.
     effort: Entity<SelectState<Vec<SharedString>>>,
+    /// Advisor tool model; starts at the project's default.
+    advisor: Entity<SelectState<Vec<SharedString>>>,
     preset: Preset,
     prompt: Entity<TextareaState>,
     starting: bool,
@@ -86,6 +108,8 @@ impl StartSessionForm {
         let model = cx.new(|cx| SelectState::new(model_options(), Some(IndexPath::new(model_ix)), window, cx));
         let effort_ix = effort_index(settings.as_ref().and_then(|s| s.default_effort));
         let effort = cx.new(|cx| SelectState::new(effort_options(), Some(IndexPath::new(effort_ix)), window, cx));
+        let advisor_ix = advisor_index(settings.as_ref().and_then(|s| s.default_advisor_model.as_deref()));
+        let advisor = cx.new(|cx| SelectState::new(advisor_options(), Some(IndexPath::new(advisor_ix)), window, cx));
         let prompt = cx.new(|cx| {
             let t = TextareaState::new(window, cx).soft_wrap(true);
             if reverse {
@@ -121,7 +145,7 @@ impl StartSessionForm {
         })
         .detach();
         let backend_problem = store.read(cx).backend_problem.clone();
-        Self { store, card, backend, model, effort, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
+        Self { store, card, backend, model, effort, advisor, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
     }
 
     /// "New session" (reverse mode): the prompt is required; the session creates its own cards.
@@ -190,6 +214,7 @@ impl StartSessionForm {
             .unwrap_or(Backend::ClaudeCode);
         let model = self.model.read(cx).selected_index(cx).map_or(0, |i| i.row);
         let effort = effort_at(self.effort.read(cx).selected_index(cx).map_or(0, |i| i.row));
+        let advisor_model = advisor_at(self.advisor.read(cx).selected_index(cx).map_or(0, |i| i.row));
         let extra = self.prompt.read(cx).value().trim().to_string();
         let req = StartSession {
             card_id: self.card.as_ref().map(|c| c.id.clone()),
@@ -197,6 +222,7 @@ impl StartSessionForm {
             preset: self.preset,
             model: MODELS.get(model).unwrap_or(&"default").to_string(),
             effort,
+            advisor_model,
             extra_prompt: (!extra.is_empty()).then_some(extra),
             create_cards: self.reverse,
             permission_classifier: classifier_preset(self.preset).then_some(self.classifier),
@@ -274,7 +300,8 @@ impl Render for StartSessionForm {
                     .items_start()
                     .child(v_flex().flex_1().gap_1p5().child(section_label("Backend", cx)).child(Select::new(&self.backend).small()))
                     .child(v_flex().flex_1().gap_1p5().child(section_label("Model", cx)).child(Select::new(&self.model).small()))
-                    .child(v_flex().flex_1().gap_1p5().child(section_label("Effort", cx)).child(Select::new(&self.effort).small())),
+                    .child(v_flex().flex_1().gap_1p5().child(section_label("Effort", cx)).child(Select::new(&self.effort).small()))
+                    .child(v_flex().flex_1().gap_1p5().child(section_label("Advisor", cx)).child(Select::new(&self.advisor).small())),
             )
             .child(
                 v_flex().gap_1p5().child(section_label("Preset", cx)).child(
@@ -333,7 +360,7 @@ fn classifier_preset(p: Preset) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{effort_at, effort_index, effort_options, model_index, model_options, MODELS};
+    use super::{advisor_at, advisor_index, advisor_options, effort_at, effort_index, effort_options, model_index, model_options, ADVISOR_MODELS, MODELS};
     use crate::core::Effort;
 
     #[test]
@@ -354,5 +381,18 @@ mod tests {
         assert_eq!(model_index(None), 0);
         assert_eq!(model_index(Some("haiku")), MODELS.iter().position(|m| *m == "haiku").unwrap());
         assert_eq!(model_index(Some("unknown")), 0);
+        assert!(MODELS.contains(&"fable"));
+    }
+
+    #[test]
+    fn advisor_rows_round_trip() {
+        assert_eq!(advisor_options().len(), ADVISOR_MODELS.len());
+        assert_eq!(advisor_at(0), None);
+        assert_eq!(advisor_index(None), 0);
+        for m in ["fable", "opus", "sonnet"] {
+            assert_eq!(advisor_at(advisor_index(Some(m))).as_deref(), Some(m));
+        }
+        assert_eq!(advisor_index(Some("unknown")), 0);
+        assert_eq!(advisor_at(99), None);
     }
 }

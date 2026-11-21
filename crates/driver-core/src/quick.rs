@@ -96,6 +96,7 @@ pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
                 preset: Some(Preset::Pair),
                 model,
                 effort: q.effort,
+                advisor_model: q.advisor_model.clone().filter(|a| !a.trim().is_empty()),
                 prompt: Some(q.text),
                 review_changeset: None,
             },
@@ -111,8 +112,10 @@ pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
         return r;
     };
     drop(guard);
-    if model.is_some() || q.effort.is_some() {
-        sessions::set_options(app, &s, model.map(Some), q.effort.map(Some))?;
+    // `Some("")`: the advisor is turned off.
+    let advisor = q.advisor_model.map(|a| Some(a).filter(|a| !a.trim().is_empty()));
+    if model.is_some() || q.effort.is_some() || advisor.is_some() {
+        sessions::set_options(app, &s, model.map(Some), q.effort.map(Some), advisor)?;
     }
     match s.snapshot().state {
         // Cut off or failed: the same as `session.resume` with this message.

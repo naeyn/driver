@@ -334,6 +334,7 @@ pub async fn start(app: &Arc<App>, params: InitStartParams) -> CoreResult<Sessio
             preset: Some(Preset::Advisor),
             model: params.model.clone(),
             effort: None,
+            advisor_model: None,
             prompt: Some(brief),
             review_changeset: None,
         },

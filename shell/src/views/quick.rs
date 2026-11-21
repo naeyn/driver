@@ -307,15 +307,16 @@ impl QuickChatView {
         }
         // A bound chat already has the pickers' choice (they apply it at once); a new chat takes
         // it with its first message.
-        let (model, effort) = match active {
-            Some(_) => (None, None),
+        let (model, effort, advisor) = match active {
+            Some(_) => (None, None, None),
             None => {
                 let o = self.options.read(cx);
-                (o.model_choice(cx), o.effort_choice(cx))
+                // Explicit: "" starts the chat without an advisor.
+                (o.model_choice(cx), o.effort_choice(cx), Some(o.advisor_choice(cx).unwrap_or_default()))
             }
         };
         self.sending = active.is_none();
-        let fut = self.store.read(cx).core().quick_send(text.clone(), model, effort);
+        let fut = self.store.read(cx).core().quick_send(text.clone(), model, effort, advisor);
         self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;

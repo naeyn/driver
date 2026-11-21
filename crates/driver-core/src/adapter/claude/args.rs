@@ -91,6 +91,11 @@ pub fn build(spec: &SessionSpec) -> CoreResult<Invocation> {
         args.push("--effort".into());
         args.push(e.as_str().into());
     }
+    if let Some(a) = spec.advisor_model.as_deref().filter(|a| !a.is_empty()) {
+        // Turns on the server-side advisor tool (hidden from `--help` in 2.1.x).
+        args.push("--advisor".into());
+        args.push(a.to_string());
+    }
 
     // Permission flags compiled from the working agreement.
     let compiled = spec
@@ -238,6 +243,7 @@ mod tests {
             workspace: dir.to_path_buf(),
             model: Some("haiku".into()),
             effort: None,
+            advisor_model: None,
             compiled,
             append_system_prompt: Some("Work in the worktree.".into()),
             bridge: BridgeSpec {
@@ -469,6 +475,19 @@ mod tests {
         let a = build(&sp).unwrap().args.join(" ");
         assert!(a.contains("--resume abc"));
         assert!(a.contains("--model haiku --effort xhigh"));
+    }
+
+    #[test]
+    fn advisor_flag_only_when_set() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sp = spec(d.path(), Preset::Pair, None);
+        let a = build(&sp).unwrap().args.join(" ");
+        assert!(!a.contains("--advisor"), "no advisor by default");
+        sp.advisor_model = Some(String::new());
+        assert!(!build(&sp).unwrap().args.join(" ").contains("--advisor"));
+        sp.advisor_model = Some("fable".into());
+        let a = build(&sp).unwrap().args.join(" ");
+        assert!(a.contains("--model haiku --advisor fable"), "{a}");
     }
 
     #[test]

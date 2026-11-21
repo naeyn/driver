@@ -20,6 +20,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         default_preset: preset(s.default_preset),
         default_model: s.default_model.clone().unwrap_or_default(),
         default_effort: s.default_effort,
+        default_advisor_model: s.default_advisor_model.clone(),
         merge_style: match s.merge_style {
             p::project::MergeStyle::Squash => MergeStyle::Squash,
             p::project::MergeStyle::Merge => MergeStyle::MergeCommit,
@@ -41,6 +42,7 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.default_preset = preset_to_proto(s.default_preset);
     out.default_model = Some(s.default_model.trim().to_string()).filter(|m| !m.is_empty());
     out.default_effort = s.default_effort;
+    out.default_advisor_model = s.default_advisor_model.clone().filter(|a| !a.trim().is_empty());
     out.merge_style = merge_style_to_proto(s.merge_style);
     out.inherit_user_mcp = s.inherit_user_mcp;
     out.commit_rule = if s.keep_driver_local { p::project::CommitRule::ExcludeLocally } else { p::project::CommitRule::Commit };
@@ -174,6 +176,7 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         model: s.reported_model.clone().or_else(|| s.model.clone()).unwrap_or_else(|| "default".into()),
         model_choice: s.model.clone(),
         effort: s.effort,
+        advisor_model: s.advisor_model.clone(),
         state: session_state(s.state),
         workspace: PathBuf::from(&s.workspace.path),
         branch: s.workspace.branch.clone(),
