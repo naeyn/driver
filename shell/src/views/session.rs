@@ -999,11 +999,13 @@ impl SessionView {
                 .into_any_element(),
             (NodeKind::System { text }, _) => h_flex()
                 .justify_center()
+                .items_start()
                 .gap_1p5()
                 .text_xs()
                 .text_color(muted)
-                .child(Icon::new(IconName::Info).xsmall())
-                .child(text.clone())
+                .child(div().flex_none().pt(px(2.)).child(Icon::new(IconName::Info).xsmall()))
+                // Shrinks and wraps instead of running off both sides.
+                .child(div().min_w_0().line_clamp(3).child(text.clone()))
                 .into_any_element(),
         };
 

@@ -60,6 +60,8 @@ pub struct Transcript {
     /// (project seq, node) for every event folded with its seq, in seq order: evidence links
     /// open a session at one event.
     seqs: Vec<(i64, usize)>,
+    /// Background tasks by id, with their label, for the line when they finish.
+    background: HashMap<String, String>,
 }
 
 impl Transcript {
@@ -246,6 +248,18 @@ impl Transcript {
             TranscriptEvent::TurnEnded { usage } => Some(self.push(NodeKind::TurnEnd { usage }, None)),
             TranscriptEvent::System { text } => Some(self.push(NodeKind::System { text }, None)),
             TranscriptEvent::Skills { .. } => None,
+            // A Bash command or a subagent already has its tool call row; only a command moved
+            // to the background gets a line, as it outlives the call.
+            TranscriptEvent::TaskStarted { task_id, label, background: true, .. } => {
+                self.background.insert(task_id, label.clone());
+                Some(self.push(NodeKind::System { text: format!("Running in the background: {label}") }, None))
+            }
+            TranscriptEvent::TaskStarted { .. } => None,
+            TranscriptEvent::TaskFinished { task_id, status } => {
+                let label = self.background.remove(&task_id)?;
+                let done = if status == "completed" { "finished".to_string() } else { status };
+                Some(self.push(NodeKind::System { text: format!("Background task {done}: {label}") }, None))
+            }
         }
     }
 
@@ -403,6 +417,20 @@ mod tests {
         let t = Transcript::new([ev_text("a", None, "Hel"), ev_text("a", None, "lo")]);
         assert_eq!(t.rows().len(), 1);
         assert_eq!(t.node(0).kind, NodeKind::Assistant { text: "Hello".into() });
+    }
+
+    #[test]
+    fn only_background_tasks_get_lines() {
+        let task = |id: &str, background, subagent| TranscriptEvent::TaskStarted { task_id: id.into(), label: "npm run build".into(), background, subagent };
+        let done = |id: &str| TranscriptEvent::TaskFinished { task_id: id.into(), status: "completed".into() };
+        let t = Transcript::new([task("fg", false, false), done("fg"), task("agent", false, true), done("agent"), task("bg", true, false), done("bg")]);
+        let lines: Vec<_> = (0..t.node_count())
+            .filter_map(|ix| match &t.node(ix).kind {
+                NodeKind::System { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec!["Running in the background: npm run build", "Background task finished: npm run build"]);
     }
 
     #[test]

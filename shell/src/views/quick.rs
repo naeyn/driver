@@ -510,8 +510,9 @@ impl QuickChatView {
                 .gap_1p5()
                 .text_xs()
                 .text_color(muted)
-                .child(Icon::new(IconName::Info).xsmall())
-                .child(text.clone())
+                .items_start()
+                .child(div().flex_none().pt(px(2.)).child(Icon::new(IconName::Info).xsmall()))
+                .child(div().min_w_0().line_clamp(3).child(text.clone()))
                 .into_any_element(),
         };
         let gap = match &node.kind {

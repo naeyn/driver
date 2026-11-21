@@ -436,8 +436,6 @@ pub enum Signal {
     Answered,
     Changeset { additions: u32, deletions: u32 },
     Check { passed: bool },
-    TaskStarted,
-    TaskFinished,
     /// End of a turn; `completed` is false when it was interrupted or failed.
     TurnEnded { completed: bool, output_tokens: u64 },
     Error,
@@ -461,6 +459,10 @@ pub enum TranscriptEvent {
     System { text: String },
     /// The skills the backend listed to the agent at start (not shown; the `/` picker uses it).
     Skills { names: Vec<String> },
+    /// The backend started a task: every Bash command, a subagent, or a command moved to the
+    /// background. `label` is one clipped line. The models decide what is worth showing.
+    TaskStarted { task_id: String, label: String, background: bool, subagent: bool },
+    TaskFinished { task_id: String, status: String },
 }
 
 /// Assembled by the core from recorded data on Take over (no model call).

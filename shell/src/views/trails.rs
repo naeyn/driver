@@ -14,6 +14,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
+    text::TextView,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -530,13 +531,20 @@ impl TrailsView {
             .border_b_1()
             .border_color(theme.border)
             .child(
+                // Takes the slack and gives it up first: the hint truncates before anything overflows.
                 v_flex()
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
                     .gap_0p5()
                     .child(div().text_xs().text_color(muted).child(if active { "Now" } else { "At the playhead" }))
-                    .child(h_flex().gap_2().child(pill(m.state.label(), color, cx)).child(div().text_xs().text_color(muted).child(m.state.hint()))),
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().flex_none().child(pill(m.state.label(), color, cx)))
+                            .child(div().min_w_0().truncate().text_xs().text_color(muted).child(m.state.hint())),
+                    ),
             )
-            .child(div().flex_1())
             .child(cell("Elapsed", txt(fmt_clock(m.elapsed))))
             .child(cell("Calls/min", txt(m.per_minute.to_string())))
             .child(cell("Read", txt(m.read.to_string())))
@@ -739,7 +747,7 @@ impl TrailsView {
                         .border_1()
                         .border_color(theme.border)
                         .child(h_flex().gap_1p5().text_xs().text_color(muted).child(dot(pal.user).size(px(6.))).child(origin.label()))
-                        .child(div().text_sm().line_clamp(10).child(typed(*ix, text)))
+                        .child(div().min_w_0().max_h(px(220.)).overflow_hidden().text_sm().child(TextView::markdown(("trail-user", *ix), typed(*ix, text))))
                         .into_any_element(),
                     Kind::Thinking { text, sub } => h_flex()
                         .items_start()
@@ -748,13 +756,15 @@ impl TrailsView {
                         .italic()
                         .text_color(muted)
                         .child(Icon::new(X::Brain).xsmall().text_color(if *sub { pal.agent } else { pal.think }))
-                        .child(div().flex_1().min_w_0().line_clamp(8).child(typed(*ix, text)))
+                        .child(div().flex_1().min_w_0().max_h(px(160.)).overflow_hidden().child(TextView::markdown(("trail-think", *ix), typed(*ix, text))))
                         .into_any_element(),
                     Kind::Reply { text, sub } => div()
+                        .min_w_0()
+                        .max_h(px(320.))
+                        .overflow_hidden()
                         .text_sm()
-                        .line_clamp(14)
                         .when(*sub, |d| d.pl_3().border_l_2().border_color(pal.agent.opacity(0.5)).text_color(muted))
-                        .child(typed(*ix, text))
+                        .child(TextView::markdown(("trail-reply", *ix), typed(*ix, text)))
                         .into_any_element(),
                     Kind::TurnEnded { completed, output_tokens } => h_flex()
                         .gap_2()
@@ -770,7 +780,17 @@ impl TrailsView {
                     }
                     Kind::Changeset { additions, deletions } => sys(X::FileDiff, format!("Changeset updated  +{additions} −{deletions}"), muted),
                     Kind::Check { passed } => sys(X::ListChecks, if *passed { "Checks passed".into() } else { "Checks failed".into() }, if *passed { theme.green } else { theme.danger }),
-                    Kind::Task { started } => sys(X::Workflow, if *started { "Subagent started".into() } else { "Subagent finished".into() }, muted),
+                    Kind::Task { started, background } => sys(
+                        X::Workflow,
+                        match (background, started) {
+                            (true, true) => "Background task started",
+                            (true, false) => "Background task finished",
+                            (false, true) => "Subagent started",
+                            (false, false) => "Subagent finished",
+                        }
+                        .into(),
+                        muted,
+                    ),
                     Kind::Error => sys(X::TriangleAlert, "Error".into(), theme.danger),
                     Kind::Call { .. } | Kind::Result { .. } => div().into_any_element(),
                 }
@@ -872,7 +892,7 @@ impl Render for TrailsView {
         let now = self.anim.now();
         let caption = self.anim.caption.as_ref().filter(|c| now - c.born < CAPTION_SECS).map(|c| {
             let fade = (1. - ((now - c.born) - (CAPTION_SECS - 1.5)).max(0.) / 1.5).clamp(0., 1.);
-            let text: String = c.text.split("\n\n").next().unwrap_or("").chars().take(240).collect();
+            let text: String = plain_text(c.text.split("\n\n").next().unwrap_or("")).chars().take(240).collect();
             div()
                 .absolute()
                 .bottom_4()
@@ -1003,6 +1023,9 @@ impl Render for TrailsView {
                 let seq = self.log.read(cx).items[*ix].seq;
                 div()
                     .id(("trail-item", *ix))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .rounded(theme.radius)
                     .hover(|d| d.bg(theme.list_hover))
@@ -1036,6 +1059,7 @@ impl Render for TrailsView {
                     .px_4()
                     .pb_4()
                     .gap_2p5()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
                     .track_scroll(&self.log_scroll)
                     .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
@@ -1065,6 +1089,8 @@ impl Render for TrailsView {
 
         v_flex()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .child(self.render_stats(&m, active && self.follow, cx))
             .child(
                 h_flex()
@@ -1088,6 +1114,34 @@ fn state_color_of(s: FlowState, cx: &App) -> Hsla {
         FlowState::Waiting => t.warning,
         FlowState::Idle => t.muted_foreground,
     }
+}
+
+/// Markdown reduced to its words, for the caption over the field.
+fn plain_text(md: &str) -> String {
+    let mut out = String::new();
+    for line in md.lines() {
+        let mut l = line.trim_start().trim_start_matches(['#', '>']).trim_start();
+        for bullet in ["- ", "* ", "+ "] {
+            l = l.strip_prefix(bullet).unwrap_or(l);
+        }
+        if l.starts_with("```") {
+            continue;
+        }
+        if !out.is_empty() && !l.is_empty() {
+            out.push(' ');
+        }
+        // [text](url) -> text
+        let mut rest = l;
+        while let Some(open) = rest.find('[') {
+            let Some(close) = rest[open..].find("](").map(|c| open + c) else { break };
+            let Some(end) = rest[close..].find(')').map(|e| close + e) else { break };
+            out.push_str(&rest[..open]);
+            out.push_str(&rest[open + 1..close]);
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+    }
+    out.replace("**", "").replace("__", "").replace('`', "")
 }
 
 fn item_text(i: &Item) -> &str {
@@ -1326,5 +1380,17 @@ impl Timeline {
         let hx = x(self.head);
         window.paint_quad(fill(Bounds { origin: point(hx - px(0.75), px(y0)), size: size(px(1.5), px(h)) }, self.ink.opacity(0.8)));
         circle(window, point(hx, px(y0 + 4.)), 3.5, self.ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit::*` brings GPUI's own `test` attribute into scope; use the standard one.
+    use std::prelude::v1::test;
+
+    #[test]
+    fn caption_drops_markdown_markers() {
+        assert_eq!(plain_text("## Plan\n- Fix **the** `parser` in [lib](src/lib.rs)"), "Plan Fix the parser in lib");
     }
 }

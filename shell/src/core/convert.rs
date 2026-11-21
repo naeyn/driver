@@ -235,8 +235,6 @@ pub fn event_meta(ev: &p::event::Event) -> EventMeta {
         EventData::PermissionDecided { .. } | EventData::PermissionCancelled { .. } | EventData::QuestionResolved { .. } => Some(Signal::Answered),
         EventData::ChangesetUpdated { stats, .. } => Some(Signal::Changeset { additions: stats.additions, deletions: stats.deletions }),
         EventData::CheckRun { status, .. } => Some(Signal::Check { passed: matches!(status, p::audit::CheckStatus::Passed) }),
-        EventData::TaskStarted { .. } => Some(Signal::TaskStarted),
-        EventData::TaskFinished { .. } => Some(Signal::TaskFinished),
         EventData::TurnEnded { outcome, usage: u, .. } => {
             Some(Signal::TurnEnded { completed: matches!(outcome, TurnOutcome::Completed), output_tokens: u.output_tokens })
         }
@@ -244,6 +242,16 @@ pub fn event_meta(ev: &p::event::Event) -> EventMeta {
         _ => None,
     };
     EventMeta { at_ms: parse_rfc3339_ms(&ev.at).unwrap_or(0), signal }
+}
+
+/// A task's description as one short line (Bash tasks carry the whole command).
+fn task_label(description: &str) -> String {
+    let line = description.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(79).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 /// One core event as transcript events. Most events are one entry; a few lifecycle events are
@@ -329,12 +337,14 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         },
         EventData::BackendInit { skills, .. } if !skills.is_empty() => vec![TranscriptEvent::Skills { names: skills.clone() }],
         EventData::BackendInit { .. } => vec![],
-        EventData::TaskStarted { description, background, .. } => {
-            sys(format!("{} started: {description}", if *background { "Background task" } else { "Task" }))
-        }
-        EventData::TaskFinished { status, summary, .. } => {
-            sys(format!("Task {status}{}", summary.as_deref().map(|s| format!(": {s}")).unwrap_or_default()))
-        }
+        EventData::TaskStarted { task_id, description, kind, background, .. } => vec![TranscriptEvent::TaskStarted {
+            task_id: task_id.clone(),
+            label: task_label(description),
+            background: *background,
+            // Claude reports every Bash command as a `local_bash` task; anything else is an agent.
+            subagent: kind.as_deref() != Some("local_bash"),
+        }],
+        EventData::TaskFinished { task_id, status, .. } => vec![TranscriptEvent::TaskFinished { task_id: task_id.clone(), status: status.clone() }],
         EventData::RateLimit { status, resets_at, .. } => {
             if status == "allowed" {
                 vec![]

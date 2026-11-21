@@ -85,7 +85,8 @@ pub enum Kind {
     Changeset { additions: u32, deletions: u32 },
     Check { passed: bool },
     TurnEnded { completed: bool, output_tokens: u64 },
-    Task { started: bool },
+    /// A subagent or a background command started or finished.
+    Task { started: bool, background: bool },
     Error,
 }
 
@@ -110,6 +111,8 @@ pub struct TrailLog {
     file_ix: HashMap<String, usize>,
     calls: HashMap<String, usize>,
     texts: HashMap<String, usize>,
+    /// Running subagents and background commands (id -> background); plain Bash tasks are left out.
+    tasks: HashMap<String, bool>,
     /// Unix ms of the first event.
     t0: Option<i64>,
     last_t: i64,
@@ -163,8 +166,6 @@ impl TrailLog {
                 Signal::Answered => Kind::Answered,
                 Signal::Changeset { additions, deletions } => Kind::Changeset { additions, deletions },
                 Signal::Check { passed } => Kind::Check { passed },
-                Signal::TaskStarted => Kind::Task { started: true },
-                Signal::TaskFinished => Kind::Task { started: false },
                 Signal::TurnEnded { completed, output_tokens } => Kind::TurnEnded { completed, output_tokens },
                 Signal::Error => Kind::Error,
             };
@@ -215,7 +216,16 @@ impl TrailLog {
                 }
             }
             // Covered by the meta signal (outcome, tokens) or not part of the trail.
-            TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } => {}
+            TranscriptEvent::TaskStarted { task_id, background, subagent, .. } if *background || *subagent => {
+                self.tasks.insert(task_id.clone(), *background);
+                self.push(t, Kind::Task { started: true, background: *background });
+            }
+            TranscriptEvent::TaskFinished { task_id, .. } => {
+                if let Some(background) = self.tasks.remove(task_id) {
+                    self.push(t, Kind::Task { started: false, background });
+                }
+            }
+            TranscriptEvent::TaskStarted { .. } | TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } => {}
         }
     }
 
