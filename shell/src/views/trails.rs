@@ -676,6 +676,9 @@ impl TrailsView {
                     _ => out.push(Entry::Calls(vec![ix])),
                 },
                 Kind::Result { .. } => {}
+                // Redacted thinking (and empty text blocks) would render as a blank row and split
+                // the run of calls around it.
+                Kind::Thinking { text, .. } | Kind::Reply { text, .. } if text.trim().is_empty() => {}
                 _ => out.push(Entry::Item(ix)),
             }
         }
@@ -699,13 +702,30 @@ impl TrailsView {
             h_flex().gap_1p5().text_xs().text_color(color).child(Icon::new(icon).xsmall()).child(text).into_any_element()
         };
         match entry {
-            Entry::Calls(calls) => h_flex()
-                .flex_wrap()
-                .gap_1()
-                .children(calls.iter().filter_map(|&ix| {
+            Entry::Calls(calls) => {
+                let failed_at = |ix: usize| match &log.items[ix].kind {
+                    Kind::Call { result, .. } => result.is_some_and(|(t, err)| err && t as f64 <= self.play_t),
+                    _ => false,
+                };
+                // Back-to-back calls that look the same (same tool, label, agent and outcome) share
+                // one chip with a count.
+                let same = |a: usize, b: usize| match (&log.items[a].kind, &log.items[b].kind) {
+                    (Kind::Call { name: n1, label: l1, sub: s1, .. }, Kind::Call { name: n2, label: l2, sub: s2, .. }) => {
+                        n1 == n2 && l1 == l2 && s1 == s2 && failed_at(a) == failed_at(b)
+                    }
+                    _ => false,
+                };
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for &ix in calls {
+                    match runs.last_mut() {
+                        Some((first, n)) if same(*first, ix) => *n += 1,
+                        _ => runs.push((ix, 1)),
+                    }
+                }
+                h_flex().flex_wrap().gap_1().children(runs.into_iter().filter_map(|(ix, count)| {
                     let seq = log.items[ix].seq;
-                    let Kind::Call { name, label, target, sub, result, .. } = &log.items[ix].kind else { return None };
-                    let failed = result.is_some_and(|(t, err)| err && t as f64 <= self.play_t);
+                    let Kind::Call { name, label, target, sub, .. } = &log.items[ix].kind else { return None };
+                    let failed = failed_at(ix);
                     let hue = match target {
                         Target::File(f) if self.anim.edited.contains(f) => pal.edit,
                         Target::File(_) => pal.read,
@@ -731,10 +751,12 @@ impl TrailsView {
                             .child(dot(if *sub { pal.agent } else { hue }).size(px(6.)))
                             .child(div().flex_none().child(name.clone()))
                             .when(!label.is_empty(), |d| d.child(div().min_w_0().truncate().font_family(theme.mono_font_family.clone()).text_color(muted).child(label.clone())))
-                            .when(failed, |d| d.child(div().flex_none().text_color(theme.danger).child("failed"))),
+                            .when(failed, |d| d.child(div().flex_none().text_color(theme.danger).child("failed")))
+                            .when(count > 1, |d| d.child(div().flex_none().text_color(muted).child(format!("×{count}")))),
                     )
                 }))
-                .into_any_element(),
+                .into_any_element()
+            }
             Entry::Item(ix) => {
                 let it = &log.items[*ix];
                 match &it.kind {
@@ -1073,16 +1095,19 @@ impl Render for TrailsView {
             .when(!self.stick, |d| {
                 d.child(
                     div().absolute().bottom_3().left_0().right_0().flex().justify_center().child(
-                        Button::new("trails-latest")
-                            .xsmall()
-                            .outline()
-                            .icon(X::CircleArrowDown)
-                            .label("Jump to latest")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stick = true;
-                                this.log_scroll.scroll_to_bottom();
-                                cx.notify();
-                            })),
+                        // Outline buttons are see-through; back it so the log does not show through.
+                        div().rounded(theme.radius).bg(theme.background).shadow_md().child(
+                            Button::new("trails-latest")
+                                .xsmall()
+                                .outline()
+                                .icon(X::CircleArrowDown)
+                                .label("Jump to latest")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stick = true;
+                                    this.log_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                })),
+                        ),
                     ),
                 )
             });
