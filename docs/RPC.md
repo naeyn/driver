@@ -304,6 +304,11 @@ Automatic transitions:
 | `session.resume` of a session whose card is `ready` (not a Reviewer) | `in_progress` |
 | Reverse mode: the session's first `board.create`, or the core's fallback card (see Sessions) | `in_progress` (Reviewer: `ready`) |
 | `board.focus` (gateway): the new card / the previous card | `in_progress` / `ready` |
+| `board.include` or `board.create {this_session: true}` (gateway): the included card | the session card's column (`in_progress`, or `review` once its changeset is queued) |
+
+A session's included cards (`Session.also_card_ids`) follow its card through every
+transition above (queued, merged, discarded, released, resumed), except an included
+card that is `done` or that another open session works on.
 
 Nothing else moves a card to `done`; only the merge does, or the user with
 `card.move`.
@@ -322,6 +327,12 @@ notifications. What an agent may do:
 - `board.focus` makes a card the session's current card (not for Reviewers): refused
   for `done` or `review` cards, cards another session works on, and once the
   session's changeset exists (one implementer session = one changeset).
+- `board.include` (or `board.create {this_session: true}`) adds a card to the
+  session's work besides its current card (`Session.also_card_ids`; without a current
+  card it acts like `board.focus`). One changeset can so cover several cards: they go
+  to `review` with it and to `done` when it merges. Refused for Reviewers and for the
+  same cards as `board.focus`. `board.move` of an included card takes it out of the
+  session's work.
 - No gateway tool sets `done`, deletes a card or edits a card the user wrote.
 
 ### Working agreement (user-only state in app data, never in the repo)
@@ -403,10 +414,10 @@ starts without a card and creates its own.
   `title` change (`session.updated`), and the card goes to `in_progress` (Reviewer:
   `ready`). From there the usual transitions apply (`review` when the changeset is
   queued, `done` only by merge or the user).
-- Further cards stay in `ready` or `backlog` for later sessions. For an implementer,
-  the tool result says so: one implementer session makes one changeset, and it
-  belongs to the session's card. `board.focus` switches the card until the
-  changeset exists.
+- Further cards stay in `ready` or `backlog` for later sessions, unless created with
+  `this_session: true` (or added later with `board.include`): then they join the
+  session's work and move with its card. The instruction and the tool result say
+  so. `board.focus` switches the card until the changeset exists.
 - If the session has no card when its first turn ends, the core creates one from
   the prompt before the work is queued: title = the first non-empty line (cut at 80
   characters), description = the prompt, `author: user`, linked to the session. So no
@@ -520,9 +531,10 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
 | `board.list {state?, query?}`, `board.get {card_id}` | all | all | read |
-| `board.create {title, description?, acceptance?, state?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions) |
+| `board.create {title, description?, acceptance?, state?, this_session?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work |
 | `board.update {card_id, title?, description?, acceptance?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
+| `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
 | `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |
 | `plugin.list`, `plugin.status {name}` | all | all | read |
 | `plugin.scaffold {name, template?, description?, panel?}` | pair, implementer | `work` | writes `.driver/plugins/<name>/` in the session's workspace (see `docs/plugins.md`) |

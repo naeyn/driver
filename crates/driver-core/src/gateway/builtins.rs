@@ -6,6 +6,7 @@
 //! | `board.create` | all | work | adds an agent-authored card (never `done`) |
 //! | `board.update`, `board.move` | all | work | only agent-authored cards; never to/from `done` |
 //! | `board.focus` | advisor, pair, implementer | work | the session's current card |
+//! | `board.include` | advisor, pair, implementer | work | adds a card to the session's work; it moves with the current card |
 //! | `session.info` | all | all | nothing |
 //! | `plugin.list`, `plugin.status` | all | all | nothing |
 //! | `plugin.scaffold` | pair, implementer | work | writes `.driver/plugins/<name>/` in the workspace |
@@ -28,6 +29,11 @@
 //! reverse-mode session creates becomes its card (`in_progress`, linked); later ones
 //! land in `ready` or `backlog`. Without a card by the end of the first turn,
 //! [`ensure_card`] creates one from the prompt (`author: user`).
+//!
+//! A session can work on more than one card: `board.include` (or `board.create {
+//! this_session: true }`) adds cards to `Session::also_card_ids`, which move with the
+//! session's card ([`crate::sessions::move_work_cards`]): in progress, review with the
+//! changeset, done when it merges, ready when the session stops without work.
 
 use std::sync::Mutex;
 
@@ -44,7 +50,7 @@ use super::templates::{self, Scaffold, Template};
 use super::{handler, Access, CallCtx, Scopes, ToolDef, ToolOutput, ToolRegistry};
 use crate::app::{App, ProjectCtx};
 use crate::error::{CoreError, CoreResult};
-use crate::sessions::SessionEntry;
+use crate::sessions::{other_session_on, SessionEntry};
 use crate::util;
 
 /// Serializes "has this session a card yet?" checks with setting one (`board.create`
@@ -136,13 +142,14 @@ fn defs() -> Vec<ToolDef> {
         .read_only(),
         ToolDef::new(
             "board.create",
-            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card; other cards go to state ready (default) or backlog for later sessions. Cards are never created done.",
+            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.",
             schema(
                 json!({
                     "title": {"type": "string"},
                     "description": {"type": "string"},
                     "acceptance": {"type": "string", "description": "Acceptance notes: how to tell the work is done."},
-                    "state": state_agent
+                    "state": state_agent,
+                    "this_session": {"type": "boolean", "description": "You will work on this card in this session too (default false)."}
                 }),
                 &["title"],
             ),
@@ -166,7 +173,7 @@ fn defs() -> Vec<ToolDef> {
         .scopes(work.clone()),
         ToolDef::new(
             "board.move",
-            "Move a card an agent created to ready or backlog (index: position in the column, 0 = top).\nOnly the core moves cards to in_progress or review, and only a merge or the user sets done. To work on a card, use board.focus.",
+            "Move a card an agent created to ready or backlog (index: position in the column, 0 = top).\nOnly the core moves cards to in_progress or review, and only a merge or the user sets done. To work on a card, use board.focus or board.include. Moving a card this session included takes it out of this session's work.",
             schema(
                 json!({"card_id": card_id, "state": state_agent, "index": {"type": "integer", "minimum": 0}}),
                 &["card_id", "state"],
@@ -179,6 +186,14 @@ fn defs() -> Vec<ToolDef> {
             "Make a card this session's current card (it goes to in_progress; the previous one back to ready).\nAn implementer session makes one changeset: switching is refused once its changes are queued for review.",
             schema(json!({"card_id": card_id}), &["card_id"]),
             handler(|cx, a| async move { board_focus(&cx, parse(a)?) }),
+        )
+        .scopes(work.clone())
+        .access(no_focus.clone()),
+        ToolDef::new(
+            "board.include",
+            "Add a card to this session's work besides its current card, when you work on both here (for example a card you created earlier in this session).\nThe card then moves with this session's card on the board: in progress now, review with this session's changeset, done when it merges. Without a current card, the card becomes this session's card.",
+            schema(json!({"card_id": card_id}), &["card_id"]),
+            handler(|cx, a| async move { board_include(&cx, parse(a)?) }),
         )
         .scopes(work.clone())
         .access(no_focus),
@@ -259,7 +274,8 @@ struct ListArgs {
 
 fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
     let p = &cx.project;
-    let current = cx.session.snapshot().card_id;
+    let rec = cx.session.snapshot();
+    let (current, also) = (rec.card_id, rec.also_card_ids);
     let words: Vec<String> = a
         .query
         .as_deref()
@@ -295,6 +311,8 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
         }
         if current.as_ref() == Some(&c.id) {
             s.push_str(" <- this session");
+        } else if also.contains(&c.id) {
+            s.push_str(" <- this session (included)");
         }
         s.push('\n');
     }
@@ -310,7 +328,6 @@ fn board_get(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
     let c = cx.project.board.get(&a.card_id)?;
     Ok(ToolOutput::json(&card_json(&c)))
 }
-
 #[derive(Deserialize)]
 struct CreateArgs {
     title: String,
@@ -320,6 +337,9 @@ struct CreateArgs {
     acceptance: String,
     #[serde(default)]
     state: Option<CardState>,
+    /// The session works on this card too ([`take`]).
+    #[serde(default)]
+    this_session: bool,
 }
 
 /// Target column of an agent move or extra card: ready or backlog only.
@@ -338,6 +358,15 @@ fn is_implementer(s: &driver_proto::Session) -> bool {
     s.preset == Preset::Implementer && s.workspace.kind == WorkspaceKind::Worktree
 }
 
+fn reviewer_takes_no_cards(rec: &driver_proto::Session) -> CoreResult<()> {
+    if rec.preset == Preset::Reviewer {
+        return Err(CoreError::forbidden(
+            "a reviewer session does not take cards; leave this one for a later session",
+        ));
+    }
+    Ok(())
+}
+
 fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if a.title.trim().is_empty() {
         return Err(CoreError::invalid_params("title is empty"));
@@ -349,6 +378,11 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     let adopt = rec.cards == Some(CardsMode::Create)
         && rec.card_id.is_none()
         && rec.changeset_id.is_none();
+    let include = a.this_session && !adopt;
+    if include {
+        // Refused before the card exists, so a refusal leaves nothing behind.
+        reviewer_takes_no_cards(&rec)?;
+    }
     let state = match (adopt, rec.preset) {
         (true, Preset::Reviewer) => CardState::Ready,
         (true, _) => CardState::InProgress,
@@ -394,16 +428,27 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
         }
         return Ok(ToolOutput::text(msg));
     }
+    if include {
+        msg.push(' ');
+        msg.push_str(&take(app, p, s, &card.id)?);
+        return Ok(ToolOutput::text(msg));
+    }
     match &rec.card_id {
-        Some(cur) if is_implementer(&rec) => msg.push_str(&format!(
-            " This session's card is still {cur}. One implementer session makes one changeset and it belongs to {cur}: do not implement {} here; it stays {} for a later session.",
-            card.id,
-            card.state.as_str()
-        )),
-        Some(cur) => msg.push_str(&format!(" This session's card is still {cur}.")),
-        None if rec.preset != Preset::Reviewer => {
-            msg.push_str(" This session has no card; board.focus makes one its card.")
+        Some(cur) => {
+            let with = if is_implementer(&rec) {
+                "goes to review with this session's changeset".to_string()
+            } else {
+                format!("moves with {cur} on the board")
+            };
+            msg.push_str(&format!(
+                " This session's card is still {cur}. If you work on {} in this session too, call board.include with its id now so it {with}; otherwise it stays {} for a later session.",
+                card.id,
+                card.state.as_str()
+            ));
         }
+        None if rec.preset != Preset::Reviewer => msg.push_str(
+            " This session has no card; board.focus makes one its card (board.include too).",
+        ),
         None => {}
     }
     Ok(ToolOutput::text(msg))
@@ -423,13 +468,6 @@ fn agent_card(p: &ProjectCtx, id: &CardId) -> CoreResult<Card> {
     Ok(c)
 }
 
-/// Another unfinished session works on the card.
-fn other_session_on(app: &App, p: &ProjectCtx, me: &SessionId, id: &CardId) -> Option<SessionId> {
-    app.sessions_of(Some(&p.id)).into_iter().find_map(|o| {
-        let r = o.snapshot();
-        (o.id != *me && r.card_id.as_ref() == Some(id) && !r.state.is_final()).then_some(o.id.clone())
-    })
-}
 
 #[derive(Deserialize)]
 struct UpdateArgs {
@@ -488,6 +526,7 @@ struct MoveArgs {
 fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
     let (app, p, s) = (&cx.app, &cx.project, &cx.session);
     let to = agent_column(Some(a.state))?;
+    let _g = ADOPT.lock().unwrap();
     let c = agent_card(p, &a.card_id)?;
     if c.state == CardState::Review {
         return Err(CoreError::forbidden(format!(
@@ -495,7 +534,8 @@ fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
             c.id
         )));
     }
-    if s.snapshot().card_id.as_ref() == Some(&c.id) {
+    let rec = s.snapshot();
+    if rec.card_id.as_ref() == Some(&c.id) {
         return Err(CoreError::invalid_state(format!(
             "card {} is this session's card; it moves with the session",
             c.id
@@ -507,6 +547,12 @@ fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
             c.id
         )));
     }
+    // Moving an included card back out of in_progress hands it to a later session.
+    let dropped = rec.also_card_ids.contains(&c.id);
+    if dropped {
+        let id = c.id.clone();
+        s.update(app, |r| r.also_card_ids.retain(|x| *x != id));
+    }
     let card = app.move_card_to(
         p,
         &c.id,
@@ -514,20 +560,30 @@ fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
         a.index,
         &format!("moved by session {}", s.id),
     )?;
-    Ok(ToolOutput::text(format!(
-        "Card {} is in {}.",
-        card.id,
-        card.state.as_str()
-    )))
+    let mut msg = format!("Card {} is in {}.", card.id, card.state.as_str());
+    if dropped {
+        msg.push_str(" It is no longer part of this session's work.");
+    }
+    Ok(ToolOutput::text(msg))
 }
 
 fn board_focus(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
-    let (app, p, s) = (&cx.app, &cx.project, &cx.session);
     let _g = ADOPT.lock().unwrap();
+    let msg = focus(&cx.app, &cx.project, &cx.session, a.card_id)?;
+    Ok(ToolOutput::text(msg))
+}
+
+fn board_include(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
+    let _g = ADOPT.lock().unwrap();
+    let msg = take(&cx.app, &cx.project, &cx.session, &a.card_id)?;
+    Ok(ToolOutput::text(msg))
+}
+
+/// Make `id` the session's current card. Caller holds [`ADOPT`].
+fn focus(app: &App, p: &ProjectCtx, s: &SessionEntry, id: CardId) -> CoreResult<String> {
     let rec = s.snapshot();
-    let id = a.card_id;
     if rec.card_id.as_ref() == Some(&id) {
-        return Ok(ToolOutput::text(format!("{id} is already this session's card.")));
+        return Ok(format!("{id} is already this session's card."));
     }
     let card = p.board.get(&id)?;
     if matches!(card.state, CardState::Done | CardState::Review) {
@@ -557,8 +613,9 @@ fn board_focus(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
         )));
     }
     let previous = rec.card_id.clone();
-    // The previous card goes back to ready when no other session works on it.
-    crate::sessions::release_card(app, s);
+    // The previous card goes back to ready when no other session works on it; the
+    // included cards stay with the session.
+    crate::sessions::release_main_card(app, s);
     let card = {
         let _b = p.board_lock.lock().unwrap();
         p.board.add_session(&id, &s.id)?
@@ -566,6 +623,7 @@ fn board_focus(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
     let title = card.title.clone();
     let cid = id.clone();
     s.update(app, |r| {
+        r.also_card_ids.retain(|x| *x != cid);
         r.card_id = Some(cid);
         r.title = title;
     });
@@ -581,7 +639,59 @@ fn board_focus(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
     if is_implementer(&rec) {
         msg.push_str(" Your changes go to review as this card's changeset.");
     }
-    Ok(ToolOutput::text(msg))
+    Ok(msg)
+}
+
+/// Add `id` to the session's work: as its current card when it has none, else as an
+/// included card (`also_card_ids`) that moves with the current one
+/// ([`crate::sessions::move_work_cards`]). Caller holds [`ADOPT`].
+fn take(app: &App, p: &ProjectCtx, s: &SessionEntry, id: &CardId) -> CoreResult<String> {
+    let rec = s.snapshot();
+    reviewer_takes_no_cards(&rec)?;
+    let Some(main) = rec.card_id.clone() else {
+        return focus(app, p, s, id.clone());
+    };
+    if main == *id {
+        return Ok(format!("{id} is already this session's card."));
+    }
+    if rec.also_card_ids.contains(id) {
+        return Ok(format!("{id} is already part of this session's work."));
+    }
+    let card = p.board.get(id)?;
+    if matches!(card.state, CardState::Done | CardState::Review) {
+        return Err(CoreError::invalid_state(format!(
+            "card {id} is {}",
+            card.state.as_str()
+        )));
+    }
+    if let Some(o) = other_session_on(app, p, &s.id, id) {
+        return Err(CoreError::invalid_state(format!(
+            "session {o} is working on card {id}"
+        )));
+    }
+    let card = {
+        let _b = p.board_lock.lock().unwrap();
+        p.board.add_session(id, &s.id)?
+    };
+    let cid = id.clone();
+    s.update(app, |r| r.also_card_ids.push(cid));
+    app.publish_card(p, &card);
+    // Where the current card is: in review once the changeset is queued (the next
+    // revision carries this card's work too), else in progress.
+    let to = match p.board.get(&main) {
+        Ok(c) if c.state == CardState::Review => CardState::Review,
+        _ => CardState::InProgress,
+    };
+    app.move_card_quiet(p, Some(id), to, "included in its session's work");
+    let mut msg = format!(
+        "Card {id} \"{}\" is part of this session's work now, together with {main}: it moves with {main} on the board",
+        card.title
+    );
+    if is_implementer(&rec) {
+        msg.push_str(" and goes to review with this session's changeset");
+    }
+    msg.push('.');
+    Ok(msg)
 }
 
 /// Reverse mode: give a session that created no card one made from its prompt
@@ -659,6 +769,7 @@ fn session_info(cx: &CallCtx) -> CoreResult<ToolOutput> {
             "base_branch": r.workspace.base_branch,
         },
         "card": card,
+        "also_cards": r.also_card_ids,
         "cards_mode": r.cards.map(|_| "create"),
         "changeset_id": r.changeset_id,
         "tool_scope": r.tool_scope.as_str(),

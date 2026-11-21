@@ -79,7 +79,7 @@ pub const SERVER_INSTRUCTIONS: &str = "instructions";
 /// Added to the first prompt of a reverse-mode session (`cards: "create"`). Kept tiny:
 /// it is the only standing text reverse mode costs; the details come in the result of
 /// `board.create`.
-pub const REVERSE_MODE_INSTRUCTION: &str = "Before you start, record the work as cards: call the `driver` tool with verb \"call\", tool \"board.create\" and arguments {title, description, acceptance}, once per distinct unit of work. Your first card becomes this session's card; then work on it.";
+pub const REVERSE_MODE_INSTRUCTION: &str = "Before you start, record the work as cards: call the `driver` tool with verb \"call\", tool \"board.create\" and arguments {title, description, acceptance}, once per distinct unit of work. Your first card becomes this session's card; add this_session: true to every further card you will also do in this session, so the board shows it with yours. Then work on them.";
 
 /// Estimated tokens of a text: about four characters per token. An estimate, and
 /// labelled as one wherever it is shown.

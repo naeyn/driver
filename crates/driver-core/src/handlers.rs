@@ -661,7 +661,8 @@ async fn card_delete(app: &Arc<App>, p: CardRef) -> CoreResult<Empty> {
     if card.state == CardState::InProgress
         && app.sessions_of(Some(&ctx.id)).iter().any(|s| {
             let r = s.snapshot();
-            r.card_id.as_ref() == Some(&card.id) && !r.state.is_final()
+            (r.card_id.as_ref() == Some(&card.id) || r.also_card_ids.contains(&card.id))
+                && !r.state.is_final()
         })
     {
         return Err(CoreError::invalid_state(

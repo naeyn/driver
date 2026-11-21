@@ -146,6 +146,11 @@ pub struct Session {
     pub project_id: ProjectId,
     #[serde(default)]
     pub card_id: Option<CardId>,
+    /// Further cards this session works on besides `card_id` (gateway `board.include`,
+    /// `board.create { this_session: true }`). They move with `card_id`: in progress
+    /// while the session works, review with its changeset, done when it merges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_card_ids: Vec<CardId>,
     /// Card title or the start of the first prompt.
     pub title: String,
     pub backend: BackendId,

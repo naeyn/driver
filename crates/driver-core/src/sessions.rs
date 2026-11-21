@@ -16,7 +16,7 @@ use std::time::Duration;
 use driver_proto::methods::{BridgePermissionResult, SessionListParams, SessionStartParams};
 use driver_proto::notifications::SessionUpdated;
 use driver_proto::{
-    Behavior, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
+    Behavior, CardId, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
     MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
     SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind,
 };
@@ -634,6 +634,7 @@ pub async fn start_with(
         id: sid.clone(),
         project_id: p.id.clone(),
         card_id: card.as_ref().map(|c| c.id.clone()),
+        also_card_ids: Vec::new(),
         title,
         backend: backend.clone(),
         preset,
@@ -1531,21 +1532,73 @@ fn forget_session_kv(s: &SessionEntry) {
 /// session finished (stopped without leaving work for review), it goes back to
 /// `ready`. Cards in review, done or elsewhere are left alone.
 pub fn release_card(app: &App, s: &SessionEntry) {
-    let Some(cid) = s.snapshot().card_id else {
-        return;
-    };
+    let rec = s.snapshot();
+    let ids = rec.card_id.iter().chain(rec.also_card_ids.iter());
+    for cid in ids {
+        release_one(app, s, cid);
+    }
+}
+
+/// [`release_card`] for the session's current card only (`board.focus` switching
+/// away from it; the included cards stay with the session).
+pub fn release_main_card(app: &App, s: &SessionEntry) {
+    if let Some(cid) = s.snapshot().card_id {
+        release_one(app, s, &cid);
+    }
+}
+
+fn release_one(app: &App, s: &SessionEntry, cid: &CardId) {
     let p = &s.project;
-    match p.board.get(&cid) {
+    match p.board.get(cid) {
         Ok(c) if c.state == CardState::InProgress => {}
         _ => return,
     }
-    let open = app.sessions_of(Some(&p.id)).iter().any(|o| {
-        let r = o.snapshot();
-        o.id != s.id && r.card_id.as_ref() == Some(&cid) && !r.state.is_final()
-    });
-    if !open {
+    if other_session_on(app, p, &s.id, cid).is_none() {
         tracing::info!(card = %cid, session = %s.id, "card back to ready: no session is working on it");
-        app.move_card_quiet(p, Some(&cid), CardState::Ready, "no session is working on the card");
+        app.move_card_quiet(p, Some(cid), CardState::Ready, "no session is working on the card");
+    }
+}
+
+/// Another unfinished session works on the card (as its card or an included one).
+pub fn other_session_on(
+    app: &App,
+    p: &ProjectCtx,
+    me: &SessionId,
+    id: &CardId,
+) -> Option<SessionId> {
+    app.sessions_of(Some(&p.id)).into_iter().find_map(|o| {
+        let r = o.snapshot();
+        let on = r.card_id.as_ref() == Some(id) || r.also_card_ids.contains(id);
+        (o.id != *me && on && !r.state.is_final()).then_some(o.id.clone())
+    })
+}
+
+/// Move a session's card (`main`) and the cards the session also works on
+/// (`also_card_ids`) to `to`. An included card that is done, or that another
+/// unfinished session works on, stays where it is.
+pub fn move_work_cards(
+    app: &App,
+    p: &ProjectCtx,
+    main: Option<&CardId>,
+    s: Option<&SessionEntry>,
+    to: CardState,
+    reason: &str,
+) {
+    app.move_card_quiet(p, main, to, reason);
+    let Some(s) = s else {
+        return;
+    };
+    for id in s.snapshot().also_card_ids {
+        if Some(&id) == main {
+            continue;
+        }
+        if !matches!(p.board.get(&id), Ok(c) if c.state != CardState::Done && c.state != to) {
+            continue;
+        }
+        if other_session_on(app, p, &s.id, &id).is_some() {
+            continue;
+        }
+        app.move_card_quiet(p, Some(&id), to, reason);
     }
 }
 
@@ -1553,14 +1606,13 @@ pub fn release_card(app: &App, s: &SessionEntry) {
 /// is `in_progress` (reviewers never move cards).
 fn reclaim_card(app: &App, s: &SessionEntry) {
     let rec = s.snapshot();
-    let Some(cid) = rec.card_id else {
-        return;
-    };
     if rec.preset == Preset::Reviewer {
         return;
     }
-    if matches!(s.project.board.get(&cid), Ok(c) if c.state == CardState::Ready) {
-        app.move_card_quiet(&s.project, Some(&cid), CardState::InProgress, "session resumed");
+    for cid in rec.card_id.iter().chain(rec.also_card_ids.iter()) {
+        if matches!(s.project.board.get(cid), Ok(c) if c.state == CardState::Ready) {
+            app.move_card_quiet(&s.project, Some(cid), CardState::InProgress, "session resumed");
+        }
     }
 }
 
@@ -2025,7 +2077,10 @@ pub fn list(app: &App, q: &SessionListParams) -> Vec<Session> {
         .map(|s| s.snapshot())
         .filter(|r| !r.tool_scope.is_quick())
         .filter(|r| q.include_final || !r.state.is_final())
-        .filter(|r| q.card_id.is_none() || r.card_id == q.card_id)
+        .filter(|r| match &q.card_id {
+            None => true,
+            Some(c) => r.card_id.as_ref() == Some(c) || r.also_card_ids.contains(c),
+        })
         .collect()
 }
 

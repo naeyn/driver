@@ -192,6 +192,12 @@ fn session_of(app: &App, cs: &Changeset) -> Option<Arc<SessionEntry>> {
     cs.session_id.as_ref().and_then(|s| app.session(s).ok())
 }
 
+/// Move the changeset's card and the cards its session also worked on.
+fn move_cs_cards(app: &App, p: &ProjectCtx, cs: &Changeset, to: CardState, reason: &str) {
+    let s = session_of(app, cs);
+    sessions::move_work_cards(app, p, cs.card_id.as_ref(), s.as_deref(), to, reason);
+}
+
 fn open_or_fail(cs: &Changeset) -> CoreResult<()> {
     if cs.state.is_final() {
         return Err(CoreError::invalid_state(format!(
@@ -320,9 +326,7 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
             cs
         }
     };
-    app.move_card_quiet(
-        &p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, &p, &cs,
         CardState::Review,
         "changeset queued for review",
     );
@@ -409,9 +413,7 @@ pub async fn open_leftover(
         let id = cs.id.clone();
         s.update(app, |r| r.changeset_id = Some(id));
     }
-    app.move_card_quiet(
-        p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, p, &cs,
         CardState::Review,
         "leftover opened as review",
     );
@@ -603,9 +605,7 @@ pub async fn comment(app: &Arc<App>, params: ReviewCommentParams) -> CoreResult<
         save(app, &p, &mut back)?;
         return Err(e);
     }
-    app.move_card_quiet(
-        &p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, &p, &cs,
         CardState::InProgress,
         "review comments",
     );
@@ -830,7 +830,7 @@ pub async fn approve(app: &Arc<App>, params: ReviewApproveParams) -> CoreResult<
     );
     let cid = cs.id.clone();
     inbox::resolve_where(app, &p, "merged", |i| i.changeset_id.as_ref() == Some(&cid));
-    app.move_card_quiet(&p, cs.card_id.as_ref(), CardState::Done, "changeset merged");
+    move_cs_cards(app, &p, &cs, CardState::Done, "changeset merged");
     retest(app, &p, &cs.base_branch, Some(&cs.id)).await;
     Ok(cs)
 }
@@ -952,9 +952,7 @@ pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<
     inbox::resolve_where(app, &p, "discarded", |i| {
         i.changeset_id.as_ref() == Some(&cid)
     });
-    app.move_card_quiet(
-        &p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, &p, &cs,
         CardState::Ready,
         "changeset discarded",
     );
@@ -990,9 +988,7 @@ pub async fn request_update(
     inbox::resolve_where(app, &p, "update requested", |i| {
         i.kind == InboxKind::NeedsUpdate && i.changeset_id.as_ref() == Some(&cid)
     });
-    app.move_card_quiet(
-        &p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, &p, &cs,
         CardState::InProgress,
         "update requested",
     );
@@ -1088,9 +1084,7 @@ pub async fn resolve_conflicts(
     inbox::resolve_where(app, &p, "sent to the session to resolve", |i| {
         i.kind == InboxKind::NeedsUpdate && i.changeset_id.as_ref() == Some(&cid)
     });
-    app.move_card_quiet(
-        &p,
-        cs.card_id.as_ref(),
+    move_cs_cards(app, &p, &cs,
         CardState::InProgress,
         "resolving conflicts",
     );

@@ -255,10 +255,69 @@ async fn reverse_mode_session_creates_and_owns_its_card() {
         "{t:?}"
     );
     assert!(
-        t.iter().any(|x| x.contains("makes one changeset")),
-        "the second create says where the changeset goes: {t:?}"
+        t.iter().any(|x| x.contains("call board.include")),
+        "the second create says how to take it along: {t:?}"
     );
     assert_eq!(all.len(), 2, "no fallback card: {all:?}");
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// Further cards a session works on too (`board.create { this_session }`,
+/// `board.include`) move with its card: in progress, review with the changeset, done
+/// on merge. A card it only created stays in ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn included_cards_move_with_the_session_card() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+
+    let prompt = "@driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Main\"}}\n\
+                  @driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Along\",\"this_session\":true}}\n\
+                  @driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Later\"}}\n\
+                  @driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Picked up\"}}";
+    let sid = start(&core, &pid, "implementer", prompt, json!({"cards": "create"})).await;
+    core.wait_state(&sid, &["idle"]).await;
+    let all = cards(&core, &pid).await;
+    let id = |t: &str| {
+        s(&all.iter().find(|c| c["title"] == t).expect(t)["id"]).to_string()
+    };
+    let (main, along, later, picked) = (id("Main"), id("Along"), id("Later"), id("Picked up"));
+    core.wait_card(&pid, &along, "in_progress").await;
+    core.wait_card(&pid, &picked, "ready").await;
+
+    send(
+        &core,
+        &sid,
+        &format!("@driver call {{\"tool\":\"board.include\",\"arguments\":{{\"card_id\":\"{picked}\"}}}}\n@write hello.txt hi"),
+    )
+    .await;
+    let info = core.session(&sid).await;
+    assert_eq!(info["card_id"], main.as_str());
+    assert_eq!(info["also_card_ids"], json!([along.clone(), picked.clone()]));
+
+    let cs = core
+        .wait_changeset(&pid, &sid, "queued", |c| c["state"] == "queued")
+        .await;
+    assert_eq!(cs["card_id"], main.as_str());
+    for c in [&main, &along, &picked] {
+        core.wait_card(&pid, c, "review").await;
+    }
+    core.wait_card(&pid, &later, "ready").await;
+
+    let merged = core
+        .call("review.approve", json!({"changeset_id": cs["id"]}))
+        .await;
+    assert_eq!(merged["state"], "merged");
+    for c in [&main, &along, &picked] {
+        core.wait_card(&pid, c, "done").await;
+    }
+    core.wait_card(&pid, &later, "ready").await;
+
+    let t = texts(&core, &sid).await;
+    assert!(
+        t.iter().any(|x| x.contains("part of this session's work now")),
+        "{t:?}"
+    );
     assert_eq!(core.shutdown().await, 0);
 }
 
