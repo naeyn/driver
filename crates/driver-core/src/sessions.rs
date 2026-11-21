@@ -715,6 +715,12 @@ pub async fn start_with(
     );
 
     let mut first = String::new();
+    if kind == WorkspaceKind::Worktree && review_cs.is_none() {
+        if let Some(note) = run_worktree_setup(app, &s, &settings).await {
+            first.push_str(&note);
+            first.push('\n');
+        }
+    }
     if let Some(c) = &card {
         first.push_str(&board::card_prompt(c));
     }
@@ -725,7 +731,15 @@ pub async fn start_with(
         ));
     }
     if cards == Some(CardsMode::Create) {
-        first.push_str(crate::gateway::REVERSE_MODE_INSTRUCTION);
+        let mut ready: Vec<_> = p
+            .board
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.state == CardState::Ready && other_session_on(app, &p, &sid, &c.id).is_none())
+            .collect();
+        ready.sort_by(crate::board::board_order);
+        first.push_str(&crate::gateway::reverse_mode_instruction(&ready));
         first.push('\n');
         // For the fallback card when the agent creates none in its first turn.
         crate::gateway::builtins::remember_reverse_prompt(
@@ -762,6 +776,77 @@ pub async fn start_with(
         }
     }
     send(app, &s, &first, origin).await
+}
+
+/// `task_id` of the worktree setup's task events.
+pub const WORKTREE_SETUP_TASK: &str = "worktree-setup";
+
+/// Run the project's `worktree_setup` command in a new session's worktree (recorded as
+/// a task, kind `setup`). Returns the line for the agent's first prompt: what ran, and
+/// the output tail when it failed. `None` when no command is set.
+async fn run_worktree_setup(
+    app: &App,
+    s: &SessionEntry,
+    settings: &driver_proto::ProjectSettings,
+) -> Option<String> {
+    let command = settings.worktree_setup.as_deref().map(str::trim).filter(|c| !c.is_empty())?.to_string();
+    let p = &s.project;
+    let secs = settings
+        .worktree_setup_timeout_secs
+        .unwrap_or(driver_proto::project::DEFAULT_WORKTREE_SETUP_TIMEOUT_SECS)
+        .clamp(1, driver_audit::checks::MAX_TIMEOUT_SECS);
+    let dir = PathBuf::from(&s.snapshot().workspace.path);
+    app.record(
+        p,
+        Some(&s.id),
+        EventData::TaskStarted {
+            task_id: WORKTREE_SETUP_TASK.into(),
+            tool_use_id: None,
+            description: command.clone(),
+            kind: Some("setup".into()),
+            background: false,
+        },
+    );
+    let c = command.clone();
+    let r = blocking(move || {
+        Ok(driver_audit::checks::run_command(
+            "worktree setup",
+            &c,
+            &dir,
+            Duration::from_secs(secs as u64),
+            16 * 1024,
+        ))
+    })
+    .await
+    .ok()?;
+    let ok = r.status == driver_proto::audit::CheckStatus::Passed;
+    tracing::info!(session = %s.id, status = ?r.status, ms = r.duration_ms, "worktree setup: {command}");
+    app.record(
+        p,
+        Some(&s.id),
+        EventData::TaskFinished {
+            task_id: WORKTREE_SETUP_TASK.into(),
+            status: match r.status {
+                driver_proto::audit::CheckStatus::Passed => "completed",
+                driver_proto::audit::CheckStatus::TimedOut => "timed out",
+                _ => "failed",
+            }
+            .into(),
+            summary: (!r.message.is_empty()).then(|| r.message.clone()),
+        },
+    );
+    Some(if ok {
+        format!("Agentic Driver already ran the project's setup command `{command}` in this worktree.")
+    } else {
+        let why = match r.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None => r.message.clone(),
+        };
+        format!(
+            "The project's setup command `{command}` failed in this worktree ({why}). Output tail:\n{}",
+            r.message
+        )
+    })
 }
 
 fn fail(app: &App, s: &SessionEntry, error: &str) {
@@ -1130,9 +1215,9 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                 && rec.preset == Preset::Implementer
                 && rec.workspace.kind == WorkspaceKind::Worktree
             {
-                let (app, s) = (app.clone(), s.clone());
+                let (app, s, final_text) = (app.clone(), s.clone(), result.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = flow::on_turn_end(&app, &s).await {
+                    if let Err(e) = flow::on_turn_end(&app, &s, final_text.as_deref()).await {
                         tracing::warn!("session {}: queueing the changeset failed: {e}", s.id);
                         app.record(
                             &s.project,
@@ -1223,7 +1308,7 @@ fn on_exit(
         if rec.preset == Preset::Implementer && rec.workspace.kind == WorkspaceKind::Worktree {
             let (app, s) = (app.clone(), s.clone());
             tokio::spawn(async move {
-                if let Err(e) = flow::on_turn_end(&app, &s).await {
+                if let Err(e) = flow::on_turn_end(&app, &s, None).await {
                     tracing::warn!("session {}: queueing after exit failed: {e}", s.id);
                 }
             });
@@ -1499,7 +1584,7 @@ async fn finish_stop(app: &Arc<App>, s: &Arc<SessionEntry>, live: Option<Live>, 
     let implementer =
         rec.preset == Preset::Implementer && rec.workspace.kind == WorkspaceKind::Worktree;
     if implementer {
-        match flow::on_turn_end(app, s).await {
+        match flow::on_turn_end(app, s, None).await {
             Ok(Some(cs)) if !cs.state.is_final() => {
                 let _ = s.project.store.kv_delete(&kv_pending_prompt(&s.id));
                 s.transition(app, SessionState::Idle, Some(REASON.into()), |r| {

@@ -92,6 +92,11 @@ impl Render for ReviewQueueView {
         let resolving: Vec<bool> = list.iter().map(|c| store.is_resolving(c)).collect();
         let resolvable: Vec<bool> = list.iter().map(|c| store.can_resolve(c)).collect();
         let any_resolvable = resolvable.iter().any(|r| *r);
+        // Its session is mid-turn: it may still commit, so merging waits.
+        let working: Vec<bool> = list
+            .iter()
+            .map(|c| c.session_id.as_deref().and_then(|s| store.session(s)).is_some_and(|s| s.state.is_active()))
+            .collect();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let focused = self.focus.is_focused(window);
@@ -172,6 +177,8 @@ impl Render for ReviewQueueView {
                             .w(px(250.))
                             .gap_2()
                             .child(merge_pill(c.mergeable, resolving[i], cx))
+                            .when(working[i] && !resolving[i], |d| d.child(pill("working", cx.theme().info, cx)))
+                            .when(c.untested.is_some(), |d| d.child(pill("untested", cx.theme().warning, cx)))
                             // While its session resolves the conflicts, the pill says so.
                             .when(resolvable[i], |d| {
                                 let id = id.clone();

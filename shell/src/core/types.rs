@@ -149,6 +149,11 @@ pub struct ProjectSettings {
     /// Pair and Implementer sessions let Claude Code's classifier (auto mode) decide what would
     /// otherwise be asked; deny rules still apply and review is unchanged.
     pub permission_classifier: bool,
+    /// Shell command run in every new session worktree before the agent starts (installs,
+    /// generated files); `None`: nothing runs.
+    pub worktree_setup: Option<String>,
+    /// A changeset that newly conflicts after a merge goes back to its idle session on its own.
+    pub auto_resolve_conflicts: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +260,8 @@ pub struct Card {
     pub session_id: Option<SessionId>,
     /// The session that wrote this card (reverse mode, history import). Shown as a link.
     pub created_by_session: Option<SessionId>,
+    /// The earlier card this one follows up (an agent named it when creating the card).
+    pub follows: Option<CardId>,
 }
 
 /// Fields the user edits in the card editor.
@@ -540,6 +547,8 @@ pub struct Changeset {
     pub checks_running: bool,
     /// The revision `audit_checks` belong to (older than `revision`: a rerun is due).
     pub checks_revision: Option<u32>,
+    /// The agent's own sentence saying it did not test or verify the work.
+    pub untested: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

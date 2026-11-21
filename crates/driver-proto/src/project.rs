@@ -80,7 +80,24 @@ pub struct ProjectSettings {
     /// `session.start` can override it per session. Default `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub permission_classifier: bool,
+    /// Shell command run in every new session worktree before the agent starts, e.g.
+    /// `npm ci --prefer-offline` (`cmd.exe` on Windows, `bash` elsewhere). A failure
+    /// does not stop the session; the agent is told. `None`: nothing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_setup: Option<String>,
+    /// Timeout of [`Self::worktree_setup`] in seconds. `None`:
+    /// [`DEFAULT_WORKTREE_SETUP_TIMEOUT_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_setup_timeout_secs: Option<u32>,
+    /// When the base branch moves and an open changeset newly stops merging cleanly while
+    /// its session is idle, the core sends the session the "Resolve in session" request on
+    /// its own (`review.resolve_conflicts`). Off: only the inbox item. Default `true`.
+    #[serde(default = "default_true")]
+    pub auto_resolve_conflicts: bool,
 }
+
+/// Default of [`ProjectSettings::worktree_setup_timeout_secs`].
+pub const DEFAULT_WORKTREE_SETUP_TIMEOUT_SECS: u32 = 600;
 
 fn is_default_audit(a: &AuditSettings) -> bool {
     *a == AuditSettings::default()
@@ -116,6 +133,9 @@ impl Default for ProjectSettings {
             max_tool_result_tokens: None,
             audit: AuditSettings::default(),
             permission_classifier: false,
+            worktree_setup: None,
+            worktree_setup_timeout_secs: None,
+            auto_resolve_conflicts: true,
         }
     }
 }

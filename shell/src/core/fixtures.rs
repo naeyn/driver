@@ -47,6 +47,8 @@ pub fn project(root: &Path) -> ProjectInfo {
             max_tool_result_tokens: None,
             audit: AuditSettings::default(),
             permission_classifier: false,
+            worktree_setup: None,
+            auto_resolve_conflicts: true,
         },
         has_commits: true,
     }
@@ -63,6 +65,7 @@ fn card(id: &str, title: &str, column: Column, rank: i64, agent: bool, session: 
         agent_authored: agent,
         session_id: session.map(Into::into),
         created_by_session: None,
+        follows: None,
     }
 }
 
@@ -180,6 +183,7 @@ pub fn changesets() -> Vec<Changeset> {
             changes_requested: false,
             audit_checks: Some(super::fixtures_audit::check_results("cs-4")),
             checks_running: false,
+            untested: None,
             checks_revision: None,
         },
         Changeset {
@@ -200,6 +204,7 @@ pub fn changesets() -> Vec<Changeset> {
             changes_requested: false,
             audit_checks: None,
             checks_running: false,
+            untested: None,
             checks_revision: None,
         },
         Changeset {
@@ -223,6 +228,7 @@ pub fn changesets() -> Vec<Changeset> {
             changes_requested: false,
             audit_checks: Some(super::fixtures_audit::check_results("cs-6")),
             checks_running: false,
+            untested: None,
             checks_revision: None,
         },
     ]

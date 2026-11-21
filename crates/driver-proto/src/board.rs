@@ -76,4 +76,8 @@ pub struct Card {
     /// `card.list` returns cards in board order; group by `state` keeping it.
     #[serde(default)]
     pub order: Option<i64>,
+    /// The earlier card this one follows up (a fix, or the rest of its work), set by
+    /// `board.create { follows }` (header key `follows`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<CardId>,
 }

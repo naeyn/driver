@@ -78,8 +78,32 @@ pub const SERVER_INSTRUCTIONS: &str = "instructions";
 
 /// Added to the first prompt of a reverse-mode session (`cards: "create"`). Kept tiny:
 /// it is the only standing text reverse mode costs; the details come in the result of
-/// `board.create`.
-pub const REVERSE_MODE_INSTRUCTION: &str = "Before you start, record the work as cards: call the `driver` tool with verb \"call\", tool \"board.create\" and arguments {title, description, acceptance}, once per distinct unit of work. Your first card becomes this session's card; add this_session: true to every further card you will also do in this session, so the board shows it with yours. Then work on them.";
+/// `board.create`. See [`reverse_mode_instruction`] for the cards it lists.
+pub const REVERSE_MODE_INSTRUCTION: &str = "Before you start, record the work as cards: call the `mcp__driver__driver` tool with verb \"call\", tool \"board.create\" and arguments {title, description, acceptance}, once per distinct unit of work. Your first card becomes this session's card; add this_session: true to every further card you will also do in this session, so the board shows it with yours. The board moves your cards itself (review when your turn ends, done when the user merges): never try to set their state. Then work on them.";
+
+/// Most ready cards [`reverse_mode_instruction`] lists.
+pub const REVERSE_MODE_MAX_LISTED: usize = 12;
+
+/// [`REVERSE_MODE_INSTRUCTION`] plus the cards waiting in ready (board order, at most
+/// [`REVERSE_MODE_MAX_LISTED`]), so a request that is already on the board takes its
+/// card instead of creating a duplicate.
+pub fn reverse_mode_instruction(ready: &[driver_proto::board::Card]) -> String {
+    let mut s = REVERSE_MODE_INSTRUCTION.to_string();
+    if ready.is_empty() {
+        return s;
+    }
+    s.push_str("\nThese cards are already waiting in ready. If the request is one of them, call board.focus with its card_id instead of creating a card (board.include for each further one):");
+    for c in ready.iter().take(REVERSE_MODE_MAX_LISTED) {
+        s.push_str(&format!("\n- {}: {}", c.id, c.title));
+    }
+    if ready.len() > REVERSE_MODE_MAX_LISTED {
+        s.push_str(&format!(
+            "\n- … {} more (board.list state ready)",
+            ready.len() - REVERSE_MODE_MAX_LISTED
+        ));
+    }
+    s
+}
 
 /// Estimated tokens of a text: about four characters per token. An estimate, and
 /// labelled as one wherever it is shown.

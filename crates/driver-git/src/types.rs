@@ -220,6 +220,18 @@ impl MergeOptions {
     }
 }
 
+/// Result of [`crate::Repo::stash_restore`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StashRestore {
+    /// Applied cleanly and dropped.
+    Restored,
+    /// Applied with conflicts in these paths (markers in the files); the stash is kept.
+    Conflicts { paths: Vec<String> },
+    /// Not applied (e.g. an untracked file is in the way); the stash is kept.
+    Failed { message: String },
+}
+
 /// Result of a successful merge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {

@@ -428,6 +428,7 @@ impl Inner {
                 agent_authored: false,
                 session_id: None,
                 created_by_session: Some(session.to_string()),
+                follows: None,
             };
             st.cards.push(card.clone());
             card
@@ -453,6 +454,7 @@ impl Inner {
                 agent_authored: true,
                 session_id: focus.then(|| session.to_string()),
                 created_by_session: Some(session.to_string()),
+                follows: None,
             };
             st.cards.push(card.clone());
             card
@@ -1215,6 +1217,7 @@ impl CoreClient for MockCore {
                 agent_authored: false,
                 session_id: None,
                 created_by_session: None,
+                follows: None,
             };
             st.cards.push(card.clone());
             card
@@ -1750,7 +1753,7 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>) -> CoreResult<()> {
+    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>, _stash_overlap: bool) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(cs) = inner.state.lock().changesets.iter().find(|c| c.id == changeset).cloned() else {
             return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));
@@ -2033,6 +2036,7 @@ impl CoreClient for MockCore {
                     changes_requested: false,
                     audit_checks: None,
                     checks_running: false,
+                    untested: None,
                     checks_revision: None,
                 };
                 {
@@ -3064,7 +3068,7 @@ mod tests {
     fn merge_blocked_when_needs_update() {
         let core = core();
         open(&core);
-        let refused = smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None)).unwrap_err();
+        let refused = smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None, false)).unwrap_err();
         let refusal = refused.downcast_ref::<CoreError>().and_then(|e| e.refusal.clone()).unwrap();
         assert_eq!(refusal.kind, "conflicts");
         assert_eq!(refusal.paths.len(), 2);
@@ -3079,7 +3083,7 @@ mod tests {
         }
         // Nothing left to resolve.
         assert!(smol::block_on(core.resolve_conflicts("cs-5".into(), None)).is_err());
-        smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None)).unwrap();
+        smol::block_on(core.approve_and_merge("cs-5".into(), MergeStyle::Squash, None, false)).unwrap();
         let st = core.inner.state.lock();
         assert!(!st.changesets.iter().any(|c| c.id == "cs-5"));
         assert_eq!(st.cards.iter().find(|c| c.id == "c-105").unwrap().column, Column::Done);

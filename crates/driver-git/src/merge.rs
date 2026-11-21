@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::repo::{RefOp, Repo};
 use crate::types::{
     AheadBehind, Identity, MergeCheck, MergeCheckOutcome, MergeOptions, MergeOutcome, MergeStyle,
-    Oid, WorktreeInfo,
+    Oid, StashRestore, WorktreeInfo,
 };
 use crate::util::{self, lossy, path_key, split_nul};
 use crate::worktree::parse_left_right;
@@ -605,6 +605,76 @@ impl Repo {
                 .stdin(input)
                 .output();
         }
+    }
+
+    /// Stash the uncommitted changes (tracked, untracked and ignored) of `paths` in the
+    /// worktree `wt`, e.g. the user's edits a merge would overwrite
+    /// ([`Error::DirtyOverlap`]). Returns the stash commit; `None` when there was
+    /// nothing to stash.
+    pub fn stash_paths(&self, wt: &Path, paths: &[String], message: &str) -> Result<Option<Oid>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let before = self.stash_top(wt)?;
+        let mut cmd = self
+            .git_in(wt)
+            .args(["stash", "push", "--all", "-m", message, "--"]);
+        for p in paths {
+            cmd = cmd.arg(p);
+        }
+        cmd.run()?;
+        let after = self.stash_top(wt)?;
+        Ok(after.filter(|a| Some(a) != before.as_ref()))
+    }
+
+    /// Apply a stash made by [`Repo::stash_paths`] back onto `wt` and drop it. On
+    /// conflicts the stash is kept and git's conflict markers stay in the files; on any
+    /// other failure the stash is kept too.
+    pub fn stash_restore(&self, wt: &Path, stash: &Oid) -> Result<StashRestore> {
+        let out = self
+            .git_in(wt)
+            .args(["stash", "apply"])
+            .arg(stash.as_str())
+            .output()?;
+        if !out.success() {
+            let unmerged = self
+                .git_in(wt)
+                .args(["diff", "--name-only", "-z", "--diff-filter=U"])
+                .output()?;
+            let paths: Vec<String> = split_nul(&unmerged.stdout).into_iter().map(lossy).collect();
+            return Ok(if paths.is_empty() {
+                StashRestore::Failed {
+                    message: out.stderr_string(),
+                }
+            } else {
+                StashRestore::Conflicts { paths }
+            });
+        }
+        // Drop exactly this entry; leave the stash alone if it moved.
+        let list = self
+            .git_in(wt)
+            .args(["stash", "list", "--format=%H"])
+            .stdout()?;
+        if let Some(i) = list.lines().position(|l| l.trim() == stash.as_str()) {
+            self.git_in(wt)
+                .args(["stash", "drop", "-q"])
+                .arg(format!("stash@{{{i}}}"))
+                .run()?;
+        }
+        Ok(StashRestore::Restored)
+    }
+
+    /// The newest stash entry, if any.
+    fn stash_top(&self, wt: &Path) -> Result<Option<Oid>> {
+        let out = self
+            .git_in(wt)
+            .args(["rev-parse", "-q", "--verify", "refs/stash"])
+            .output()?;
+        Ok(if out.success() {
+            Oid::parse(&out.stdout_trimmed())
+        } else {
+            None
+        })
     }
 }
 

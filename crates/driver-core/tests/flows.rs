@@ -260,6 +260,8 @@ async fn parallel_sessions_cap_and_update_after_merge() {
     let pid = s(&project["id"]).to_string();
     let mut settings = project["settings"].clone();
     settings["session_cap"] = json!(2);
+    // The update request is asked for by hand here.
+    settings["auto_resolve_conflicts"] = json!(false);
     let updated = core
         .call(
             "project.update_settings",
@@ -1546,7 +1548,13 @@ async fn resolve_conflicts_in_session() {
     git(&f.repo, &["config", "user.name", "Test User"]);
     git(&f.repo, &["config", "user.email", "user@example.test"]);
     let core = start_core(&f).await;
-    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let project = core.open_project(&f).await;
+    let pid = s(&project["id"]).to_string();
+    // "Resolve in session" by hand here; `auto_resolve_after_merge` covers the automatic one.
+    let mut settings = project["settings"].clone();
+    settings["auto_resolve_conflicts"] = json!(false);
+    core.call("project.update_settings", json!({"project_id": pid, "settings": settings}))
+        .await;
     let ca = s(&core.card(&pid, "Card A").await["id"]).to_string();
     let cb = s(&core.card(&pid, "Card B").await["id"]).to_string();
     let a = s(&core
@@ -1644,5 +1652,154 @@ async fn resolve_conflicts_in_session() {
     assert_eq!(f.show_main("shared.txt").as_deref(), Some("from A and B"));
     assert_eq!(core.card_get(&pid, &cb).await["state"], "done");
     assert!(f.driver_branches().is_empty());
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// `worktree_setup` runs in a new worktree before the agent starts; the agent is told,
+/// and a failing command does not stop the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_setup_runs_before_the_agent() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let project = core.open_project(&f).await;
+    let pid = s(&project["id"]).to_string();
+    let mut settings = project["settings"].clone();
+    settings["worktree_setup"] = json!("echo ready> setup-ran.txt");
+    core.call(
+        "project.update_settings",
+        json!({"project_id": pid, "settings": settings.clone()}),
+    )
+    .await;
+
+    let sess = core
+        .call(
+            "session.start",
+            json!({"project_id": pid, "backend": "fake", "preset": "implementer", "prompt": "hi"}),
+        )
+        .await;
+    let sid = s(&sess["id"]).to_string();
+    core.wait_state(&sid, &["idle"]).await;
+    let wt = PathBuf::from(s(&core.session(&sid).await["workspace"]["path"]));
+    assert!(exists(&wt.join("setup-ran.txt")), "the command ran in the worktree");
+    let first = core.events_of(&sid, "user_message").await;
+    assert!(
+        s(&first[0]["text"]).contains("already ran the project's setup command `echo ready> setup-ran.txt`"),
+        "{}",
+        first[0]
+    );
+    let done = core.events_of(&sid, "task_finished").await;
+    assert_eq!(done[0]["status"], "completed", "{done:?}");
+
+    settings["worktree_setup"] = json!("exit 7");
+    core.call(
+        "project.update_settings",
+        json!({"project_id": pid, "settings": settings}),
+    )
+    .await;
+    let sess = core
+        .call(
+            "session.start",
+            json!({"project_id": pid, "backend": "fake", "preset": "implementer", "prompt": "hi"}),
+        )
+        .await;
+    let sid = s(&sess["id"]).to_string();
+    core.wait_state(&sid, &["idle"]).await;
+    let first = core.events_of(&sid, "user_message").await;
+    assert!(s(&first[0]["text"]).contains("failed in this worktree (exit code 7)"), "{}", first[0]);
+}
+
+/// `review.approve` with `stash_overlap`: the user's uncommitted edits to a file the
+/// merge changes are stashed, the merge goes through, and the edits come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_stashes_and_restores_overlapping_edits() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let cid = s(&core.card(&pid, "Edit readme").await["id"]).to_string();
+    let sess = core.start(&pid, Some(&cid), "@write notes.txt from agent").await;
+    let sid = s(&sess["id"]).to_string();
+    let cs = core
+        .wait_changeset(&pid, &sid, "queued", |c| c["state"] == "queued")
+        .await;
+    core.wait_state(&sid, &["idle"]).await;
+
+    // The user has an untracked notes.txt of their own in the checkout.
+    std::fs::write(f.repo.join("notes.txt"), "mine\n").unwrap();
+    let e = core
+        .call_err("review.approve", json!({"changeset_id": cs["id"]}))
+        .await;
+    assert_eq!(e.code, 1034, "dirty_overlap: {e:?}");
+
+    let merged = core
+        .call("review.approve", json!({"changeset_id": cs["id"], "stash_overlap": true}))
+        .await;
+    assert_eq!(merged["state"], "merged");
+    assert_eq!(f.show_main("notes.txt").as_deref(), Some("from agent"));
+    // Restoring the untracked file is refused by git (the merge added it): it stays in
+    // the stash and the inbox says so.
+    let inbox = core.call("inbox.list", json!({"project_id": pid})).await;
+    assert!(
+        inbox.to_string().contains("were not restored"),
+        "{inbox}"
+    );
+}
+
+/// A merge that leaves another changeset conflicting sends it back to its idle session
+/// on its own (`auto_resolve_conflicts`, on by default).
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_resolve_after_merge() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let project = core.open_project(&f).await;
+    let pid = s(&project["id"]).to_string();
+    assert_eq!(project["settings"]["auto_resolve_conflicts"], true);
+    let ca = s(&core.card(&pid, "Card A").await["id"]).to_string();
+    let cb = s(&core.card(&pid, "Card B").await["id"]).to_string();
+    let a = s(&core.start(&pid, Some(&ca), "@write shared.txt from A").await["id"]).to_string();
+    let b = s(&core.start(&pid, Some(&cb), "@write shared.txt from B").await["id"]).to_string();
+    let csa = core.wait_changeset(&pid, &a, "queued", |c| c["state"] == "queued").await;
+    core.wait_changeset(&pid, &b, "queued", |c| c["state"] == "queued").await;
+    core.wait_state(&a, &["idle"]).await;
+    core.wait_state(&b, &["idle"]).await;
+
+    core.call("review.approve", json!({"changeset_id": csa["id"]})).await;
+    let sent = wait_until!("resolve request sent", {
+        let msgs = core.events_of(&b, "user_message").await;
+        msgs.into_iter().rev().find(|m| m["origin"] == "update_request")
+    });
+    let text = s(&sent["text"]);
+    assert!(text.contains("`main` has moved on"), "{text}");
+    assert!(text.contains("- `shared.txt`"), "{text}");
+    assert!(!text.contains("Note from the user"), "{text}");
+    wait_until!("inbox item resolved", {
+        (!core.inbox(&pid).await.iter().any(|i| i["kind"] == "needs_update")).then_some(())
+    });
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// A turn whose last message says the agent did not test marks the changeset
+/// `untested` with its sentence; a later turn that says nothing of the kind clears it.
+#[tokio::test(flavor = "multi_thread")]
+async fn untested_marker_follows_the_last_message() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let cid = s(&core.card(&pid, "Add notes").await["id"]).to_string();
+    let sess = core
+        .start(&pid, Some(&cid), "@write notes.txt one\nI couldn't run the tests here.")
+        .await;
+    let sid = s(&sess["id"]).to_string();
+    let cs = core
+        .wait_changeset(&pid, &sid, "marked untested", |c| c["untested"].is_string())
+        .await;
+    assert!(s(&cs["untested"]).contains("couldn't run the tests"), "{cs}");
+    core.wait_state(&sid, &["idle"]).await;
+
+    core.call("session.send", json!({"session_id": sid, "text": "@write notes.txt two\nAll tests pass."}))
+        .await;
+    let cs = core
+        .wait_changeset(&pid, &sid, "untested cleared", |c| c["revision"] == 2 && c["untested"].is_null())
+        .await;
+    assert_eq!(cs["state"], "queued");
     assert_eq!(core.shutdown().await, 0);
 }

@@ -31,6 +31,9 @@ Effort and quick chat added `Effort`, `SessionStartParams.effort`, `Session.effo
 `BackendCapabilities.effort_selection`, the methods `session.set_options` and
 `quick.get` / `quick.send` / `quick.new` / `quick.list` / `quick.open`, and the enum
 variant `ToolScope::Quick`.
+The session-flow improvements added `ProjectSettings.worktree_setup`,
+`ProjectSettings.worktree_setup_timeout_secs`, `ProjectSettings.auto_resolve_conflicts`,
+`ReviewApproveParams.stash_overlap`, `Changeset.untested` and `Card.follows`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -265,7 +268,7 @@ fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
 | `project.init_git` | `{path}` → `Project` | `git init`, then open. |
 | `project.list` | `{}` → `{projects}` | Known projects with an `open` flag. |
 | `project.get` | `{project_id}` → `Project` | |
-| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). `permission_classifier` (default `false`, omitted while `false`) lets Claude Code's classifier decide what would otherwise be asked in Pair and Implementer work sessions (see "Classifier option" under Permissions); it applies to sessions started (or resumed) afterwards. `default_effort` (optional, omitted while unset) is the reasoning effort for sessions and quick chats that do not choose one; unset passes no `--effort`, so the backend decides. |
+| `project.update_settings` | `{project_id, settings}` → `Project` | Rewrites `.driver/project.toml` and applies `commit_rule` (`commit`: `.driver/` is meant to be committed by the user; or `exclude_locally`: added to `.git/info/exclude`, never to `.gitignore`). A changed `default_preset` also becomes `agreement.preset`, the base of `agreement.compile` previews, and is announced with `agreement.updated`. `inherit_user_mcp` (default `true`) lets Claude Code sessions load the user's own MCP servers (their global and project config) next to the driver's; `false` passes `--strict-mcp-config`, so only the driver's server starts (faster start, less context). Applies to sessions started (or resumed) afterwards. `max_tool_result_tokens` (optional, default 10000, `0` = never) is the largest gateway tool result, in estimated tokens, handed to the agent as is; larger results are spilled to a file (see Gateway below). `permission_classifier` (default `false`, omitted while `false`) lets Claude Code's classifier decide what would otherwise be asked in Pair and Implementer work sessions (see "Classifier option" under Permissions); it applies to sessions started (or resumed) afterwards. `default_effort` (optional, omitted while unset) is the reasoning effort for sessions and quick chats that do not choose one; unset passes no `--effort`, so the backend decides. `worktree_setup` (optional) is a shell command run in every new Implementer worktree before the agent's first message (`cmd.exe` on Windows, `bash` elsewhere), for what a fresh checkout lacks (dependencies, generated files); it is recorded as a task (`task_started {task_id: "worktree-setup", kind: "setup"}`, then `task_finished` with `status` `completed`, `failed` or `timed out`), and a failure does not stop the session: the agent's first message says what ran and ends with the output tail. `worktree_setup_timeout_secs` (optional, default 600) bounds it. `auto_resolve_conflicts` (default `true`): see §5. |
 | `project.close` | `{project_id}` → `{}` | Stops the project's sessions. State stays on disk. |
 | **`project.snapshot`** | `{project_id?` *or* `path?, include_final?}` → `ProjectSnapshotResult` | `{project, cards, sessions, queue, inbox, permissions, questions, last_seq}`. Pass exactly one of `project_id` / `path`, else -32602. With `path` the project is opened first, with the same errors as `project.open`. `include_final` also returns finished/failed sessions and merged/discarded changesets. Cards are in board order. `inbox` holds open items only, `permissions` pending requests only, `questions` pending questions only (missing from an older core: treat as empty). |
 
@@ -320,7 +323,10 @@ notifications. What an agent may do:
 
 - `board.create` makes a card with `author: agent`, in `ready` (default) or
   `backlog`; any other state is refused. Every card a session creates lists that
-  session in `Card.sessions`.
+  session in `Card.sessions` (first, so `sessions[0]` is its creator). `follows`
+  names an earlier card the new one follows up (a fix, or the rest of its work):
+  it must exist, and is stored as `Card.follows` (header key `follows`).
+- Tools that take `card_id` also accept `id`.
 - `board.update` and `board.move` work only on `author: agent` cards that are not
   `done`. `board.move` goes to `ready` or `backlog` only, and refuses a card in
   `review`, the session's own card and a card another session works on.
@@ -408,8 +414,11 @@ starts without a card and creates its own.
 - `cards` with `card_id` or `review_changeset`, or without `prompt`, fails with
   -32602.
 - The core appends one short instruction to the first message (before the prompt):
-  record the work as cards with the `driver` tool (`board.create`, one card per
-  distinct unit of work), then work on the first one.
+  record the work as cards with the `driver` tool (`mcp__driver__driver`,
+  `board.create`, one card per distinct unit of work), then work on the first one;
+  the core moves the cards on the board itself. When cards wait in `ready`, it lists
+  them (up to 12, with id and title) and says to `board.focus` the one the request
+  matches instead of creating a duplicate.
 - The first card the session creates becomes its card: `Session.card_id` and
   `title` change (`session.updated`), and the card goes to `in_progress` (Reviewer:
   `ready`). From there the usual transitions apply (`review` when the changeset is
@@ -531,7 +540,7 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
 | `board.list {state?, query?}`, `board.get {card_id}` | all | all | read |
-| `board.create {title, description?, acceptance?, state?, this_session?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work |
+| `board.create {title, description?, acceptance?, state?, this_session?, follows?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up |
 | `board.update {card_id, title?, description?, acceptance?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
 | `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
@@ -842,7 +851,7 @@ or grown ones.
 | `review.comment` | `{changeset_id, comments: [{path, hunk?, line?, old_side?, body}], summary?}` → `Changeset` | State `changes_requested`. The comments go to the same session as its next message (`origin: review_comments`): each one cites `path:line` and quotes that line (`- src/a.rs:12` then `  > the line`, then the comment indented), with `(old version, removed by you)` for `old_side` lines; a `hunk` without `line` cites the hunk's first changed line; neither cites the whole file. When that turn ends, the changeset is re-queued with `revision + 1`. Fails with 1020 if the session is busy or taken over. |
 | `review.edit` | `{changeset_id, path, content, message?}` → `Changeset` | Whole-file replacement, committed in the worktree as the **user's** commit (the user's git identity). Bumps `revision`. Fails with 1020 if the session is busy. |
 | **`review.edit_lines`** | `{changeset_id, path, start_line, end_line, expected_old_lines, new_lines, message?}` → `Changeset` | Line range on the **new side** (`new_line` numbers of `review.diff`), 1-based, `end_line` inclusive. `end_line = start_line - 1` inserts before `start_line`; `start_line = count + 1` appends. `expected_old_lines.len()` must equal `end_line - start_line + 1` (else -32602). If the file no longer has those lines, it fails with **`StaleEdit` 1041** and changes nothing. Line endings and the final newline are kept. Committed as the user. Bumps `revision`. Maps onto driver-git `FileEdit::ReplaceLines { expected_old_lines: Some(..) }`. |
-| `review.approve` | `{changeset_id, merge_style?, message?}` → `Changeset` | Merges into the base branch in the user's checkout (squash by default; an empty or missing `message` means the queue entry's `merge_message`). Uncommitted work left in the worktree is committed first (`<card title> (agent work, session <short id>)`, or as the user while taken over). Then removes the worktree and branch, sets the session `finished` and the card `done`, and re-tests the rest of the queue (§5). Refuses with 1020 if the session is busy, with 1030 / 1032–1038 for git refusals (§7), and with 1033 on conflicts. |
+| `review.approve` | `{changeset_id, merge_style?, message?, stash_overlap?}` → `Changeset` | Merges into the base branch in the user's checkout (squash by default; an empty or missing `message` means the queue entry's `merge_message`). Uncommitted work left in the worktree is committed first (`<card title> (agent work, session <short id>)`, or as the user while taken over). Then removes the worktree and branch, sets the session `finished` and the card `done`, and re-tests the rest of the queue (§5). Refuses with 1020 if the session is busy, with 1030 / 1032–1038 for git refusals (§7), and with 1033 on conflicts. With `stash_overlap: true`, the user's uncommitted edits that would refuse it with `DirtyOverlap` 1034 are stashed (only those paths), the merge runs, and the stash is popped; a failed merge restores them before the error. If popping fails (the merge changed the same lines, or added a file the user had untracked), the stash is kept and a `notice` inbox item says so and how to get the edits back. |
 | `review.discard` | `{changeset_id, reason?}` → `Changeset` | Keeps the commits under `refs/driver/discarded/<session>/<ts>` for 7 days (`discarded_ref`, `expires`). Removes the worktree and branch, sets the session `finished` and the card `ready`. |
 | `review.request_update` | `{changeset_id, note?}` → `Session` | Resumes the changeset's session and asks it to rebase onto the moved base branch (`origin: update_request`). The resulting turn re-queues the changeset with a new revision. |
 | **`review.resolve_conflicts`** | `{changeset_id, note?}` → `Session` | User-only (like every non-`bridge.*` method; no gateway tool reaches it). For a changeset that no longer merges cleanly ("Resolve in session"). Re-tests it against `base_branch` first (`changeset.updated` when `mergeable`, `needs_update` or `conflicts` changed). If it merges cleanly now, the `needs_update` inbox item is resolved and the call fails with 1020 ("nothing to resolve"). Otherwise it resumes the session the way `session.resume` with a message does (the same refusals: `taken_over`, `finished`, stopping, not logged in; a session whose process is not running is started again with `--resume`) and sends a prepared message (`origin: update_request`): the base branch, the conflicting files (`conflicts`), and the steps — `git merge <base>` in its worktree, resolve every conflict keeping the intent of both sides, commit the merge, run the project's checks or tests if any, end the turn. `note` is appended as "Note from the user". The `needs_update` inbox item is resolved and the card moves to `in_progress`. The turn's end re-queues the changeset with a new revision (`needs_update: false` when the merge resolved it). 1020 also when the changeset has no session (a leftover branch), is merged or discarded, or its session is busy. The `needs_update` inbox item's `resume` action calls this. |
@@ -873,7 +882,8 @@ Event `data.type` values:
 - **Project**: `id` (stable, derived from the repo root), `name`, `root`,
   `data_dir`, `settings` (`default_backend`, `default_preset`, `default_model`,
   `merge_style`, `session_cap`, `commit_rule`, `inherit_user_mcp`,
-  `max_tool_result_tokens?`, `audit`, `permission_classifier?`, `default_effort?`),
+  `max_tool_result_tokens?`, `audit`, `permission_classifier?`, `default_effort?`,
+  `worktree_setup?`, `worktree_setup_timeout_secs?`, `auto_resolve_conflicts`),
   `current_branch`,
   `has_commits`, `open`.
   - `settings.audit` (`[audit]` in `project.toml`; every field has a default):
@@ -920,7 +930,10 @@ Event `data.type` values:
   with `base_branch` at the last merge test; omitted when none), **`revision`**, `reviews`,
   `merged_commit`, `discarded_ref`, `expires`, `audit_checks` (`[CheckResult]` of
   the project checks, omitted until they ran), `checks_revision` (the revision they
-  ran on; older than `revision` means stale), `checks_running`.
+  ran on; older than `revision` means stale), `checks_running`, `untested` (the
+  sentence of the agent's last message saying it did not test or verify the work, e.g.
+  "I couldn't run the tests here"; set from each completed turn, omitted when the
+  message said nothing of the kind).
 - **QuestionRequest**: `id`, `project_id`, `session_id`, `card_id?`, `kind`
   (`ask|plan`), `tool_name`, `tool_use_id?`, `input` (as the backend sent it),
   `questions` (`[{question, header?, options: [{label, description?}],
@@ -979,7 +992,10 @@ After a merge the core re-tests every other open changeset with the same base:
   `resume`/`dismiss`).
 - `review.approve` on such a changeset fails with `MergeConflicts` 1033
   (`data.paths`).
-- The client offers `review.resolve_conflicts` ("Resolve in session").
+- The client offers `review.resolve_conflicts` ("Resolve in session"). With
+  `settings.auto_resolve_conflicts` (default `true`) the core sends that request
+  itself when the changeset newly conflicts and its session is idle; a busy or
+  finished session only gets the inbox item.
 
 Line edits carry their own staleness check (`expected_old_lines`). A client that
 edits from a diff of an older revision gets `StaleEdit` 1041, refetches

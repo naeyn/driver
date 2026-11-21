@@ -102,6 +102,7 @@ fn card_json(c: &Card) -> Value {
         "acceptance": c.acceptance,
         "sessions": c.sessions,
         "file": c.file,
+        "follows": c.follows,
     })
 }
 
@@ -142,14 +143,15 @@ fn defs() -> Vec<ToolDef> {
         .read_only(),
         ToolDef::new(
             "board.create",
-            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.",
+            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.\nWhen the card follows up an earlier card (a fix for it, or the rest of its work), set follows to that card's id.",
             schema(
                 json!({
                     "title": {"type": "string"},
                     "description": {"type": "string"},
                     "acceptance": {"type": "string", "description": "Acceptance notes: how to tell the work is done."},
                     "state": state_agent,
-                    "this_session": {"type": "boolean", "description": "You will work on this card in this session too (default false)."}
+                    "this_session": {"type": "boolean", "description": "You will work on this card in this session too (default false)."},
+                    "follows": {"type": "string", "description": "Id of the earlier card this one follows up."}
                 }),
                 &["title"],
             ),
@@ -321,6 +323,7 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct CardArg {
+    #[serde(alias = "id")]
     card_id: CardId,
 }
 
@@ -340,6 +343,9 @@ struct CreateArgs {
     /// The session works on this card too ([`take`]).
     #[serde(default)]
     this_session: bool,
+    /// The earlier card this one follows up.
+    #[serde(default)]
+    follows: Option<CardId>,
 }
 
 /// Target column of an agent move or extra card: ready or backlog only.
@@ -373,6 +379,12 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     }
     let extra_state = agent_column(a.state)?;
     let (app, p, s) = (&cx.app, &cx.project, &cx.session);
+    if let Some(f) = &a.follows {
+        // Refused before the card exists, so a refusal leaves nothing behind.
+        p.board
+            .get(f)
+            .map_err(|_| CoreError::invalid_params(format!("follows: there is no card {f}")))?;
+    }
     let _g = ADOPT.lock().unwrap();
     let rec = s.snapshot();
     let adopt = rec.cards == Some(CardsMode::Create)
@@ -397,8 +409,16 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             Some(state),
             Author::Agent,
         )?;
-        // Linked to the session that created it.
-        p.board.add_session(&c.id, &s.id).unwrap_or(c)
+        // Linked to the session that created it (and to the card it follows up).
+        let id = c.id.clone();
+        p.board
+            .update(&id, |c| {
+                if !c.sessions.contains(&s.id) {
+                    c.sessions.push(s.id.clone());
+                }
+                c.follows = a.follows.clone();
+            })
+            .unwrap_or(c)
     };
     app.record(
         p,
@@ -415,6 +435,9 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
         card.title,
         card.state.as_str()
     );
+    if let Some(f) = &card.follows {
+        msg.push_str(&format!(" It follows up {f}."));
+    }
     if adopt {
         let (id, title) = (card.id.clone(), card.title.clone());
         s.update(app, |r| {
@@ -471,6 +494,7 @@ fn agent_card(p: &ProjectCtx, id: &CardId) -> CoreResult<Card> {
 
 #[derive(Deserialize)]
 struct UpdateArgs {
+    #[serde(alias = "id")]
     card_id: CardId,
     #[serde(default)]
     title: Option<String>,
@@ -517,6 +541,7 @@ fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct MoveArgs {
+    #[serde(alias = "id")]
     card_id: CardId,
     state: CardState,
     #[serde(default)]

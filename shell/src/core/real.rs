@@ -1352,13 +1352,14 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>) -> CoreResult<()> {
+    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>, stash_overlap: bool) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
             let params = m::ReviewApproveParams {
                 changeset_id: changeset.into(),
                 merge_style: Some(cv::merge_style_to_proto(style)),
                 message: message.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+                stash_overlap,
             };
             let c = inner.call::<m::ReviewApprove>(params).await?;
             inner.upsert_changeset(&c);

@@ -227,7 +227,13 @@ fn not_busy(s: &Option<Arc<SessionEntry>>) -> CoreResult<()> {
 
 /// An implementer's turn ended (or it was stopped): capture its work and create or
 /// update its changeset. Returns the changeset, `None` when there is no work.
-pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Option<Changeset>> {
+/// `final_text` is the turn's last message (`None` when the session was stopped or
+/// recovered): it decides [`Changeset::untested`].
+pub async fn on_turn_end(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    final_text: Option<&str>,
+) -> CoreResult<Option<Changeset>> {
     let p = s.project.clone();
     // Reverse mode: never queue a cardless changeset.
     crate::gateway::builtins::ensure_card(app, s);
@@ -265,7 +271,16 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
             let changed = cs.head_commit != bd.head;
             let requeue = cs.state == ChangesetState::ChangesRequested;
             let merge_changed = cs.mergeable != mc.mergeable;
+            let untested = match final_text {
+                Some(t) => untested_note(t),
+                None => cs.untested.clone(),
+            };
+            let untested_changed = untested != cs.untested;
+            cs.untested = untested;
             if !changed && !requeue && !merge_changed {
+                if untested_changed {
+                    save(app, &p, &mut cs)?;
+                }
                 return Ok(Some(cs));
             }
             if changed || requeue {
@@ -317,6 +332,7 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
                 audit_checks: None,
                 checks_revision: None,
                 checks_running: false,
+                untested: final_text.and_then(untested_note),
                 created: now.clone(),
                 updated: now,
             };
@@ -333,6 +349,84 @@ pub async fn on_turn_end(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Op
     // Project checks (`.driver/checks`) run on each new revision, in the background.
     crate::audit::schedule_checks(app, &p, &cs.id);
     Ok(Some(cs))
+}
+
+/// The sentence of an agent's message that says it did not test or verify its work, if
+/// any: a negation ("didn't", "couldn't", "without", ...) followed by "test" or
+/// "verify", or by "run"/"execute" and then "tests"/"checks"; also "untested" and
+/// "unverified". Changing tests ("I didn't change the tests") does not count.
+pub fn untested_note(text: &str) -> Option<String> {
+    const NEG: &[&str] = &[
+        "didn't", "haven't", "hasn't", "couldn't", "can't", "without", "not", "never",
+        "weren't", "wasn't", "won't",
+    ];
+    const FILLER: &[&str] = &[
+        "yet", "actually", "fully", "manually", "really", "been", "be", "the", "any", "it",
+        "this", "that", "them", "to", "get", "got", "a", "chance", "able", "locally", "here",
+        "properly", "end", "end-to-end", "myself",
+    ];
+    const RUN: &[&str] = &["run", "ran", "execute", "executed", "try", "tried", "build", "built"];
+    let is_test = |w: &str| w.starts_with("test") || w.starts_with("verif");
+    let lower = text.replace('\u{2019}', "'").to_lowercase();
+    let normalized = [
+        ("did not", "didn't"),
+        ("have not", "haven't"),
+        ("has not", "hasn't"),
+        ("could not", "couldn't"),
+        ("cannot", "can't"),
+        ("was not able to", "couldn't"),
+        ("wasn't able to", "couldn't"),
+        ("were not", "weren't"),
+        ("was not", "wasn't"),
+        ("unable to", "couldn't"),
+        ("not able to", "couldn't"),
+        ("will not", "won't"),
+    ]
+    .iter()
+    .fold(lower, |s, (from, to)| s.replace(from, to));
+    let sentences = |s: &str| -> Vec<String> {
+        s.split(['.', '!', '?', '\n', ';'])
+            .map(|x| x.trim().to_string())
+            .collect()
+    };
+    let originals = sentences(text);
+    for (i, sentence) in sentences(&normalized).iter().enumerate() {
+        let words: Vec<&str> = sentence
+            .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut hit = words.iter().any(|w| w.starts_with("untested") || w.starts_with("unverified"))
+            || sentence.contains("no tests were run")
+            || sentence.contains("no tests run");
+        for (j, w) in words.iter().enumerate() {
+            if hit {
+                break;
+            }
+            if !NEG.contains(w) {
+                continue;
+            }
+            let mut rest = words[j + 1..].iter().filter(|w| !FILLER.contains(w));
+            match rest.next() {
+                Some(next) if is_test(next) => hit = true,
+                Some(next) if RUN.contains(next) => {
+                    hit = rest
+                        .take(3)
+                        .any(|w| is_test(w) || w.starts_with("check") || w.starts_with("suite"));
+                }
+                _ => {}
+            }
+        }
+        if hit {
+            // The same sentence in the agent's own words (normalizing keeps the count).
+            let own = originals
+                .get(i)
+                .filter(|o| !o.is_empty())
+                .cloned()
+                .unwrap_or_else(|| sentence.clone());
+            return Some(util::one_line(&own, 200));
+        }
+    }
+    None
 }
 
 /// Put a leftover branch (found at startup) in the review queue.
@@ -405,6 +499,7 @@ pub async fn open_leftover(
         audit_checks: None,
         checks_revision: None,
         checks_running: false,
+        untested: None,
         created: now.clone(),
         updated: now,
     };
@@ -770,13 +865,50 @@ pub async fn approve(app: &Arc<App>, params: ReviewApproveParams) -> CoreResult<
     let sid = cs_sid(&cs);
     let cap = Capture::of(&p, &cs, &session);
     let (branch, base) = (cs.branch.clone(), cs.base_branch.clone());
-    let (merged, tip) = blocking(move || {
+    let stash = params.stash_overlap;
+    let (merged, stashed, tip) = blocking(move || {
         cap.run(&git, &sid)?;
         let tip = git.branch_tip(&branch)?;
-        let merged = git.merge(&branch, &base, style, &message)?;
-        Ok((merged, tip))
+        let (merged, stashed) = git.merge_stashing(&branch, &base, style, &message, stash)?;
+        Ok((merged, stashed, tip))
     })
     .await?;
+    if let Some(st) = &stashed {
+        let files = st.paths.join(", ");
+        match &st.restore {
+            driver_git::StashRestore::Restored => tracing::info!(
+                changeset = %cs.id,
+                "restored the user's edits to {files} after the merge"
+            ),
+            driver_git::StashRestore::Conflicts { paths } => {
+                inbox::notice(
+                    app,
+                    &p,
+                    "Your edits conflict with the merge",
+                    &format!(
+                        "{} was merged after stashing your uncommitted edits to {files} in {}. Putting them back conflicted in {}: those files have conflict markers now. The edits are also kept in the stash ({}); run `git stash drop` once resolved.",
+                        cs.title,
+                        st.worktree,
+                        paths.join(", "),
+                        &st.stash[..st.stash.len().min(10)],
+                    ),
+                );
+            }
+            driver_git::StashRestore::Failed { message } => {
+                inbox::notice(
+                    app,
+                    &p,
+                    "Your stashed edits were not restored",
+                    &format!(
+                        "{} was merged after stashing your uncommitted edits to {files} in {}, but they could not be put back: {message}. They are kept in the stash ({}); restore them with `git stash pop`.",
+                        cs.title,
+                        st.worktree,
+                        &st.stash[..st.stash.len().min(10)],
+                    ),
+                );
+            }
+        }
+    }
     // Merged. Stop the backend before touching its worktree (file locks on Windows).
     if let Some(s) = &session {
         sessions::halt(app, s, SessionState::Finished, "changeset merged").await;
@@ -895,12 +1027,36 @@ pub async fn retest(app: &Arc<App>, p: &Arc<ProjectCtx>, base: &str, except: Opt
                 vec![InboxAction::Dismiss]
             };
             inbox::add(app, p, item);
+            auto_resolve(app, p, &cs);
         } else {
             inbox::resolve_where(app, p, "merges cleanly again", |i| {
                 i.kind == InboxKind::NeedsUpdate && i.changeset_id.as_ref() == Some(&cid)
             });
         }
     }
+}
+
+/// A changeset that newly stopped merging cleanly goes back to its session on its own
+/// when the session sits idle and the project allows it (`auto_resolve_conflicts`).
+/// Spawned: [`resolve_conflicts`] takes the project's op lock, which the caller (a
+/// merge) may still hold. A session that is busy, taken over or gone keeps the inbox
+/// item for the user.
+fn auto_resolve(app: &Arc<App>, p: &Arc<ProjectCtx>, cs: &Changeset) {
+    if !p.settings().auto_resolve_conflicts {
+        return;
+    }
+    let Some(s) = session_of(app, cs) else { return };
+    if s.snapshot().state != SessionState::Idle {
+        return;
+    }
+    let (app, cid, sid) = (app.clone(), cs.id.clone(), s.id.clone());
+    tokio::spawn(async move {
+        let params = ReviewResolveConflictsParams { changeset_id: cid.clone(), note: None };
+        match resolve_conflicts(&app, params).await {
+            Ok(_) => tracing::info!(changeset = %cid, session = %sid, "conflicts sent to the idle session on their own"),
+            Err(e) => tracing::info!(changeset = %cid, session = %sid, "not sent to resolve on its own: {e}"),
+        }
+    });
 }
 
 /// `review.discard`: keep the commits under a hidden ref for 7 days, remove worktree
@@ -1094,6 +1250,27 @@ pub async fn resolve_conflicts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untested_note_finds_the_admission() {
+        let said = |t: &str| untested_note(t);
+        assert_eq!(
+            said("Added the parser.\nI couldn't run the tests here because cargo is missing. Done.").as_deref(),
+            Some("I couldn't run the tests here because cargo is missing")
+        );
+        assert!(said("I have not tested this on Windows.").is_some());
+        assert!(said("Changes are untested.").is_some());
+        assert!(said("I wasn't able to verify the build output.").is_some());
+        assert!(said("Implemented it without testing it end-to-end.").is_some());
+        assert!(said("I did not run the test suite.").is_some());
+        assert!(said("I didn\u{2019}t test the UI.").is_some());
+        assert!(said("No tests were run.").is_some());
+
+        assert_eq!(said("Added tests; all 12 pass."), None);
+        assert_eq!(said("I didn't change the tests."), None);
+        assert_eq!(said("I didn't run into any problems, and the tests pass."), None);
+        assert_eq!(said("Not much changed: one file."), None);
+    }
 
     fn conflicting(paths: &[&str]) -> Changeset {
         serde_json::from_value(serde_json::json!({

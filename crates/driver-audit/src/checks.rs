@@ -770,6 +770,59 @@ fn run_one(c: &CheckDef, opts: &RunOptions<'_>, list: Option<&Path>) -> CheckRes
     }
 }
 
+/// Run a one-line shell command in `workspace` with the check runner (job object or
+/// process group, timeout, capped output): `cmd.exe` on Windows, `bash` elsewhere. The
+/// command goes into a temporary script; `name` labels the result. Used for the
+/// project's worktree setup command.
+pub fn run_command(name: &str, command: &str, workspace: &Path, timeout: Duration, output_cap: usize) -> CheckResult {
+    let (interp, suffix, body) = if cfg!(windows) {
+        (Interpreter::Cmd, ".cmd", format!("@echo off\r\n{}\r\n", command.trim()))
+    } else {
+        (Interpreter::Bash, ".sh", format!("{}\n", command.trim()))
+    };
+    let def = |path: PathBuf| CheckDef {
+        info: CheckInfo {
+            name: name.to_string(),
+            file: name.to_string(),
+            description: None,
+            rule: None,
+            interpreter: Some(interp.family().to_string()),
+            timeout_secs: timeout.as_secs() as u32,
+            applies_to: Vec::new(),
+            problems: Vec::new(),
+        },
+        path,
+        interpreter: Some(interp),
+        enabled: true,
+        timeout,
+        applies: None,
+    };
+    let file = tempfile::Builder::new()
+        .prefix("driver-setup-")
+        .suffix(suffix)
+        .tempfile()
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(body.as_bytes())?;
+            f.flush()?;
+            Ok(f.into_temp_path())
+        });
+    let file = match file {
+        Ok(f) => f,
+        Err(e) => return error_result(&def(PathBuf::new()), format!("cannot write the command script: {e}"), 0),
+    };
+    let opts = RunOptions {
+        workspace,
+        changed_files: None,
+        base: None,
+        head: None,
+        parallelism: 1,
+        output_cap: output_cap.max(1024),
+        cancel: None,
+    };
+    run_one(&def(file.to_path_buf()), &opts, None)
+}
+
 /// The last non-empty lines (at most 5 lines, 400 bytes); stderr first on failure.
 fn last_lines(stdout: &str, stderr: &str, failed: bool) -> String {
     let pick = if failed && !stderr.trim().is_empty() {
@@ -1184,5 +1237,18 @@ name = "missing file key"
         def.interpreter = None;
         let r = run_checks(&[def], &opts(ws));
         assert_eq!(r[0].status, CheckStatus::Error);
+    }
+
+    #[test]
+    fn run_command_runs_in_the_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("marker.txt"), "here").unwrap();
+        let cmd = if cfg!(windows) { "type marker.txt && echo done" } else { "cat marker.txt && echo done" };
+        let r = run_command("setup", cmd, d.path(), Duration::from_secs(30), 4096);
+        assert_eq!(r.status, CheckStatus::Passed, "{r:?}");
+        assert!(r.stdout_tail.contains("here") && r.stdout_tail.contains("done"), "{r:?}");
+        let r = run_command("setup", "exit 3", d.path(), Duration::from_secs(30), 4096);
+        assert_eq!(r.status, CheckStatus::Failed);
+        assert_eq!(r.exit_code, Some(3));
     }
 }

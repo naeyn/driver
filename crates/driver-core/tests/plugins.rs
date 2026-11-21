@@ -195,6 +195,36 @@ async fn cards(core: &Core, pid: &str) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 // reverse mode, tool scopes, result budget
 
+/// Reverse mode lists the cards waiting in ready, so a request already on the board is
+/// focused instead of duplicated; `board.get` takes `id` for `card_id`.
+#[tokio::test(flavor = "multi_thread")]
+async fn reverse_mode_lists_ready_cards() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let card = core
+        .call("card.create", json!({"project_id": pid, "title": "Run the skill on notch", "state": "ready"}))
+        .await;
+    let cid = s(&card["id"]).to_string();
+
+    let prompt = format!("@driver call {{\"tool\":\"board.get\",\"arguments\":{{\"id\":\"{cid}\"}}}}");
+    let sid = start(&core, &pid, "implementer", &prompt, json!({"cards": "create"})).await;
+    core.wait_state(&sid, &["idle"]).await;
+
+    let first = core.events_of(&sid, "user_message").await;
+    let text = s(&first[0]["text"]);
+    assert!(text.contains("mcp__driver__driver"), "names the tool fully: {text}");
+    assert!(text.contains("never try to set their state"), "{text}");
+    assert!(text.contains(&format!("- {cid}: Run the skill on notch")), "lists the ready card: {text}");
+    assert!(text.contains("board.focus"), "{text}");
+
+    let out = texts(&core, &sid).await;
+    assert!(
+        out.iter().any(|t| t.contains("Run the skill on notch") && !t.contains("error")),
+        "board.get with id works: {out:?}"
+    );
+}
+
 /// `cards: "create"`: the agent records its cards through the gateway; the first is
 /// the session's card (in progress → review with the changeset), the next one waits in
 /// ready, and the tool result says the changeset belongs to the first.
@@ -1033,5 +1063,37 @@ async fn plugin_rpcs_are_user_only_and_out_of_the_agents_reach() {
         find_plugin(&core, &pid, "hello").await.unwrap()["state"],
         "pending"
     );
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// `board.create { follows }` names the earlier card a new one follows up; an unknown
+/// card is refused before anything is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn board_create_follows_an_earlier_card() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let earlier = core
+        .call("card.create", json!({"project_id": pid, "title": "Earlier", "state": "ready"}))
+        .await;
+    let eid = s(&earlier["id"]).to_string();
+
+    let prompt = format!(
+        "@driver call {{\"tool\":\"board.create\",\"arguments\":{{\"title\":\"Nope\",\"follows\":\"card-missing\"}}}}\n\
+         @driver call {{\"tool\":\"board.create\",\"arguments\":{{\"title\":\"Fix up\",\"follows\":\"{eid}\"}}}}"
+    );
+    let sid = start(&core, &pid, "implementer", &prompt, json!({"cards": "create"})).await;
+    core.wait_state(&sid, &["idle"]).await;
+
+    let all = cards(&core, &pid).await;
+    assert!(all.iter().all(|c| c["title"] != "Nope"), "{all:?}");
+    let fix = all.iter().find(|c| c["title"] == "Fix up").expect("Fix up");
+    assert_eq!(fix["follows"], eid.as_str());
+    let file = std::fs::read_to_string(f.repo.join(s(&fix["file"]))).unwrap();
+    assert!(file.contains(&format!("follows: {eid}")), "{file}");
+
+    let t = texts(&core, &sid).await;
+    assert!(t.iter().any(|x| x.contains("there is no card card-missing")), "{t:?}");
+    assert!(t.iter().any(|x| x.contains(&format!("It follows up {eid}"))), "{t:?}");
     assert_eq!(core.shutdown().await, 0);
 }

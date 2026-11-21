@@ -11,6 +11,7 @@ use std::time::Instant;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -75,6 +76,9 @@ pub struct ReviewView {
     /// A merge or discard the core has not answered yet (a merge first stops the agent, which
     /// takes seconds): the decision buttons wait and say so.
     deciding: Option<&'static str>,
+    /// Cards the session created (still ready or backlog) the user marked "done with this
+    /// merge": they move to done once the merge went through.
+    done_with: std::collections::HashSet<CardId>,
     scroll_test: Option<ScrollTest>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -154,6 +158,7 @@ impl ReviewView {
             last_edit: None,
             wrap: WRAP.load(Ordering::Relaxed),
             deciding: None,
+            done_with: Default::default(),
             scroll_test,
             focus: cx.focus_handle(),
             _subs: subs,
@@ -601,6 +606,10 @@ impl ReviewView {
         let Some(cs) = self.store.read(cx).changeset(&self.changeset_id).cloned() else {
             return;
         };
+        if self.session_busy(&cs, cx) {
+            // Merging waits until the session's turn ends (the header says so).
+            return;
+        }
         if store::needs_update(&cs) {
             // The same dialog as the core's refusal, with "Resolve in session" as its primary button.
             let base = self.base_branch(cx);
@@ -677,7 +686,13 @@ impl ReviewView {
         }
         self.deciding = Some("Merging…");
         cx.notify();
-        let fut = self.store.read(cx).core().approve_and_merge(self.changeset_id.clone(), style, message);
+        let done_cards = match self.store.read(cx).changeset(&self.changeset_id).and_then(|c| c.session_id.clone()) {
+            Some(sid) => store::created_not_started(&self.store.read(cx).cards, &sid).filter(|c| self.done_with.contains(&c.id)).map(|c| c.id.clone()).collect(),
+            None => Vec::new(),
+        };
+        let pending = store::PendingMerge { changeset: self.changeset_id.clone(), style, message: message.clone(), done_cards };
+        self.store.update(cx, |s, _| s.last_merge = Some(pending.clone()));
+        let fut = self.store.read(cx).core().approve_and_merge(self.changeset_id.clone(), style, message, false);
         // Not `store::call_or`: a refusal names the changeset, so a conflict offers "Resolve in session".
         let store = self.store.downgrade();
         let id = self.changeset_id.clone();
@@ -689,13 +704,58 @@ impl ReviewView {
             this.update(cx, |this, cx| {
                 this.deciding = None;
                 match r {
-                    Ok(()) => cx.emit(this.back_to_queue()),
+                    Ok(()) => {
+                        store::finish_merge(&this.store, &pending, cx);
+                        cx.emit(this.back_to_queue())
+                    }
                     Err(_) => cx.notify(),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The changeset's session is mid-turn: it may still commit to the branch, so merging waits.
+    fn session_busy(&self, cs: &Changeset, cx: &App) -> bool {
+        cs.session_id.as_deref().and_then(|s| self.store.read(cx).session(s)).is_some_and(|s| s.state.is_active())
+    }
+
+    /// Cards the session created that nobody started, each with a "done with this merge" box.
+    fn render_created_cards(&self, cards: Vec<(CardId, String)>, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let mut list = v_flex().gap_1();
+        for (id, title) in cards {
+            let checked = self.done_with.contains(&id);
+            let weak = cx.entity().downgrade();
+            let toggle = id.clone();
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(Checkbox::new(SharedString::from(format!("done-with-{id}"))).small().checked(checked).on_click(move |on, _, cx| {
+                        let toggle = toggle.clone();
+                        let on = *on;
+                        weak.update(cx, |this, cx| {
+                            if on {
+                                this.done_with.insert(toggle);
+                            } else {
+                                this.done_with.remove(&toggle);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    }))
+                    .child(div().text_xs().font_family(mono.clone()).text_color(muted).child(id.clone()))
+                    .child(div().min_w_0().truncate().child(title)),
+            );
+        }
+        v_flex()
+            .gap_1()
+            .child(section_label("CARDS THIS SESSION CREATED".to_string(), cx))
+            .child(div().text_xs().text_color(muted).child("Still waiting on the board. Tick the ones this merge finishes: they move to done with it."))
+            .child(list)
     }
 
     fn base_branch(&self, cx: &App) -> String {
@@ -777,13 +837,18 @@ impl ReviewView {
 
     fn render_header(&self, cs: &Changeset, card_title: Option<String>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let project_checks = self.render_project_checks(cs, cx);
+        let created: Vec<(CardId, String)> = match &cs.session_id {
+            Some(sid) => store::created_not_started(&self.store.read(cx).cards, sid).map(|c| (c.id.clone(), c.title.clone())).collect(),
+            None => Vec::new(),
+        };
+        let created = (!created.is_empty()).then(|| self.render_created_cards(created, cx));
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let style = self.style(cx);
         let comments = self.model.comment_count();
         let needs_update = store::needs_update(cs);
         let session = cs.session_id.clone();
-        let session_busy = session.as_deref().and_then(|s| self.store.read(cx).session(s)).is_some_and(|s| s.state.is_active());
+        let session_busy = self.session_busy(cs, cx);
         let resolving = self.store.read(cx).is_resolving(cs);
         let base = self.base_branch(cx);
         let deciding = self.deciding;
@@ -832,8 +897,13 @@ impl ReviewView {
                                     .gap_2()
                                     .min_w_0()
                                     .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).truncate().child(card_title.unwrap_or_else(|| cs.title.clone())))
-                                    .child(merge_pill(cs.mergeable, resolving, cx)),
+                                    .child(merge_pill(cs.mergeable, resolving, cx))
+                                    .when(cs.untested.is_some(), |d| d.child(pill("untested", cx.theme().warning, cx))),
                             )
+                            // The agent said it did not test: in its own words.
+                            .when_some(cs.untested.clone(), |d, note| {
+                                d.child(div().text_xs().text_color(warn_text(cx)).child(format!("The agent said: “{note}”")))
+                            })
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -919,24 +989,29 @@ impl ReviewView {
                             .icon(X::GitMerge)
                             .label(if deciding == Some("Merging…") { "Merging…" } else { "Approve & merge" })
                             .loading(deciding == Some("Merging…"))
-                            .disabled(deciding.is_some() || needs_update || (cs.mergeable == Mergeable::Unknown && session_busy))
-                            .tooltip_with_action("Approve and merge into the base branch", &ApproveMerge, Some("Review"))
+                            .disabled(deciding.is_some() || needs_update || session_busy)
+                            .tooltip_with_action(
+                                if session_busy { "The session is mid-turn; merging waits until its turn ends" } else { "Approve and merge into the base branch" },
+                                &ApproveMerge,
+                                Some("Review"),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| this.approve(window, cx))),
                     ),
             )
             .child(project_checks)
             .when(!cs.checks.is_empty(), |d| d.child(checks))
             .when(needs_update, |d| d.child(self.render_conflict_banner(cs, &base, resolving, cx)))
-            .when(cs.mergeable == Mergeable::Unknown && session_busy, |d| {
+            .when(session_busy, |d| {
                 d.child(
                     h_flex()
                         .gap_2()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(Spinner::new().xsmall())
-                        .child("The session is working on this branch; merging waits until it is done."),
+                        .child("The session is working on this branch; merging waits until its turn ends."),
                 )
             })
+            .children(created)
     }
 
     /// Why the changeset cannot merge, the conflicting files, and what "Resolve in session" does

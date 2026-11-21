@@ -767,3 +767,43 @@ fn locked_file_blocks_checkout() {
     assert!(!t.path("b.txt").exists());
     assert!(t.status_lines(&t.root).is_empty());
 }
+
+/// The user's uncommitted edits that block a merge are stashed, the merge goes
+/// through, and the edits come back; on conflicts the stash is kept.
+#[test]
+fn stash_merge_restore_around_dirty_overlap() {
+    let t = setup();
+    let d = t.session("s");
+    t.agent_commit(&d, &[("shared.txt", "one\ntwo\nTHREE\n")], "agent");
+    t.write("shared.txt", "ONE\ntwo\nthree\n");
+    t.write("notes.txt", "mine\n");
+    let paths = match t.repo.merge("driver/s", "main", &sq("m")).unwrap_err() {
+        Error::DirtyOverlap { paths, .. } => paths,
+        other => panic!("expected DirtyOverlap, got {other:?}"),
+    };
+    assert_eq!(paths, vec!["shared.txt".to_string()]);
+    let stash = t.repo.stash_paths(&t.root, &paths, "before merge").unwrap().expect("stashed");
+    assert_eq!(t.read_str("shared.txt"), "one\ntwo\nthree\n");
+    assert_eq!(t.read_str("notes.txt"), "mine\n", "other edits stay");
+    t.repo.merge("driver/s", "main", &sq("m")).unwrap();
+    assert_eq!(t.repo.stash_restore(&t.root, &stash).unwrap(), StashRestore::Restored);
+    assert_eq!(t.read_str("shared.txt"), "ONE\ntwo\nTHREE\n");
+    assert_eq!(t.git(&["stash", "list"]), "", "the stash is dropped");
+
+    // Nothing to stash.
+    assert_eq!(t.repo.stash_paths(&t.root, &["b.txt".to_string()], "x").unwrap(), None);
+
+    // Same line on both sides: conflict markers, the stash stays.
+    let d = t.session("s2");
+    t.agent_commit(&d, &[("a.txt", "agent\n")], "agent");
+    t.write("a.txt", "user\n");
+    let stash = t.repo.stash_paths(&t.root, &["a.txt".to_string()], "before merge").unwrap().expect("stashed");
+    t.repo.merge("driver/s2", "main", &sq("m2")).unwrap();
+    assert_eq!(
+        t.repo.stash_restore(&t.root, &stash).unwrap(),
+        StashRestore::Conflicts { paths: vec!["a.txt".into()] }
+    );
+    assert!(t.read_str("a.txt").contains("<<<<<<<"));
+    assert_ne!(t.git(&["stash", "list"]), "", "the stash is kept");
+
+}

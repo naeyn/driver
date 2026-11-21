@@ -10,6 +10,7 @@
 //! author: user
 //! sessions: [s-0f1e2d3c4b5a]
 //! order: 2048
+//! follows: card-0a1b2c3d
 //! ---
 //! Free-form description.
 //!
@@ -175,6 +176,7 @@ impl Board {
             acceptance: acceptance.trim_end().to_string(),
             file: String::new(),
             order: Some(self.end_of(state, None)?),
+            follows: None,
         };
         self.write(&CardFile {
             card,
@@ -404,6 +406,7 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
         acceptance: String::new(),
         file: String::new(),
         order: None,
+        follows: None,
     };
     let mut extra = Vec::new();
     for (k, v) in header {
@@ -427,6 +430,10 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
                 Ok(o) => card.order = Some(o),
                 Err(_) => extra.push((k, v)), // keep a hand-written value we cannot read
             },
+            "follows" => {
+                let f = unquote(&v);
+                card.follows = (!f.is_empty()).then(|| CardId::new(f));
+            }
             _ => extra.push((k, v)),
         }
     }
@@ -480,6 +487,9 @@ pub fn render(cf: &CardFile) -> String {
     if let Some(o) = c.order {
         s.push_str(&format!("order: {o}\n"));
     }
+    if let Some(f) = &c.follows {
+        s.push_str(&format!("follows: {f}\n"));
+    }
     for (k, v) in &cf.extra {
         s.push_str(&format!("{k}: {v}\n"));
     }
@@ -503,6 +513,15 @@ pub fn render(cf: &CardFile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_round_trips() {
+        let text = "---\nid: card-2\ntitle: Rest\nstate: ready\ncreated: 2026-01-01T00:00:00.000Z\nauthor: agent\nsessions: []\nfollows: card-1\n---\n";
+        let cf = parse(text).unwrap();
+        assert_eq!(cf.card.follows, Some(CardId::new("card-1")));
+        assert!(cf.extra.is_empty());
+        assert_eq!(parse(&render(&cf)).unwrap().card.follows, Some(CardId::new("card-1")));
+    }
 
     #[test]
     fn roundtrip_keeps_unknown_keys() {

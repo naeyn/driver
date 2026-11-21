@@ -117,6 +117,11 @@ pub struct Changeset {
     /// The checks are running right now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_running: bool,
+    /// The sentence of the agent's last message saying it did not test or verify the
+    /// work (e.g. "I couldn't run the tests here."). Set from each completed turn that
+    /// produced or kept this revision; `None` when the message said nothing of the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested: Option<String>,
 }
 
 impl Changeset {

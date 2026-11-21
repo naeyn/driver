@@ -31,6 +31,8 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         max_tool_result_tokens: s.max_tool_result_tokens,
         audit: s.audit.clone(),
         permission_classifier: s.permission_classifier,
+        worktree_setup: s.worktree_setup.clone(),
+        auto_resolve_conflicts: s.auto_resolve_conflicts,
     }
 }
 
@@ -50,6 +52,8 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.max_tool_result_tokens = s.max_tool_result_tokens;
     out.audit = s.audit.clone();
     out.permission_classifier = s.permission_classifier;
+    out.worktree_setup = s.worktree_setup.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    out.auto_resolve_conflicts = s.auto_resolve_conflicts;
     out
 }
 
@@ -135,6 +139,7 @@ pub fn card(c: &p::board::Card, position: usize) -> Card {
         // The protocol has no "created by" yet; an agent-written card's first session is the
         // reverse-mode session that wrote it (other cards it wrote are not linked).
         created_by_session: (c.author == p::board::Author::Agent).then(|| c.sessions.first().map(|s| s.0.clone())).flatten(),
+        follows: c.follows.as_ref().map(|f| f.0.clone()),
     }
 }
 
@@ -340,6 +345,12 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         },
         EventData::BackendInit { skills, .. } if !skills.is_empty() => vec![TranscriptEvent::Skills { names: skills.clone() }],
         EventData::BackendInit { .. } => vec![],
+        // The project's worktree setup command, run by the core before the agent starts.
+        EventData::TaskStarted { kind: Some(kind), description, .. } if kind == "setup" => sys(format!("Running the worktree setup: {description}")),
+        EventData::TaskFinished { task_id, status, summary, .. } if task_id == "worktree-setup" => {
+            let summary = summary.as_deref().map(|s| format!(" ({})", s.lines().next().unwrap_or(""))).unwrap_or_default();
+            sys(if status == "completed" { "Worktree setup finished.".to_string() } else { format!("Worktree setup {status}{summary}.") })
+        }
         EventData::TaskStarted { task_id, description, kind, background, .. } => vec![TranscriptEvent::TaskStarted {
             task_id: task_id.clone(),
             label: task_label(description),
@@ -536,6 +547,7 @@ pub fn changeset(c: &p::review::Changeset) -> Changeset {
         changes_requested: c.state == ChangesetState::ChangesRequested,
         audit_checks: c.audit_checks.clone(),
         checks_running: c.checks_running,
+        untested: c.untested.clone(),
         checks_revision: c.checks_revision,
     }
 }

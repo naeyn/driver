@@ -232,7 +232,8 @@ impl Render for CardEditor {
                     .child(card.id.clone())
                     .child("·")
                     .child(card.column.label())
-                    .when(card.agent_authored, |d| d.child("·").child("Proposed by an agent")),
+                    .when(card.agent_authored, |d| d.child("·").child("Proposed by an agent"))
+                    .when_some(card.follows.clone(), |d, f| d.child("·").child(format!("Follows up {f}"))),
             );
         }
         body

@@ -71,6 +71,9 @@ pub struct Store {
     pub init_status: InitStatusInfo,
     /// Changesets whose "Resolve in session" call is out (see [`Store::is_resolving`]).
     pub resolving: std::collections::HashSet<ChangesetId>,
+    /// The last merge the review view sent: a `dirty_overlap` refusal offers to send it
+    /// again with the user's edits stashed.
+    pub last_merge: Option<PendingMerge>,
     _events: Task<()>,
 }
 
@@ -111,6 +114,7 @@ impl Store {
             instructions_rev: 0,
             init_status: Default::default(),
             resolving: Default::default(),
+            last_merge: None,
             _events: events,
         };
         this.refresh_recent(cx);
@@ -618,6 +622,31 @@ pub fn resolve_in_session<V: 'static>(
         }
     })
     .detach();
+}
+
+/// A merge as the review view sends it: style, commit message, and the cards the session
+/// created that the user marked "done with this merge".
+#[derive(Clone, Debug)]
+pub struct PendingMerge {
+    pub changeset: ChangesetId,
+    pub style: MergeStyle,
+    pub message: Option<String>,
+    pub done_cards: Vec<CardId>,
+}
+
+/// After a merge went through: the cards marked "done with this merge" move to done.
+pub fn finish_merge<V: 'static>(store: &Entity<Store>, m: &PendingMerge, cx: &mut Context<V>) {
+    for id in &m.done_cards {
+        let fut = store.read(cx).core().move_card(id.clone(), Column::Done, 0);
+        call(store, cx, "Moving a card to done", fut, |_, _, _| {});
+    }
+}
+
+/// The cards a session created that nobody started yet (ready or backlog): the review of its
+/// changeset offers to mark them done with the merge.
+pub fn created_not_started<'a>(cards: &'a [Card], session: &SessionId) -> impl Iterator<Item = &'a Card> + 'a {
+    let session = session.clone();
+    cards.iter().filter(move |c| c.created_by_session.as_ref() == Some(&session) && matches!(c.column, Column::Ready | Column::Backlog))
 }
 
 /// The changeset no longer merges cleanly into its base branch.

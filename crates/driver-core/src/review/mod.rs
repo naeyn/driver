@@ -79,6 +79,17 @@ pub struct Merged {
     pub updated_checkout: Option<String>,
 }
 
+/// The user's edits [`Git::merge_stashing`] stashed around a merge.
+#[derive(Clone, Debug)]
+pub struct Stashed {
+    /// The checkout they were in.
+    pub worktree: String,
+    pub paths: Vec<String>,
+    /// The stash commit (kept unless `restore` is `Restored`).
+    pub stash: String,
+    pub restore: dg::StashRestore,
+}
+
 /// The repository of one project.
 pub struct Git {
     repo: dg::Repo,
@@ -311,6 +322,20 @@ impl Git {
         style: MergeStyle,
         message: &str,
     ) -> CoreResult<Merged> {
+        Ok(self.merge_stashing(branch, target, style, message, false)?.0)
+    }
+
+    /// [`Git::merge`]; with `stash`, uncommitted edits in the target's checkout that
+    /// block the merge (`dirty_overlap`) are stashed first and restored after it. A
+    /// failed merge restores them before the error comes back.
+    pub fn merge_stashing(
+        &self,
+        branch: &str,
+        target: &str,
+        style: MergeStyle,
+        message: &str,
+        stash: bool,
+    ) -> CoreResult<(Merged, Option<Stashed>)> {
         let style = match style {
             MergeStyle::Squash => dg::MergeStyle::Squash,
             MergeStyle::Merge => dg::MergeStyle::MergeCommit,
@@ -319,15 +344,51 @@ impl Git {
         let me = self.repo.user_identity();
         opts.author = Some(me.clone());
         opts.committer = Some(me);
-        let out = self
-            .repo
-            .merge(branch, target, &opts)
-            .map_err(map_git_error)?;
-        Ok(Merged {
+        let merged = |out: dg::MergeOutcome| Merged {
             new_tip: out.new_tip.as_str().to_string(),
             old_tip: out.old_tip.as_str().to_string(),
             updated_checkout: out.updated_checkout.map(|p| util::slash(&p)),
-        })
+        };
+        match self.repo.merge(branch, target, &opts) {
+            Ok(out) => Ok((merged(out), None)),
+            Err(dg::Error::DirtyOverlap { worktree, paths }) if stash => {
+                let note = format!("Agentic Driver: your edits before merging {branch}");
+                let Some(oid) = self
+                    .repo
+                    .stash_paths(&worktree, &paths, &note)
+                    .map_err(map_git_error)?
+                else {
+                    return Err(map_git_error(dg::Error::DirtyOverlap { worktree, paths }));
+                };
+                tracing::info!(stash = %oid.as_str(), ?paths, "stashed the user's edits to merge {branch}");
+                match self.repo.merge(branch, target, &opts) {
+                    Ok(out) => {
+                        let restore = self
+                            .repo
+                            .stash_restore(&worktree, &oid)
+                            .unwrap_or_else(|e| dg::StashRestore::Failed { message: e.to_string() });
+                        Ok((
+                            merged(out),
+                            Some(Stashed {
+                                worktree: util::slash(&worktree),
+                                paths,
+                                stash: oid.as_str().to_string(),
+                                restore,
+                            }),
+                        ))
+                    }
+                    Err(e) => {
+                        if let Ok(r) = self.repo.stash_restore(&worktree, &oid) {
+                            if r != dg::StashRestore::Restored {
+                                tracing::warn!(stash = %oid.as_str(), "could not restore the user's edits after a failed merge: {r:?}");
+                            }
+                        }
+                        Err(map_git_error(e))
+                    }
+                }
+            }
+            Err(e) => Err(map_git_error(e)),
+        }
     }
 
     /// Keep the session's work under a discard ref and remove worktree and branch.

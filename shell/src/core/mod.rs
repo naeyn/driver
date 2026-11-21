@@ -102,8 +102,10 @@ pub trait CoreClient: Send + Sync + 'static {
     fn request_changes(&self, changeset: ChangesetId, comments: Vec<ReviewComment>, summary: Option<String>) -> CoreResult<()>;
     fn save_user_edit(&self, changeset: ChangesetId, edit: LineEdit) -> CoreResult<()>;
     /// Merges into the base branch. `message` is the squash/merge commit message; `None` lets
-    /// the core use its default (card title + description summary).
-    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>) -> CoreResult<()>;
+    /// the core use its default (card title + description summary). `stash_overlap` stashes
+    /// the user's uncommitted edits in the way (a `dirty_overlap` refusal), merges and restores
+    /// them.
+    fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>, stash_overlap: bool) -> CoreResult<()>;
     fn discard(&self, changeset: ChangesetId) -> CoreResult<()>;
     /// "Resolve in session" for a changeset that no longer merges cleanly: resumes its session
     /// (starting the process again if needed) with a prepared message naming the base branch

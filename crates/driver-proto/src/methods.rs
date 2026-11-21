@@ -900,6 +900,11 @@ pub struct ReviewApproveParams {
     /// Commit message; default: the card or session title.
     #[serde(default)]
     pub message: Option<String>,
+    /// When uncommitted edits in the user's checkout block the merge
+    /// (`dirty_overlap`): stash those paths, merge, and restore them. If restoring
+    /// conflicts, the stash is kept and an inbox notice says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stash_overlap: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

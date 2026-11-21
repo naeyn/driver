@@ -394,13 +394,17 @@ impl Workspace {
 
     /// A git operation the core refused: what was refused, why, and the paths in the way. A
     /// changeset that conflicts with the base branch gets "Resolve in session" as the primary
-    /// button.
+    /// button; a merge refused for the user's own uncommitted edits gets "Stash, merge, restore".
     fn show_refusal(&mut self, what: &str, message: &str, r: &GitRefusal, changeset: Option<ChangesetId>, window: &mut Window, cx: &mut Context<Self>) {
         let title = format!("{what} was refused");
-        let resolve = changeset.filter(|_| r.kind == "conflicts").filter(|id| {
+        let resolve = changeset.clone().filter(|_| r.kind == "conflicts").filter(|id| {
             let store = self.store.read(cx);
             store.changeset(id).is_some_and(|cs| cs.session_id.is_some() && !store.resolving.contains(id) && !store.is_resolving(cs))
         });
+        let stash = changeset
+            .as_ref()
+            .filter(|_| r.kind == "dirty_overlap")
+            .and_then(|id| self.store.read(cx).last_merge.clone().filter(|m| &m.changeset == id));
         let base = self.store.read(cx).project.as_ref().map(|p| p.base_branch.clone()).unwrap_or_else(|| "the base branch".into());
         let weak = cx.entity().downgrade();
         // The core's sentence carries the full worktree path, which the dialog shows on its
@@ -476,19 +480,55 @@ impl Workspace {
                     d.child(div().text_xs().text_color(muted).child(format!(
                         "Resolve in session sends these files to the session: it merges {base} into its branch, resolves the conflicts keeping both sides' intent, runs the checks and ends its turn with a new revision."
                     )))
+                })
+                .when(stash.is_some(), |d| {
+                    d.child(div().text_xs().text_color(muted).child(
+                        "Stash, merge, restore puts your uncommitted edits to these paths aside, merges, and puts them back. If they clash with the merge, git leaves conflict markers in the files, keeps the stash and the inbox says so.",
+                    ))
                 });
             let alert = alert.title(title.clone()).description(body).centered();
-            match resolve.clone() {
-                Some(id) => {
+            match (resolve.clone(), stash.clone()) {
+                (Some(id), _) => {
                     let weak = weak.clone();
                     alert.ok_text("Resolve in session").show_cancel(true).cancel_text("Close").on_ok(move |_, window, cx| {
                         weak.update(cx, |this, cx| this.resolve_in_session(id.clone(), window, cx)).ok();
                         true
                     })
                 }
-                None => alert.ok_text("Close"),
+                (None, Some(merge)) => {
+                    let weak = weak.clone();
+                    alert.ok_text("Stash, merge, restore").show_cancel(true).cancel_text("Close").on_ok(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.merge_stashing(merge.clone(), window, cx)).ok();
+                        true
+                    })
+                }
+                (None, None) => alert.ok_text("Close"),
             }
         });
+    }
+
+    /// "Stash, merge, restore" from a refusal dialog: the same merge again with the user's
+    /// overlapping edits stashed around it; back to the queue once it went through.
+    fn merge_stashing(&mut self, merge: crate::store::PendingMerge, window: &mut Window, cx: &mut Context<Self>) {
+        let fut = self.store.read(cx).core().approve_and_merge(merge.changeset.clone(), merge.style, merge.message.clone(), true);
+        let store = self.store.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let r = fut.await;
+            let id = merge.changeset.clone();
+            match r {
+                Err(e) => {
+                    store.update(cx, |s, cx| s.report_for("Merging", &e, Some(id), cx)).ok();
+                }
+                Ok(()) => {
+                    this.update_in(cx, |this, window, cx| {
+                        crate::store::finish_merge(&this.store, &merge, cx);
+                        this.handle_nav(Nav::GoFrom { from: Route::Review(id), to: Route::ReviewQueue }, window, cx)
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
     }
 
     /// "Resolve in session" from a refusal dialog: lands in the session once the core took it.

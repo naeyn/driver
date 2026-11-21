@@ -331,6 +331,9 @@ impl BoardView {
         let mut meta = h_flex().gap_2().min_w_0().child(
             div().text_xs().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(card.id.clone()),
         );
+        if let Some(f) = &card.follows {
+            meta = meta.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("follows {f}")));
+        }
         if card.agent_authored {
             meta = meta.child(
                 h_flex()

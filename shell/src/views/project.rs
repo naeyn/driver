@@ -357,6 +357,8 @@ pub struct SettingsView {
     nums: Vec<(NumKey, Entity<InputState>)>,
     /// Fields whose text did not parse, with the reason.
     num_errors: Vec<(NumKey, String)>,
+    /// Worktree setup command; saved on Enter or when it loses focus.
+    setup: Entity<InputState>,
     /// Project id the selects were last synced from.
     synced_for: Option<String>,
     saving: usize,
@@ -394,7 +396,14 @@ impl SettingsView {
         let advisor = cx.new(|cx| SelectState::new(advisor_options(), Some(IndexPath::new(0)), window, cx));
         let nums: Vec<(NumKey, Entity<InputState>)> =
             NumKey::ALL.iter().map(|k| (*k, cx.new(|cx| InputState::new(window, cx).placeholder(k.placeholder())))).collect();
+        let setup = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. npm ci --prefer-offline"));
         let mut subs = vec![
+            cx.subscribe_in(&setup, window, |this: &mut Self, setup, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let cmd = setup.read(cx).value().trim().to_string();
+                    this.save(cx, move |s| s.worktree_setup = (!cmd.is_empty()).then_some(cmd));
+                }
+            }),
             cx.observe_in(&store, window, |this, _, window, cx| {
                 this.sync(window, cx);
                 cx.notify();
@@ -440,6 +449,7 @@ impl SettingsView {
             advisor,
             nums,
             num_errors: Vec::new(),
+            setup,
             synced_for: None,
             saving: 0,
             saved: false,
@@ -468,6 +478,11 @@ impl SettingsView {
             if (new_project || !editing) && state.read(cx).value().as_ref() != text {
                 state.update(cx, |s, cx| s.set_value(text, window, cx));
             }
+        }
+        let setup = p.settings.worktree_setup.clone().unwrap_or_default();
+        let editing = self.setup.focus_handle(cx).is_focused(window);
+        if (new_project || !editing) && self.setup.read(cx).value().as_ref() != setup {
+            self.setup.update(cx, |s, cx| s.set_value(setup, window, cx));
         }
         if !new_project {
             return;
@@ -759,12 +774,48 @@ impl Render for SettingsView {
                     )),
             )
             .child(
-                v_flex().child(section_label("REVIEW", cx)).child(Self::row(
-                    "Merge style",
-                    Some("Used by Approve & merge; can be changed per changeset.".into()),
-                    h_flex().w_full().gap_4().items_start().child(div().w(px(140.)).flex_none().child(merge)).child(blurb(merge_blurb(s.merge_style, &project.base_branch), cx)),
-                    cx,
-                )),
+                v_flex()
+                    .child(section_label("WORKTREES", cx))
+                    .child(Self::row(
+                        "Setup command",
+                        Some("Runs in every new session worktree before the agent starts. Empty: nothing runs.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().w(px(360.)).child(Input::new(&self.setup).small()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "For what a fresh checkout lacks: dependencies, generated files. Runs with cmd.exe on Windows, bash elsewhere. A failure does not stop the session; the agent is told. The timeout is worktree_setup_timeout_secs in .driver/project.toml.",
+                            )),
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .child(section_label("REVIEW", cx))
+                    .child(Self::row(
+                        "Merge style",
+                        Some("Used by Approve & merge; can be changed per changeset.".into()),
+                        h_flex().w_full().gap_4().items_start().child(div().w(px(140.)).flex_none().child(merge)).child(blurb(merge_blurb(s.merge_style, &project.base_branch), cx)),
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Conflicts after a merge",
+                        Some("When a merge leaves another changeset conflicting.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                Switch::new("settings-auto-resolve")
+                                    .checked(s.auto_resolve_conflicts)
+                                    .label("Send it back to its idle session to resolve")
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, move |s| s.auto_resolve_conflicts = on);
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "On: the session gets the same request as Resolve in session, without you pressing it. Off: only the Inbox item.",
+                            )),
+                        cx,
+                    )),
             )
             .child(
                 v_flex()
