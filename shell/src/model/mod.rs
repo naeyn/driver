@@ -6,5 +6,6 @@ pub mod diff;
 pub mod highlight;
 pub mod proposal;
 pub mod settings;
+pub mod toolmd;
 pub mod trail;
 pub mod transcript;

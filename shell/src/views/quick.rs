@@ -28,6 +28,7 @@ use super::session::clip;
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
+use crate::model::toolmd;
 use crate::model::transcript::{NodeKind, Part, RowUpdate, Transcript, clip_summary, tool_summary_line, usage_line};
 use crate::panels::DockSide;
 use crate::store::{self, Store, StoreEvent};
@@ -486,19 +487,16 @@ impl QuickChatView {
                     .child(status)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(row.node, cx)));
                 let details = (open && node.children.is_empty()).then(|| {
-                    let body = match result {
-                        Some(r) if !r.trim().is_empty() => clip(r),
-                        Some(_) => "(no output)".to_string(),
-                        None => clip(input),
+                    let md = match result {
+                        Some(r) => toolmd::result_markdown(name, input, r),
+                        None => toolmd::input_markdown(name, input, &|p: &str| p.to_string()),
                     };
-                    let block = code_block(body, cx);
-                    div().pl(px(20.)).pt_1().child(if *is_error { block.border_color(cx.theme().danger.opacity(0.6)) } else { block })
+                    div().pl(px(20.)).pt_1().child(tool_md(("q-tool-md", row.node), md, *is_error, cx))
                 });
                 v_flex().child(line).children(details).into_any_element()
             }
-            (NodeKind::Tool { result, is_error, .. }, Part::ToolResult) => {
-                let block = code_block(clip(result.as_deref().unwrap_or("")), cx);
-                div().pl(px(20.)).child(if *is_error { block.border_color(cx.theme().danger.opacity(0.6)) } else { block }).into_any_element()
+            (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => {
+                div().pl(px(20.)).child(tool_md(("q-tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx)).into_any_element()
             }
             (NodeKind::TurnEnd { usage }, _) => h_flex()
                 .gap_1p5()

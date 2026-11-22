@@ -13,7 +13,8 @@ description = "Agentic Driver desktop shell (GPUI)"
 [dependencies]
 # GPUI Kit 0.10.0 pins the GPUI snapshot `gpui-pre =0.3.12` (a crates.io snapshot of
 # zed-industries/zed@d2a4fb6) and re-exports gpui-component 0.10.0 as `gpui_kit::component`.
-gpui-kit = { version = "=0.10.0" }
+# `syntect`: fenced code in markdown (tool calls in the transcript) is syntax highlighted.
+gpui-kit = { version = "=0.10.0", features = ["syntect"] }
 # VT state machine + PTY (ConPTY on Windows, openpty on unix). Same crate Zed's terminal uses.
 alacritty_terminal = "=0.26.0"
 anyhow = "=1.0.104"

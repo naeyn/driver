@@ -1,6 +1,6 @@
 //! Small presentational helpers shared by views.
 
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, kbd::Kbd, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, kbd::Kbd, text::TextView, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -256,6 +256,18 @@ pub fn code_block(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(cx.theme().foreground)
         .whitespace_normal()
         .child(text.into())
+}
+
+/// A tool call's input or result as markdown (see `model::toolmd`): fenced code is highlighted.
+/// An error result gets a red frame.
+pub fn tool_md(id: impl Into<ElementId>, md: String, error: bool, cx: &App) -> Div {
+    let t = cx.theme();
+    div()
+        .w_full()
+        .min_w_0()
+        .text_xs()
+        .when(error, |d| d.px_2().py_1().rounded(t.radius).border_1().border_color(t.danger.opacity(0.6)).bg(t.danger.opacity(0.06)))
+        .child(TextView::markdown(id, md).selectable(true))
 }
 
 /// Unified diff snippet with coloured +/- lines (permission previews, crash leftovers).

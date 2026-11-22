@@ -45,6 +45,10 @@ impl Station {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     File(usize),
+    /// A kind of call around a station (`TrailLog::groups`): `git status` at Shell, `Grep` at
+    /// Search, an MCP server at Tools. Calls land here.
+    Group(usize),
+    /// A station as a whole (focus only; calls land on its groups).
     Station(Station),
 }
 
@@ -77,7 +81,7 @@ pub enum Kind {
     User { text: String, origin: Origin },
     Thinking { text: String, sub: bool },
     Reply { text: String, sub: bool },
-    Call { name: String, label: String, target: Target, edit: bool, explore: bool, sub: bool, result: Option<(i64, bool)> },
+    Call { name: String, label: String, input: String, target: Target, edit: bool, explore: bool, sub: bool, result: Option<(i64, bool)>, output: Option<String> },
     /// The result of call item `call`.
     Result { call: usize, err: bool },
     Waiting,
@@ -104,11 +108,24 @@ pub struct FileNode {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupNode {
+    pub station: Station,
+    pub name: String,
+    /// Its place around the station: the n-th group of that station to show up.
+    pub slot: usize,
+}
+
+/// Most of a call's output kept for the detail (the transcript has all of it).
+const OUTPUT_CHARS: usize = 16_000;
+
 #[derive(Default)]
 pub struct TrailLog {
     pub items: Vec<Item>,
     pub files: Vec<FileNode>,
     file_ix: HashMap<String, usize>,
+    pub groups: Vec<GroupNode>,
+    group_ix: HashMap<(Station, String), usize>,
     calls: HashMap<String, usize>,
     texts: HashMap<String, usize>,
     /// Running subagents and background commands (id -> background); plain Bash tasks are left out.
@@ -198,19 +215,30 @@ impl TrailLog {
                         }
                         Target::File(ix)
                     }
-                    None => Target::Station(c.station),
+                    None => Target::Group(self.group(c.station, c.group)),
                 };
                 self.calls.insert(call_id.clone(), self.items.len());
                 self.items.push(Item {
                     t,
                     seq: self.last_seq,
-                    kind: Kind::Call { name: name.clone(), label: c.label, target, edit: c.edit, explore: c.explore, sub: parent.is_some(), result: None },
+                    kind: Kind::Call {
+                        name: name.clone(),
+                        label: c.label,
+                        input: input_text(&input),
+                        target,
+                        edit: c.edit,
+                        explore: c.explore,
+                        sub: parent.is_some(),
+                        result: None,
+                        output: None,
+                    },
                 });
             }
-            TranscriptEvent::ToolCallFinished { call_id, is_error, .. } => {
+            TranscriptEvent::ToolCallFinished { call_id, is_error, result: text } => {
                 if let Some(&call) = self.calls.get(call_id) {
-                    if let Kind::Call { result, .. } = &mut self.items[call].kind {
+                    if let Kind::Call { result, output, .. } = &mut self.items[call].kind {
                         *result = Some((t, *is_error));
+                        *output = Some(clip_chars(text, OUTPUT_CHARS));
                     }
                     self.push(t, Kind::Result { call, err: *is_error });
                 }
@@ -226,6 +254,33 @@ impl TrailLog {
                 }
             }
             TranscriptEvent::TaskStarted { .. } | TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } => {}
+        }
+    }
+
+    fn group(&mut self, station: Station, name: String) -> usize {
+        let n = self.groups.len();
+        let ix = *self.group_ix.entry((station, name.clone())).or_insert(n);
+        if ix == n {
+            let slot = self.groups.iter().filter(|g| g.station == station).count();
+            self.groups.push(GroupNode { station, name, slot });
+        }
+        ix
+    }
+
+    /// Whether call target `t` lies in `focus` (a station holds its groups).
+    pub fn within(&self, t: Target, focus: Target) -> bool {
+        match (t, focus) {
+            (Target::Group(g), Target::Station(s)) => self.groups.get(g).is_some_and(|g| g.station == s),
+            _ => t == focus,
+        }
+    }
+
+    /// The name of a place, for labels.
+    pub fn place_name(&self, t: Target) -> String {
+        match t {
+            Target::File(f) => self.files.get(f).map(|f| f.name.clone()).unwrap_or_default(),
+            Target::Group(g) => self.groups.get(g).map(|g| g.name.clone()).unwrap_or_default(),
+            Target::Station(s) => s.label().to_string(),
         }
     }
 
@@ -406,6 +461,8 @@ pub struct Metrics {
 struct Class {
     file: Option<String>,
     station: Station,
+    /// The kind of call within its station.
+    group: String,
     label: String,
     edit: bool,
     explore: bool,
@@ -418,7 +475,7 @@ const CHECK_WORDS: [&str; 13] = ["test", "tests", "tsc", "build", "check", "lint
 
 fn classify(name: &str, input: &serde_json::Value) -> Class {
     let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
-    let mut c = Class { file: None, station: Station::Tools, label: String::new(), edit: false, explore: false };
+    let mut c = Class { file: None, station: Station::Tools, group: name.to_string(), label: String::new(), edit: false, explore: false };
     if FILE_TOOLS.contains(&name) {
         let path = [s("file_path"), s("notebook_path"), s("path")].into_iter().find(|p| !p.is_empty()).unwrap_or("");
         let base = path.replace('\\', "/");
@@ -436,18 +493,31 @@ fn classify(name: &str, input: &serde_json::Value) -> Class {
         c.station = Station::Search;
         c.explore = true;
         c.label = [s("pattern"), s("query"), s("url")].into_iter().find(|p| !p.is_empty()).unwrap_or("").chars().take(28).collect();
+        if name == "WebFetch" {
+            let host = s("url").split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+            if !host.is_empty() {
+                c.group = host.trim_start_matches("www.").to_string();
+            }
+        }
     } else if name == "Bash" || name == "PowerShell" {
         let cmd = s("command");
         let check = cmd.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).any(|w| CHECK_WORDS.contains(&w));
         c.station = if check { Station::Check } else { Station::Shell };
         c.label = shell_label(cmd);
+        c.group = command_group(&c.label);
     } else if name == "Task" || name == "Agent" {
         c.station = Station::Agent;
         c.label = s("description").chars().take(40).collect();
+        let kind = s("subagent_type");
+        c.group = if kind.is_empty() { "agent".into() } else { kind.to_string() };
     } else if name == "Skill" {
         c.label = s("skill").chars().take(30).collect();
+        c.group = format!("/{}", c.label);
     } else if let Some(rest) = name.strip_prefix("mcp__") {
         c.label = rest.rsplit("__").next().unwrap_or(rest).chars().take(30).collect();
+        // mcp__<server>__<tool>; the server is the place.
+        let server = rest.rsplit_once("__").map(|(s, _)| s).unwrap_or(rest);
+        c.group = server.trim_start_matches("claude_ai_").to_string();
     }
     c
 }
@@ -477,6 +547,61 @@ fn shell_label(cmd: &str) -> String {
     }
     let label: String = out.join(" ").chars().take(32).collect();
     if label.is_empty() { "shell".into() } else { label }
+}
+
+/// Programs whose first word after the name says what they do (`git status`, `cargo test`).
+const SUBCOMMANDS: [&str; 22] = [
+    "git", "cargo", "npm", "pnpm", "yarn", "bun", "npx", "gh", "docker", "kubectl", "go", "dotnet", "pip", "uv", "poetry", "rustup", "make", "just", "brew", "az", "gcloud", "aws",
+];
+
+/// The place of a shell command around its station: the program, and its subcommand for tools
+/// that have them.
+fn command_group(label: &str) -> String {
+    let mut words = label.split_whitespace();
+    let Some(prog) = words.next() else { return "shell".into() };
+    let prog = prog.trim_end_matches(".exe");
+    match words.next() {
+        Some(sub) if SUBCOMMANDS.contains(&prog) && !sub.starts_with('-') => format!("{prog} {sub}"),
+        _ => prog.to_string(),
+    }
+}
+
+/// One line saying what a call did, for the zoomed log and the breakdown: the command, the
+/// pattern, the lines read, the size of an edit.
+pub fn call_line(name: &str, input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
+    let n = |k: &str| v.get(k).and_then(|x| x.as_i64());
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    let lines = |k: &str| s(k).lines().count();
+    let line = match name {
+        "Read" | "NotebookRead" => match (n("offset"), n("limit")) {
+            (Some(o), Some(l)) => format!("Read lines {}–{}", o.max(1), o.max(1) + l - 1),
+            (Some(o), None) => format!("Read from line {o}"),
+            (None, Some(l)) => format!("Read first {l} lines"),
+            _ => "Read".into(),
+        },
+        "Edit" => format!("Edit −{} +{} lines", lines("old_string"), lines("new_string")),
+        "MultiEdit" => format!("MultiEdit · {} edits", v.get("edits").and_then(|e| e.as_array()).map(|a| a.len()).unwrap_or(0)),
+        "Write" => format!("Write {} lines", lines("content")),
+        _ => crate::model::transcript::tool_summary_line(name, input),
+    };
+    line.chars().take(160).collect()
+}
+
+/// Tool input as it arrived, kept as text (pretty JSON is made when it is shown).
+fn input_text(v: &serde_json::Value) -> String {
+    if v.is_null() { String::new() } else { v.to_string() }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n…", &text[..cut])
 }
 
 /// The transcript converter marks where a message came from with a first line in parentheses.
@@ -525,8 +650,12 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(targets[0], (Target::File(0), "main.rs".into()));
-        assert_eq!(targets[2], (Target::Station(Station::Check), "cargo test".into()));
-        assert_eq!(targets[3], (Target::Station(Station::Shell), "git status".into()));
+        assert_eq!(targets[2], (Target::Group(0), "cargo test".into()));
+        assert_eq!(targets[3], (Target::Group(1), "git status".into()));
+        assert_eq!(log.groups[0], GroupNode { station: Station::Check, name: "cargo test".into(), slot: 0 });
+        assert_eq!(log.groups[1], GroupNode { station: Station::Shell, name: "git status".into(), slot: 0 });
+        assert!(log.within(Target::Group(1), Target::Station(Station::Shell)));
+        assert!(!log.within(Target::Group(0), Target::Station(Station::Shell)));
         let m = log.metrics(log.items.len(), 500);
         assert_eq!((m.calls, m.read, m.edited, m.failed), (4, 0, 1, 1));
         assert_eq!(m.state, FlowState::Flowing);
@@ -548,6 +677,23 @@ mod tests {
         log.apply(41, EventMeta { at_ms: 1_017_000, signal: Some(Signal::TurnEnded { completed: true, output_tokens: 10 }) }, &[]);
         assert_eq!(log.metrics(log.items.len(), 20_000).state, FlowState::Idle);
         assert_eq!(log.velocity(15_000, 2), vec![1, 15]);
+    }
+
+    #[test]
+    fn calls_group_by_kind_within_a_station() {
+        assert_eq!(command_group("git status"), "git status");
+        assert_eq!(command_group("git -C x"), "git");
+        assert_eq!(command_group("ls -la"), "ls");
+        assert_eq!(command_group("cargo.exe build"), "cargo build");
+        let g = |name: &str, input: &str| classify(name, &serde_json::from_str(input).unwrap()).group;
+        assert_eq!(g("WebFetch", r#"{"url":"https://www.docs.rs/x"}"#), "docs.rs");
+        assert_eq!(g("mcp__chrome-devtools__click", "{}"), "chrome-devtools");
+        assert_eq!(g("Agent", r#"{"subagent_type":"Explore"}"#), "Explore");
+        assert_eq!(g("Grep", r#"{"pattern":"x"}"#), "Grep");
+        let mut log = TrailLog::default();
+        log.apply(1, at(0), &[call("a", "Bash", r#"{"command":"git log"}"#), call("b", "Bash", r#"{"command":"git diff"}"#), call("c", "Bash", r#"{"command":"git log -5"}"#)]);
+        assert_eq!(log.groups.iter().map(|g| (g.name.as_str(), g.slot)).collect::<Vec<_>>(), vec![("git log", 0), ("git diff", 1)]);
+        assert_eq!(call_line("Read", r#"{"offset":10,"limit":5}"#), "Read lines 10–14");
     }
 
     #[test]

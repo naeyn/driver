@@ -1,8 +1,10 @@
 //! Trails: a session as an attention field. Every call moves a cursor to the file it reads or
-//! edits (on a spiral around the center) or to a station on the rim (search, shell, checks,
-//! tools, agents), leaving a fading trail. The strip above says how the session is going
-//! (flowing, exploring, drifting, looping, waiting on you), the timeline below shows its pace and
-//! seeks, and the log on the right follows what the agent says.
+//! edits (on a spiral around the center) or to one of the satellites of a station on the rim
+//! (search, shell, checks, tools, agents; one satellite per kind of call, like `git status`),
+//! leaving a fading trail. Clicking a place zooms in: a breakdown of its calls on the field and
+//! only its calls in the log. The strip above says how the session is going (flowing, exploring,
+//! drifting, looping, waiting on you), the timeline below shows its pace and seeks, and the log
+//! on the right follows what the agent says; a call in it opens its input and output in place.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
     text::TextView,
@@ -22,6 +24,7 @@ use gpui_kit::*;
 use super::common::*;
 use crate::assets::X;
 use crate::core::*;
+use crate::model::toolmd;
 use crate::model::trail::*;
 use crate::store::Store;
 
@@ -131,9 +134,45 @@ fn station_pos(s: Station) -> Pt {
 }
 
 fn file_pos(ix: usize, n: usize) -> Pt {
-    let r = 0.2 + 0.58 * ((ix as f32 + 0.5) / n.max(10) as f32).sqrt();
+    let r = 0.2 + 0.52 * ((ix as f32 + 0.5) / n.max(10) as f32).sqrt();
     let a = ix as f32 * GOLDEN - PI / 2.;
     Pt { x: r * a.cos(), y: r * a.sin() }
+}
+
+/// Satellites inside a station: the first seven fan out around the inward direction, the next
+/// eight on a second, deeper arc; later ones share the last place.
+fn group_pos(st: Station, slot: usize) -> Pt {
+    let a = st.angle().to_radians();
+    let hub = station_pos(st);
+    let (d, off) = if slot < 7 {
+        let k = slot as f32;
+        (0.11, if slot % 2 == 1 { -(k + 1.) / 2. } else { k / 2. })
+    } else {
+        let k = (slot - 7).min(7) as f32;
+        (0.2, if (slot - 7) % 2 == 0 { -(k / 2. + 0.5) } else { (k - 1.) / 2. + 0.5 })
+    };
+    let dir = a + PI + off * 0.42;
+    Pt { x: hub.x + d * dir.cos(), y: hub.y - d * dir.sin() }
+}
+
+/// Normalized field coordinates to pixels in the field's bounds (the rim is an ellipse).
+#[derive(Clone, Copy)]
+struct FieldMap {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+}
+
+impl FieldMap {
+    fn new(b: Bounds<Pixels>) -> Self {
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        FieldMap { cx: f32::from(b.origin.x) + w / 2., cy: f32::from(b.origin.y) + h / 2., rx: (w / 2. - 56.).max(40.), ry: (h / 2. - 34.).max(40.) }
+    }
+
+    fn map(&self, p: Pt) -> Point<Pixels> {
+        point(px(self.cx + p.x * self.rx), px(self.cy + p.y * self.ry))
+    }
 }
 
 fn ease(u: f32) -> f32 {
@@ -203,6 +242,8 @@ struct Anim {
     think: (f32, f32),
     caption: Option<Caption>,
     files: usize,
+    /// Groups seen so far: their station and slot.
+    groups: Vec<(Station, usize)>,
     bend: f32,
 }
 
@@ -223,6 +264,7 @@ impl Anim {
             think: (-100., 0.),
             caption: None,
             files: 0,
+            groups: Vec::new(),
             bend: 1.,
         }
     }
@@ -234,6 +276,7 @@ impl Anim {
     fn pos(&self, t: Target) -> Pt {
         match t {
             Target::File(ix) => file_pos(ix, self.files),
+            Target::Group(g) => self.groups.get(g).map(|(s, slot)| group_pos(*s, *slot)).unwrap_or_default(),
             Target::Station(s) => station_pos(s),
         }
     }
@@ -242,8 +285,14 @@ impl Anim {
         match t {
             Target::File(ix) if self.edited.contains(&ix) => Hue::Edit,
             Target::File(_) => Hue::Read,
+            Target::Group(g) => self.groups.get(g).map(|(s, _)| station_hue(*s)).unwrap_or(Hue::Tools),
             Target::Station(s) => station_hue(s),
         }
+    }
+
+    /// Calls that landed in a station's groups.
+    fn station_touches(&self, st: Station) -> u32 {
+        self.groups.iter().enumerate().filter(|(_, (s, _))| *s == st).map(|(g, _)| self.touches.get(&Target::Group(g)).copied().unwrap_or(0)).sum()
     }
 
     fn move_to(&mut self, sub: bool, to: Pt, now: f32, speed: f32) {
@@ -273,11 +322,20 @@ impl Anim {
         let item = &log.items[ix];
         match &item.kind {
             Kind::Call { target, edit, sub, .. } => {
-                if let Target::File(f) = target {
-                    self.files = self.files.max(f + 1);
-                    if *edit {
-                        self.edited.insert(*f);
+                match target {
+                    Target::File(f) => {
+                        self.files = self.files.max(f + 1);
+                        if *edit {
+                            self.edited.insert(*f);
+                        }
                     }
+                    Target::Group(g) => {
+                        while self.groups.len() <= *g {
+                            let n = &log.groups[self.groups.len()];
+                            self.groups.push((n.station, n.slot));
+                        }
+                    }
+                    Target::Station(_) => {}
                 }
                 let p = self.pos(*target);
                 self.move_to(*sub, p, now, speed);
@@ -336,10 +394,12 @@ impl Anim {
     }
 }
 
-/// A log entry: an item, or a run of calls shown as chips.
+/// A log entry: an item, a run of calls shown as chips, or (zoomed in on a place) one call as
+/// a row.
 enum Entry {
     Item(usize),
     Calls(Vec<usize>),
+    Row(usize),
 }
 
 /// Asks the session view to open an event in the transcript.
@@ -372,6 +432,16 @@ pub struct TrailsView {
     stick: bool,
     /// The newest text item, typed out from this moment.
     typing: Option<(usize, Instant)>,
+    /// Field bounds from the last paint, for hovering and clicking places.
+    field: Rc<Cell<Bounds<Pixels>>>,
+    hover: Option<Target>,
+    /// Zoomed in on a place (a station, one of its groups, a file): the breakdown shows on the
+    /// field and the log lists only its calls.
+    focus: Option<Target>,
+    /// The call whose detail is open in the log.
+    selected: Option<usize>,
+    /// Text entries shown in full.
+    expanded: HashSet<usize>,
     _tick: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -404,6 +474,11 @@ impl TrailsView {
             log_scroll: ScrollHandle::new(),
             stick: true,
             typing: None,
+            field: Rc::new(Cell::new(Bounds::default())),
+            hover: None,
+            focus: None,
+            selected: None,
+            expanded: HashSet::new(),
             _tick: tick,
             _subs: subs,
         };
@@ -568,31 +643,87 @@ impl TrailsView {
         let pal = Palette::new(cx);
         let log = self.log.read(cx);
         let mut s = Scene::default();
+        let focus = self.focus;
+        // Zoomed in: places outside the focus fade back.
+        let lit = |t: Target| focus.is_none_or(|f| t == f || log.within(t, f));
+        let touches = |t: Target| a.touches.get(&t).copied().unwrap_or(0);
         // Edge web: where attention moved between, by how often.
         let mut edges: Vec<_> = a.edges.iter().collect();
         edges.sort_by(|x, y| y.1.cmp(x.1));
         for ((p, q), n) in edges.into_iter().take(160) {
+            let dim = if lit(*p) || lit(*q) { 1. } else { 0.3 };
             let (p, q) = (a.pos(*p), a.pos(*q));
             let mid = p.lerp(q, 0.5);
-            s.edges.push((p, q, Pt { x: mid.x * 0.55, y: mid.y * 0.55 }, (0.05 + *n as f32 * 0.035).min(0.32)));
+            s.edges.push((p, q, Pt { x: mid.x * 0.55, y: mid.y * 0.55 }, (0.05 + *n as f32 * 0.035).min(0.32) * dim));
         }
         let glow = |t: Target| a.heat.get(&t).map(|(at, g)| g * (-(now - at) / 1.2).exp()).unwrap_or(0.);
         // Files: size by how often they were touched, the most touched labeled.
-        let mut ranked: Vec<(usize, u32)> = (0..a.files).map(|ix| (ix, a.touches.get(&Target::File(ix)).copied().unwrap_or(0))).collect();
+        let mut ranked: Vec<(usize, u32)> = (0..a.files).map(|ix| (ix, touches(Target::File(ix)))).collect();
         for (ix, n) in &ranked {
             let t = Target::File(*ix);
-            s.dots.push(Dot { at: a.pos(t), r: 2.2 + (*n as f32).sqrt().min(5.), color: pal.get(a.hue(t)), glow: glow(t) });
+            s.dots.push(Dot { at: a.pos(t), r: 2.2 + (*n as f32).sqrt().min(5.), color: pal.get(a.hue(t)), glow: glow(t), faded: !lit(t) });
         }
         ranked.sort_by(|x, y| y.1.cmp(&x.1));
         for (ix, _) in ranked.into_iter().take(8) {
             if let Some(f) = log.files.get(ix) {
-                s.labels.push((a.pos(Target::File(ix)), f.name.clone().into()));
+                s.labels.push((a.pos(Target::File(ix)), f.name.clone().into(), 0., !lit(Target::File(ix))));
             }
         }
+        // Satellites: each kind of call around its station, tied to it by a spoke.
+        for (g, (st, _)) in a.groups.iter().enumerate() {
+            let t = Target::Group(g);
+            let n = touches(t);
+            s.spokes.push((station_pos(*st), a.pos(t), lit(t)));
+            s.dots.push(Dot { at: a.pos(t), r: 1.8 + (n as f32).sqrt().min(4.), color: pal.get(station_hue(*st)), glow: glow(t), faded: !lit(t) });
+        }
         for st in Station::ALL {
-            let t = Target::Station(st);
-            let n = a.touches.get(&t).copied().unwrap_or(0);
-            s.stations.push((station_pos(st), st.label(), pal.get(station_hue(st)), glow(t), n));
+            let mine: Vec<(usize, u32)> = {
+                let mut v: Vec<(usize, u32)> = a.groups.iter().enumerate().filter(|(_, (s, _))| *s == st).map(|(g, _)| (g, touches(Target::Group(g)))).collect();
+                v.sort_by(|x, y| y.1.cmp(&x.1));
+                v
+            };
+            // The two busiest kinds are named; all of them when the station is in focus.
+            let all = focus == Some(Target::Station(st));
+            for (g, n) in mine.iter().take(if all { 15 } else { 2 }).filter(|(_, n)| all || *n >= 2) {
+                let t = Target::Group(*g);
+                if focus == Some(t) || self.hover == Some(t) {
+                    continue;
+                }
+                let p = a.pos(t);
+                // Labels point inward so they stay inside the field.
+                let anchor = if p.x > 0.35 { 1. } else if p.x < -0.35 { 0. } else { 0.5 };
+                s.labels.push((p, format!("{} {n}", log.groups[*g].name).into(), anchor, !lit(t)));
+            }
+            let heat = mine.iter().map(|(g, _)| glow(Target::Group(*g))).fold(0., f32::max);
+            let total: u32 = a.station_touches(st);
+            s.stations.push((station_pos(st), st.label(), pal.get(station_hue(st)), heat, total, !lit(Target::Station(st))));
+        }
+        // Marks: the place in focus, the one under the pointer and the selected call's.
+        let selected = self.selected.and_then(|ix| match log.items.get(ix).map(|i| &i.kind) {
+            Some(Kind::Call { target, .. }) => Some(*target),
+            _ => None,
+        });
+        // A place the playhead has not reached yet has no spot on the field.
+        let known = |t: &Target| match t {
+            Target::File(f) => *f < a.files,
+            Target::Group(g) => *g < a.groups.len(),
+            Target::Station(_) => true,
+        };
+        for (t, strong) in [(focus, true), (selected, true), (self.hover, false)] {
+            let Some(t) = t.filter(known) else { continue };
+            let r = match t {
+                Target::File(_) => 2.2 + (touches(t) as f32).sqrt().min(5.) + 4.,
+                Target::Group(_) => 1.8 + (touches(t) as f32).sqrt().min(4.) + 4.,
+                Target::Station(_) => 11.,
+            };
+            s.marks.push((a.pos(t), r, pal.ink.opacity(if strong { 0.9 } else { 0.5 })));
+        }
+        if let Some(t) = self.hover.or(focus.filter(|f| !matches!(f, Target::Station(_)))).filter(known) {
+            let n = match t {
+                Target::Station(st) => a.station_touches(st),
+                _ => touches(t),
+            };
+            s.tip = Some((a.pos(t), format!("{} · {n} {}", log.place_name(t), if n == 1 { "call" } else { "calls" }).into()));
         }
         for (i, (p, t, sub)) in a.trail.iter().enumerate() {
             let Some((q, _, _)) = a.trail.iter().skip(i + 1).find(|x| x.2 == *sub) else { continue };
@@ -669,7 +800,15 @@ impl TrailsView {
     fn entries(&self, cx: &App) -> Vec<Entry> {
         let log = self.log.read(cx);
         let mut out: Vec<Entry> = Vec::new();
-        for (ix, it) in log.items[..self.applied.min(log.items.len())].iter().enumerate() {
+        let items = &log.items[..self.applied.min(log.items.len())];
+        // Zoomed in: only that place's calls, one per row.
+        if let Some(f) = self.focus {
+            out.extend(items.iter().enumerate().filter(|(_, it)| matches!(&it.kind, Kind::Call { target, .. } if log.within(*target, f))).map(|(ix, _)| Entry::Row(ix)));
+            let skip = out.len().saturating_sub(LOG_ENTRIES);
+            out.drain(..skip);
+            return out;
+        }
+        for (ix, it) in items.iter().enumerate() {
             match &it.kind {
                 Kind::Call { .. } => match out.last_mut() {
                     Some(Entry::Calls(v)) => v.push(ix),
@@ -715,37 +854,36 @@ impl TrailsView {
                     }
                     _ => false,
                 };
-                let mut runs: Vec<(usize, usize)> = Vec::new();
+                let mut runs: Vec<Vec<usize>> = Vec::new();
                 for &ix in calls {
                     match runs.last_mut() {
-                        Some((first, n)) if same(*first, ix) => *n += 1,
-                        _ => runs.push((ix, 1)),
+                        Some(run) if same(run[0], ix) => run.push(ix),
+                        _ => runs.push(vec![ix]),
                     }
                 }
-                h_flex().flex_wrap().gap_1().children(runs.into_iter().filter_map(|(ix, count)| {
-                    let seq = log.items[ix].seq;
+                // The open call's detail goes under the chips.
+                let open = self.selected.and_then(|s| runs.iter().find(|r| r.contains(&s)).map(|r| (s, r.clone())));
+                let chips = h_flex().flex_wrap().gap_1().children(runs.into_iter().filter_map(|run| {
+                    let ix = run[0];
+                    let count = run.len();
                     let Kind::Call { name, label, target, sub, .. } = &log.items[ix].kind else { return None };
                     let failed = failed_at(ix);
-                    let hue = match target {
-                        Target::File(f) if self.anim.edited.contains(f) => pal.edit,
-                        Target::File(_) => pal.read,
-                        Target::Station(s) => pal.get(station_hue(*s)),
-                    };
+                    let hue = self.target_color(*target, &pal);
+                    let on = self.selected.is_some_and(|s| run.contains(&s));
                     Some(
                         h_flex()
                             .id(("trail-call", ix))
                             .flex_none()
                             .cursor_pointer()
                             .hover(|d| d.border_color(theme.muted_foreground.opacity(0.6)))
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in Transcript").build(window, cx))
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(TrailsEvent::Reveal(seq))))
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(if on { None } else { Some(ix) }, cx)))
                             .max_w(px(300.))
                             .h(px(20.))
                             .px_1p5()
                             .gap_1()
                             .rounded(theme.radius)
                             .border_1()
-                            .border_color(if failed { theme.danger.opacity(0.6) } else { theme.border })
+                            .border_color(if on { theme.foreground.opacity(0.7) } else if failed { theme.danger.opacity(0.6) } else { theme.border })
                             .bg(if failed { theme.danger.opacity(0.08) } else { theme.secondary })
                             .text_xs()
                             .child(dot(if *sub { pal.agent } else { hue }).size(px(6.)))
@@ -754,11 +892,41 @@ impl TrailsView {
                             .when(failed, |d| d.child(div().flex_none().text_color(theme.danger).child("failed")))
                             .when(count > 1, |d| d.child(div().flex_none().text_color(muted).child(format!("×{count}")))),
                     )
-                }))
-                .into_any_element()
+                }));
+                v_flex().gap_1p5().child(chips).children(open.map(|(s, run)| self.render_detail(s, &run, cx))).into_any_element()
+            }
+            Entry::Row(ix) => {
+                let ix = *ix;
+                let it = &log.items[ix];
+                let Kind::Call { name, input, target, sub, result, .. } = &it.kind else { return div().into_any_element() };
+                let done = result.filter(|(t, _)| *t as f64 <= self.play_t);
+                let on = self.selected == Some(ix);
+                let row = h_flex()
+                    .id(("trail-row", ix))
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(theme.secondary))
+                    .hover(|d| d.bg(theme.list_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(if on { None } else { Some(ix) }, cx)))
+                    .text_xs()
+                    .child(div().flex_none().w(px(44.)).font_family(theme.mono_font_family.clone()).text_color(muted).child(fmt_clock(it.t)))
+                    .child(dot(if *sub { pal.agent } else { self.target_color(*target, &pal) }).size(px(6.)))
+                    .child(div().flex_1().min_w_0().truncate().font_family(theme.mono_font_family.clone()).child(call_line(name, input)))
+                    .child(match done {
+                        Some((_, true)) => div().flex_none().text_color(theme.danger).child("failed"),
+                        Some((t, false)) => div().flex_none().text_color(muted).child(fmt_dur(t - it.t)),
+                        None => div().flex_none().text_color(muted).child("…"),
+                    });
+                v_flex().gap_1().child(row).when(on, |d| d.child(self.render_detail(ix, &[ix], cx))).into_any_element()
             }
             Entry::Item(ix) => {
                 let it = &log.items[*ix];
+                let full = self.expanded.contains(ix);
                 match &it.kind {
                     Kind::User { text, origin } => v_flex()
                         .gap_1()
@@ -769,7 +937,7 @@ impl TrailsView {
                         .border_1()
                         .border_color(theme.border)
                         .child(h_flex().gap_1p5().text_xs().text_color(muted).child(dot(pal.user).size(px(6.))).child(origin.label()))
-                        .child(div().min_w_0().max_h(px(220.)).overflow_hidden().text_sm().child(TextView::markdown(("trail-user", *ix), typed(*ix, text))))
+                        .child(div().min_w_0().when(!full, |d| d.max_h(px(220.))).overflow_hidden().text_sm().child(TextView::markdown(("trail-user", *ix), typed(*ix, text))))
                         .into_any_element(),
                     Kind::Thinking { text, sub } => h_flex()
                         .items_start()
@@ -778,11 +946,11 @@ impl TrailsView {
                         .italic()
                         .text_color(muted)
                         .child(Icon::new(X::Brain).xsmall().text_color(if *sub { pal.agent } else { pal.think }))
-                        .child(div().flex_1().min_w_0().max_h(px(160.)).overflow_hidden().child(TextView::markdown(("trail-think", *ix), typed(*ix, text))))
+                        .child(div().flex_1().min_w_0().when(!full, |d| d.max_h(px(160.))).overflow_hidden().child(TextView::markdown(("trail-think", *ix), typed(*ix, text))))
                         .into_any_element(),
                     Kind::Reply { text, sub } => div()
                         .min_w_0()
-                        .max_h(px(320.))
+                        .when(!full, |d| d.max_h(px(320.)))
                         .overflow_hidden()
                         .text_sm()
                         .when(*sub, |d| d.pl_3().border_l_2().border_color(pal.agent.opacity(0.5)).text_color(muted))
@@ -818,6 +986,270 @@ impl TrailsView {
                 }
             }
         }
+    }
+
+    fn target_color(&self, t: Target, pal: &Palette) -> Hsla {
+        match t {
+            Target::File(f) if self.anim.edited.contains(&f) => pal.edit,
+            Target::File(_) => pal.read,
+            Target::Group(g) => self.anim.groups.get(g).map(|(s, _)| pal.get(station_hue(*s))).unwrap_or(pal.get(Hue::Tools)),
+            Target::Station(s) => pal.get(station_hue(s)),
+        }
+    }
+
+    /// Opens a call's detail in the log (and stops the log following so it stays put).
+    fn select(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        self.selected = ix;
+        if ix.is_some() {
+            self.stick = false;
+        }
+        cx.notify();
+    }
+
+    fn set_focus(&mut self, t: Option<Target>, cx: &mut Context<Self>) {
+        self.focus = t;
+        self.selected = None;
+        self.stick = true;
+        cx.notify();
+    }
+
+    /// The place on the field under `p`: the nearest dot within reach.
+    fn place_at(&self, p: Point<Pixels>) -> Option<Target> {
+        let b = self.field.get();
+        if b.size.width <= px(0.) {
+            return None;
+        }
+        let fm = FieldMap::new(b);
+        let a = &self.anim;
+        let touches = |t: Target| a.touches.get(&t).copied().unwrap_or(0) as f32;
+        let places = (0..a.files)
+            .map(|f| (Target::File(f), 2.2 + touches(Target::File(f)).sqrt().min(5.)))
+            .chain((0..a.groups.len()).map(|g| (Target::Group(g), 1.8 + touches(Target::Group(g)).sqrt().min(4.))))
+            .chain(Station::ALL.into_iter().map(|s| (Target::Station(s), 7.)));
+        places
+            .filter_map(|(t, r)| {
+                let q = fm.map(a.pos(t));
+                let d = f32::from(q.x - p.x).hypot(f32::from(q.y - p.y));
+                (d <= r + 6.).then_some((t, d - r))
+            })
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .map(|(t, _)| t)
+    }
+
+    /// A call opened in the log: what went in and what came out, rendered as markdown. `run` is
+    /// the run of look-alike calls it belongs to, stepped through with ‹ ›.
+    fn render_detail(&self, ix: usize, run: &[usize], cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let log = self.log.read(cx);
+        let it = &log.items[ix];
+        let Kind::Call { name, input, target, result, output, .. } = &it.kind else { return div().into_any_element() };
+        let seq = it.seq;
+        let target = *target;
+        let done = result.filter(|(t, _)| *t as f64 <= self.play_t);
+        let workspace = self.store.read(cx).session(&self.session_id).map(|s| s.workspace.clone()).unwrap_or_default();
+        let rel = |p: &str| relative_to_workspace(p, &workspace);
+        let pos = run.iter().position(|&i| i == ix).unwrap_or(0);
+        let (prev, next) = (pos.checked_sub(1).map(|p| run[p]), run.get(pos + 1).copied());
+        let (status, status_color) = match done {
+            Some((_, true)) => ("failed".to_string(), theme.danger),
+            Some((t, false)) => (format!("took {}", fmt_dur(t - it.t)), muted),
+            None => ("running…".to_string(), muted),
+        };
+        let mono = theme.mono_font_family.clone();
+        let zoomed = self.focus.is_some_and(|f| log.within(target, f));
+        v_flex()
+            .id(("trail-detail", ix))
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .p_2()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            // Selecting text in it should not toggle anything behind it.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                    .child(
+                        div()
+                            .id(("trail-detail-place", ix))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .when(!zoomed, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.text_color(theme.foreground))
+                                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Zoom in on this place").build(window, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_focus(Some(target), cx);
+                                        this.selected = Some(ix);
+                                    }))
+                            })
+                            .child(log.place_name(target)),
+                    )
+                    .child(div().flex_1())
+                    .child(div().flex_none().font_family(mono.clone()).text_color(muted).child(format!("at {}", fmt_clock(it.t))))
+                    .child(div().flex_none().text_color(status_color).child(status))
+                    .child(Button::new(("trail-detail-close", ix)).xsmall().ghost().icon(IconName::Close).on_click(cx.listener(|this, _, _, cx| this.select(None, cx)))),
+            )
+            .child(tool_md(("trail-in", ix), toolmd::input_markdown(name, input, &rel), false, cx))
+            .child(match done {
+                Some((_, err)) => v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("Output"))
+                    .child(tool_md(("trail-out", ix), toolmd::result_markdown(name, input, output.as_deref().unwrap_or("")), err, cx)),
+                None => v_flex().child(div().text_xs().italic().text_color(muted).child("Still running at the playhead")),
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .when(run.len() > 1, |d| {
+                        d.child(Button::new(("trail-prev", ix)).xsmall().ghost().icon(IconName::ChevronLeft).disabled(prev.is_none()).on_click(cx.listener(move |this, _, _, cx| this.select(prev, cx))))
+                            .child(div().text_color(muted).child(format!("{} of {}", pos + 1, run.len())))
+                            .child(Button::new(("trail-next", ix)).xsmall().ghost().icon(IconName::ChevronRight).disabled(next.is_none()).on_click(cx.listener(move |this, _, _, cx| this.select(next, cx))))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(("trail-reveal", ix))
+                            .xsmall()
+                            .ghost()
+                            .icon(X::SquareArrowOutUpRight)
+                            .label("Open in Transcript")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(TrailsEvent::Reveal(seq)))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Zoomed in: the breakdown of the place in focus, over the field's corner. A station lists
+    /// its kinds of call; a kind or a file lists what its calls did.
+    fn render_focus_panel(&self, focus: Target, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let pal = Palette::new(cx);
+        let log = self.log.read(cx);
+        let items = &log.items[..self.applied.min(log.items.len())];
+        let failed = |r: &Option<(i64, bool)>| r.is_some_and(|(t, e)| e && t as f64 <= self.play_t);
+        // (key, label, calls, failures, color)
+        let mut rows: Vec<(Option<Target>, String, u32, u32, Hsla)> = Vec::new();
+        let mut total = 0u32;
+        let mut fails = 0u32;
+        match focus {
+            Target::Station(st) => {
+                for (g, node) in log.groups.iter().enumerate().filter(|(_, n)| n.station == st) {
+                    let (mut n, mut f) = (0, 0);
+                    for it in items {
+                        match &it.kind {
+                            Kind::Call { target: Target::Group(x), result, .. } if *x == g => {
+                                n += 1;
+                                f += failed(result) as u32;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if n > 0 {
+                        rows.push((Some(Target::Group(g)), node.name.clone(), n, f, pal.get(station_hue(st))));
+                    }
+                }
+            }
+            _ => {
+                let mut ix: HashMap<String, usize> = HashMap::new();
+                for it in items {
+                    let Kind::Call { name, input, target, result, .. } = &it.kind else { continue };
+                    if *target == focus {
+                        let line = call_line(name, input);
+                        let k = *ix.entry(line.clone()).or_insert_with(|| {
+                            rows.push((None, line, 0, 0, self.target_color(*target, &pal)));
+                            rows.len() - 1
+                        });
+                        rows[k].2 += 1;
+                        rows[k].3 += failed(result) as u32;
+                    }
+                }
+            }
+        }
+        for r in &rows {
+            total += r.2;
+            fails += r.3;
+        }
+        rows.sort_by(|a, b| b.2.cmp(&a.2));
+        let shown = 14;
+        let more = rows.len().saturating_sub(shown);
+        let max = rows.first().map(|r| r.2).unwrap_or(1).max(1) as f32;
+        let up = match focus {
+            Target::Group(g) => log.groups.get(g).map(|n| n.station),
+            _ => None,
+        };
+        let title = match focus {
+            Target::Station(st) => st.label().to_string(),
+            _ => log.place_name(focus),
+        };
+        v_flex()
+            .id("trails-focus")
+            .occlude()
+            .absolute()
+            .top_3()
+            .left_3()
+            .w(px(280.))
+            .max_h(px(360.))
+            .p_2()
+            .gap_1()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background.opacity(0.94))
+            .shadow_md()
+            .text_xs()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .when_some(up, |d, st| {
+                        d.child(
+                            Button::new("trails-focus-up")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::ChevronLeft)
+                                .tooltip(format!("Back to {}", st.label()))
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_focus(Some(Target::Station(st)), cx))),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).when(!matches!(focus, Target::Station(_)), |d| d.font_family(theme.mono_font_family.clone())).child(title))
+                    .child(div().flex_none().text_color(muted).child(format!("{total} {}", if total == 1 { "call" } else { "calls" })))
+                    .when(fails > 0, |d| d.child(div().flex_none().text_color(theme.danger).child(format!("{fails} failed"))))
+                    .child(div().flex_1())
+                    .child(Button::new("trails-focus-close").xsmall().ghost().icon(IconName::Close).tooltip("Zoom out").on_click(cx.listener(|this, _, _, cx| this.set_focus(None, cx)))),
+            )
+            .child(
+                v_flex().id("trails-focus-rows").min_h_0().overflow_y_scroll().gap_0p5().children(rows.into_iter().take(shown).enumerate().map(|(i, (key, label, n, f, color))| {
+                    h_flex()
+                        .id(("trails-focus-row", i))
+                        .gap_2()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(theme.radius)
+                        .when_some(key, |d, t| d.cursor_pointer().hover(|d| d.bg(theme.list_hover)).on_click(cx.listener(move |this, _, _, cx| this.set_focus(Some(t), cx))))
+                        .child(
+                            // A bar under the label says how it compares to the busiest.
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().absolute().top_0().bottom_0().left_0().w(relative(n as f32 / max)).rounded(px(2.)).bg(color.opacity(0.16)))
+                                .child(div().relative().px_1().truncate().font_family(theme.mono_font_family.clone()).child(label)),
+                        )
+                        .when(f > 0, |d| d.child(div().flex_none().text_color(theme.danger).child(format!("{f}✕"))))
+                        .child(div().flex_none().w(px(28.)).text_right().text_color(muted).child(n.to_string()))
+                })),
+            )
+            .when(more > 0, |d| d.child(div().px_1().text_color(muted).child(format!("+{more} more"))))
+            .into_any_element()
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> Div {
@@ -967,6 +1399,8 @@ impl Render for TrailsView {
             _ => None,
         };
 
+        let field_bounds = self.field.clone();
+        let panel = self.focus.map(|f| self.render_focus_panel(f, cx));
         let field = div()
             .relative()
             .flex_1()
@@ -976,9 +1410,35 @@ impl Render for TrailsView {
             .border_color(theme.border)
             .bg(theme.sidebar)
             .overflow_hidden()
-            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| scene.paint(bounds, window, cx)).size_full())
+            .child(
+                // Hover names a place; a click zooms in on it, or out when it is the one in focus
+                // or nothing is there.
+                div()
+                    .id("trails-field")
+                    .size_full()
+                    .when(self.hover.is_some(), |d| d.cursor_pointer())
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        let at = this.place_at(e.position);
+                        if at != this.hover {
+                            this.hover = at;
+                            cx.notify();
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.hover.is_some() {
+                            this.hover = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        let at = this.place_at(e.position());
+                        this.set_focus(if at == this.focus { None } else { at }, cx);
+                    }))
+                    .child(canvas(move |bounds, _, _| field_bounds.set(bounds), move |bounds, _, window, cx| scene.paint(bounds, window, cx)).size_full()),
+            )
             .children(banner.map(|b| div().absolute().top_3().left_0().right_0().flex().justify_center().child(b)))
-            .children(caption);
+            .children(caption)
+            .children(panel);
 
         let tl_bounds = self.timeline.clone();
         let timeline = div()
@@ -1036,26 +1496,42 @@ impl Render for TrailsView {
             let max = f32::from(self.log_scroll.max_offset().y);
             self.stick = max > 0. && off >= max - 4.;
         }
-        // Every entry opens its event in the transcript.
+        // Calls open their detail in place; words unfold to full length; the rest opens its event
+        // in the transcript.
         let rows: Vec<AnyElement> = entries
             .iter()
             .map(|e| {
                 let el = self.render_entry(e, cx);
                 let Entry::Item(ix) = e else { return el };
-                let seq = self.log.read(cx).items[*ix].seq;
+                let ix = *ix;
+                let it = &self.log.read(cx).items[ix];
+                let seq = it.seq;
+                let words = matches!(it.kind, Kind::User { .. } | Kind::Thinking { .. } | Kind::Reply { .. });
                 div()
-                    .id(("trail-item", *ix))
+                    .id(("trail-item", ix))
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .cursor_pointer()
                     .rounded(theme.radius)
                     .hover(|d| d.bg(theme.list_hover))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(TrailsEvent::Reveal(seq))))
+                    .when(!words, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in Transcript").build(window, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if words {
+                            if !this.expanded.remove(&ix) {
+                                this.expanded.insert(ix);
+                            }
+                            this.stick = false;
+                            cx.notify();
+                        } else {
+                            cx.emit(TrailsEvent::Reveal(seq));
+                        }
+                    }))
                     .child(el)
                     .into_any_element()
             })
             .collect();
+        let zoom = self.focus.map(|f| self.log.read(cx).place_name(f));
         let log_col = v_flex()
             .relative()
             .w(px(380.))
@@ -1069,10 +1545,25 @@ impl Render for TrailsView {
                     .px_4()
                     .py_2()
                     .gap_2()
-                    .child(section_label(if self.follow { "LIVE LOG" } else { "LOG AT THE PLAYHEAD" }, cx))
+                    .child(section_label(
+                        match (zoom.is_some(), self.follow) {
+                            (true, _) => "CALLS AT",
+                            (false, true) => "LIVE LOG",
+                            (false, false) => "LOG AT THE PLAYHEAD",
+                        },
+                        cx,
+                    ))
+                    .children(zoom.map(|z| div().min_w_0().truncate().text_xs().font_family(theme.mono_font_family.clone()).child(z)))
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Click an entry for its detail")),
+                    .child(if self.focus.is_some() {
+                        Button::new("trails-unzoom").xsmall().ghost().label("Show all").on_click(cx.listener(|this, _, _, cx| this.set_focus(None, cx))).into_any_element()
+                    } else {
+                        div().text_xs().text_color(theme.muted_foreground).child("Click a call for its detail").into_any_element()
+                    }),
             )
+            .when(self.focus.is_some() && entries.is_empty(), |d| {
+                d.child(div().px_4().text_xs().text_color(theme.muted_foreground).child("No calls here yet at the playhead."))
+            })
             .child(
                 v_flex()
                     .id("trails-log")
@@ -1186,6 +1677,18 @@ fn fmt_clock(ms: i64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// How long a call took: `840ms`, `3.2s`, `1:05`.
+fn fmt_dur(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.)
+    } else {
+        fmt_clock(ms)
+    }
+}
+
 // ---- painting ----------------------------------------------------------------------------------
 
 struct Dot {
@@ -1193,14 +1696,21 @@ struct Dot {
     r: f32,
     color: Hsla,
     glow: f32,
+    /// Outside the place in focus.
+    faded: bool,
 }
 
 #[derive(Default)]
 struct Scene {
     edges: Vec<(Pt, Pt, Pt, f32)>,
+    /// Station hub to satellite, and whether it is lit.
+    spokes: Vec<(Pt, Pt, bool)>,
     dots: Vec<Dot>,
-    labels: Vec<(Pt, SharedString)>,
-    stations: Vec<(Pt, &'static str, Hsla, f32, u32)>,
+    /// Text, anchor (0 left of the text at the dot, 0.5 centered, 1 ending at it), faded.
+    labels: Vec<(Pt, SharedString, f32, bool)>,
+    stations: Vec<(Pt, &'static str, Hsla, f32, u32, bool)>,
+    marks: Vec<(Pt, f32, Hsla)>,
+    tip: Option<(Pt, SharedString)>,
     trail: Vec<(Pt, Pt, f32, Hsla)>,
     cursors: Vec<(Pt, Hsla)>,
     sparks: Vec<(Pt, f32, f32, Hsla, f32)>,
@@ -1244,19 +1754,25 @@ fn stroke(window: &mut Window, width: f32, color: Hsla, build: impl FnOnce(&mut 
     }
 }
 
-fn text(window: &mut Window, cx: &mut App, at: Point<Pixels>, s: SharedString, font: &Font, size: f32, color: Hsla, center: bool) {
+/// One line of text; `anchor` 0 starts it at `at`, 0.5 centers it, 1 ends it there. With a
+/// `backing`, it sits on a rounded plate of that color.
+#[allow(clippy::too_many_arguments)]
+fn text(window: &mut Window, cx: &mut App, at: Point<Pixels>, s: SharedString, font: &Font, font_size: f32, color: Hsla, anchor: f32, backing: Option<Hsla>) {
     let run = TextRun { len: s.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
-    let line = window.text_system().shape_line(s, px(size), &[run], None);
-    let x = if center { at.x - line.width / 2. } else { at.x };
-    let _ = line.paint(point(x, at.y), px(size * 1.3), TextAlign::Left, None, window, cx);
+    let line = window.text_system().shape_line(s, px(font_size), &[run], None);
+    let x = at.x - line.width * anchor;
+    if let Some(bg) = backing {
+        let b = Bounds { origin: point(x - px(5.), at.y - px(2.)), size: size(line.width + px(10.), px(font_size * 1.3 + 4.)) };
+        window.paint_quad(quad(b, Corners::all(px(4.)), bg, Edges::all(px(0.)), transparent_black(), BorderStyle::default()));
+    }
+    let _ = line.paint(point(x, at.y), px(font_size * 1.3), TextAlign::Left, None, window, cx);
 }
 
 impl Scene {
     fn paint(self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let (cx0, cy0) = (f32::from(bounds.origin.x) + w / 2., f32::from(bounds.origin.y) + h / 2.);
-        let (rx, ry) = ((w / 2. - 56.).max(40.), (h / 2. - 34.).max(40.));
-        let map = |p: Pt| point(px(cx0 + p.x * rx), px(cy0 + p.y * ry));
+        let fm = FieldMap::new(bounds);
+        let (rx, ry) = (fm.rx, fm.ry);
+        let map = |p: Pt| fm.map(p);
         let center = map(Pt::default());
 
         // Rim guide, faint.
@@ -1286,26 +1802,47 @@ impl Scene {
                 b.curve_to(map(*q), map(*c));
             });
         }
-        for (at, label, color, heat, n) in &self.stations {
+        for (p, q, lit) in &self.spokes {
+            stroke(window, 1., self.muted.opacity(if *lit { 0.28 } else { 0.1 }), |b| {
+                b.move_to(map(*p));
+                b.line_to(map(*q));
+            });
+        }
+        for (at, label, color, heat, n, faded) in &self.stations {
             let p = map(*at);
-            glow(window, p, 6., *color, *heat);
-            ring(window, p, 6., 1.5, color.opacity(if *n > 0 { 0.9 } else { 0.35 }));
+            let k = if *faded { 0.35 } else { 1. };
+            glow(window, p, 6., *color, *heat * k);
+            ring(window, p, 6., 1.5, color.opacity(if *n > 0 { 0.9 } else { 0.35 } * k));
             let label: SharedString = if *n > 0 { format!("{label} {n}").into() } else { (*label).into() };
-            // The bottom station is labeled beside it, clear of the caption.
+            // The bottom station is labeled beside it, clear of the caption; the others outside
+            // their satellites.
             if at.y > 0.5 {
-                text(window, cx, point(p.x + px(11.), p.y - px(7.)), label, &self.font, 11., self.muted, false);
+                text(window, cx, point(p.x + px(11.), p.y - px(7.)), label, &self.font, 11., self.muted.opacity(k), 0., None);
+            } else if at.x.abs() > 0.5 {
+                // Beside it, on the rim's outer side.
+                let x = p.x + px(10. * at.x.signum());
+                text(window, cx, point(x, p.y - px(7.)), label, &self.font, 11., self.muted.opacity(k), if at.x > 0. { 0. } else { 1. }, None);
             } else {
-                text(window, cx, point(p.x, p.y - px(24.)), label, &self.font, 11., self.muted, true);
+                text(window, cx, point(p.x, p.y - px(24.)), label, &self.font, 11., self.muted.opacity(k), 0.5, None);
             }
         }
         for d in &self.dots {
             let p = map(d.at);
-            glow(window, p, d.r, d.color, d.glow);
-            circle(window, p, d.r, d.color.opacity(0.85));
+            if !d.faded {
+                glow(window, p, d.r, d.color, d.glow);
+            }
+            circle(window, p, d.r, d.color.opacity(if d.faded { 0.22 } else { 0.85 }));
         }
-        for (at, name) in &self.labels {
+        for (at, name, anchor, faded) in &self.labels {
             let p = map(*at);
-            text(window, cx, point(p.x + px(9.), p.y - px(7.)), name.clone(), &self.mono, 10.5, self.muted, false);
+            let x = p.x + px(9. * (1. - 2. * anchor));
+            // Centered labels sit on the side away from their station: under the top one's
+            // satellites, over the bottom one's.
+            let y = if *anchor != 0.5 { p.y - px(7.) } else if at.y > 0. { p.y - px(21.) } else { p.y + px(7.) };
+            text(window, cx, point(x, y), name.clone(), &self.mono, 10.5, self.muted.opacity(if *faded { 0.35 } else { 1. }), *anchor, None);
+        }
+        for (at, r, color) in &self.marks {
+            ring(window, map(*at), *r, 1.5, *color);
         }
         // Trails: a soft wide pass under a thin bright one.
         for (p, q, alpha, color) in &self.trail {
@@ -1330,6 +1867,12 @@ impl Scene {
         }
         if self.dim > 0. {
             window.paint_quad(fill(bounds, self.bg.opacity(self.dim)));
+        }
+        // The place under the pointer (or in focus), named on a plate above it.
+        if let Some((at, label)) = self.tip {
+            let p = map(at);
+            let anchor = if at.x > 0.5 { 1. } else if at.x < -0.5 { 0. } else { 0.5 };
+            text(window, cx, point(p.x, p.y - px(28.)), label, &self.mono, 11., self.ink, anchor, Some(self.bg.opacity(0.92)));
         }
         // Waiting: a timer arc around the center, one turn a minute.
         if let Some(secs) = self.wait {

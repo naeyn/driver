@@ -23,6 +23,7 @@ use super::trails::{TrailsEvent, TrailsView};
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
+use crate::model::toolmd;
 use crate::model::trail::TrailLog;
 use crate::model::transcript::{NodeKind, Part, RowUpdate, Transcript, clip_summary, tool_summary, tool_summary_line, usage_line};
 use crate::store::{self, Store, StoreEvent};
@@ -964,20 +965,21 @@ impl SessionView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(row.node, cx)));
                 let details = open.then(|| {
+                    let rel = |p: &str| relative_to_workspace(p, &workspace);
                     v_flex()
                         .pl(px(24.))
                         .pt_1p5()
                         .gap_1p5()
                         .child(section_label("Input", cx))
-                        .child(code_block(clip(input), cx))
+                        .child(tool_md(("tool-in", row.node), toolmd::input_markdown(name, input, &rel), false, cx))
                         .when(!has_children, |d| match result {
-                            Some(r) => d.child(section_label("Result", cx)).child(result_block(r, *is_error, cx)),
+                            Some(r) => d.child(section_label("Result", cx)).child(tool_md(("tool-out", row.node), toolmd::result_markdown(name, input, r), *is_error, cx)),
                             None => d,
                         })
                 });
                 v_flex().child(header).children(details).into_any_element()
             }
-            (NodeKind::Tool { result, is_error, name, .. }, Part::ToolResult) => v_flex()
+            (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => v_flex()
                 .gap_1p5()
                 .child(
                     h_flex()
@@ -987,7 +989,7 @@ impl SessionView {
                         .child(Icon::new(X::CornerDownLeft).xsmall())
                         .child(format!("{name} result")),
                 )
-                .child(result_block(result.as_deref().unwrap_or(""), *is_error, cx))
+                .child(tool_md(("tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx))
                 .into_any_element(),
             (NodeKind::TurnEnd { usage }, _) => h_flex()
                 .gap_2()
@@ -1708,11 +1710,6 @@ pub fn clip(text: &str) -> String {
         out.push_str(&format!("\n… {} more lines", total - MAX_BLOCK_LINES));
     }
     out
-}
-
-fn result_block(text: &str, is_error: bool, cx: &App) -> Div {
-    let b = code_block(clip(text), cx);
-    if is_error { b.border_color(cx.theme().danger.opacity(0.6)).bg(cx.theme().danger.opacity(0.06)) } else { b }
 }
 
 #[cfg(test)]
