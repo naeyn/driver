@@ -1227,7 +1227,12 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                             },
                         );
                     }
+                    // A target update (accepted proposal) that waited for this turn.
+                    crate::review::propagate::drain_pending(&app, &s).await;
                 });
+            } else if rec.workspace.kind == WorkspaceKind::Worktree {
+                let (app, s) = (app.clone(), s.clone());
+                tokio::spawn(async move { crate::review::propagate::drain_pending(&app, &s).await });
             }
         }
         _ => {}
@@ -1311,6 +1316,7 @@ fn on_exit(
                 if let Err(e) = flow::on_turn_end(&app, &s, None).await {
                     tracing::warn!("session {}: queueing after exit failed: {e}", s.id);
                 }
+                crate::review::propagate::drain_pending(&app, &s).await;
             });
         }
     } else {

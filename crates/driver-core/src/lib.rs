@@ -29,6 +29,7 @@ pub mod audit;
 pub mod auth;
 pub mod board;
 pub mod bridge;
+pub mod btw;
 pub mod cleanup;
 pub mod client;
 pub mod diffutil;

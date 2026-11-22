@@ -74,8 +74,30 @@ pub struct Store {
     /// The last merge the review view sent: a `dirty_overlap` refusal offers to send it
     /// again with the user's edits stashed.
     pub last_merge: Option<PendingMerge>,
+    /// The `/btw` side question of each session (one at a time; see [`Store::ask_btw`]).
+    pub btw: std::collections::HashMap<SessionId, BtwCard>,
+    /// `btw.done` answers that arrived before their `session.btw` call returned the id.
+    btw_early: Vec<BtwAnswer>,
+    btw_seq: u64,
     _events: Task<()>,
 }
+
+/// A `/btw` side question shown above a session's message field until dismissed; a new
+/// question replaces it.
+#[derive(Clone, Debug)]
+pub struct BtwCard {
+    pub question: String,
+    /// The core's id, once `session.btw` returned.
+    pub btw_id: Option<String>,
+    /// `None` while the answer is being written.
+    pub answer: Option<BtwAnswer>,
+    /// Which ask this is (a reply to an older one is dropped).
+    seq: u64,
+}
+
+/// How long the card waits for `btw.done` (the core gives up after five minutes and answers
+/// with an error; this covers a lost notification).
+const BTW_WAIT: std::time::Duration = std::time::Duration::from_secs(330);
 
 impl EventEmitter<StoreEvent> for Store {}
 
@@ -115,6 +137,9 @@ impl Store {
             init_status: Default::default(),
             resolving: Default::default(),
             last_merge: None,
+            btw: Default::default(),
+            btw_early: Vec::new(),
+            btw_seq: 0,
             _events: events,
         };
         this.refresh_recent(cx);
@@ -207,6 +232,8 @@ impl Store {
         if changed {
             self.plugins.clear();
             self.init_outcomes.clear();
+            self.btw.clear();
+            self.btw_early.clear();
             self.init_status = InitStatusInfo::default();
             cx.emit(StoreEvent::ProjectOpened);
         }
@@ -358,6 +385,18 @@ impl Store {
                 cx.emit(StoreEvent::InitOutcome);
             }
             CoreEvent::InitStatus(status) => self.init_status = status,
+            CoreEvent::BtwDone(a) => {
+                match self.btw.values_mut().find(|c| c.btw_id.as_deref() == Some(a.btw_id.as_str())) {
+                    Some(card) => card.answer = Some(a),
+                    None => {
+                        self.btw_early.push(a);
+                        if self.btw_early.len() > 16 {
+                            self.btw_early.remove(0);
+                        }
+                        return false;
+                    }
+                }
+            }
             CoreEvent::ChecksUpdated { changeset_id, revision, running, results } => match changeset_id {
                 Some(id) => {
                     if !apply_checks(&mut self.changesets, &id, revision, running, results) {
@@ -418,6 +457,73 @@ impl Store {
 
     /// The changeset is being brought up to date in its session: "Resolve in session" is on its
     /// way to the core, or the changeset still conflicts while its session works on it.
+    /// `/btw`: asks the core a side question about `session` (`session.btw`); the card shows
+    /// a spinner until the answer arrives. Replaces the session's previous card.
+    pub fn ask_btw(&mut self, session: SessionId, question: String, cx: &mut Context<Self>) {
+        let fut = self.core.session_btw(session.clone(), question.clone());
+        self.btw_seq += 1;
+        let seq = self.btw_seq;
+        self.btw.insert(session.clone(), BtwCard { question, btw_id: None, answer: None, seq });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = fut.await;
+            this.update(cx, |s, cx| {
+                let Some(card) = s.btw.get_mut(&session).filter(|c| c.seq == seq) else { return };
+                match res {
+                    Ok(id) => {
+                        if let Some(i) = s.btw_early.iter().position(|a| a.btw_id == id) {
+                            card.answer = Some(s.btw_early.remove(i));
+                        }
+                        card.btw_id = Some(id.clone());
+                        if card.answer.is_none() {
+                            s.expire_btw(session, id, cx);
+                        }
+                    }
+                    Err(e) => {
+                        card.answer = Some(BtwAnswer {
+                            btw_id: String::new(),
+                            session_id: session,
+                            text: String::new(),
+                            cost_usd: 0.0,
+                            error: Some(format!("{e:#}")),
+                        })
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Gives up on `btw_id` after [`BTW_WAIT`] if no answer came.
+    fn expire_btw(&self, session: SessionId, btw_id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BTW_WAIT).await;
+            this.update(cx, |s, cx| {
+                let Some(card) = s.btw.get_mut(&session) else { return };
+                if card.btw_id.as_deref() == Some(btw_id.as_str()) && card.answer.is_none() {
+                    card.answer = Some(BtwAnswer {
+                        btw_id,
+                        session_id: session,
+                        text: String::new(),
+                        cost_usd: 0.0,
+                        error: Some("No answer arrived.".into()),
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_btw(&mut self, session: &str, cx: &mut Context<Self>) {
+        if self.btw.remove(session).is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn is_resolving(&self, cs: &Changeset) -> bool {
         resolving_in(&self.resolving, &self.sessions, cs)
     }

@@ -1474,6 +1474,45 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
+    /// A canned answer after a moment; `@fail <why>` answers with an error.
+    fn session_btw(&self, session: SessionId, question: String) -> CoreResult<String> {
+        let inner = self.inner.clone();
+        let Some(s) = inner.session(&session) else {
+            return ready(Err(anyhow::anyhow!("unknown session {session}")));
+        };
+        if question.trim().is_empty() {
+            return ready(Err(CoreError { code: -32602, message: "the side question is empty".into(), refusal: None }.into()));
+        }
+        let btw_id = inner.next_id("btw");
+        let id = btw_id.clone();
+        let finish = move || {
+            if inner.options.live {
+                thread::sleep(Duration::from_millis(1200));
+            }
+            let q = question.trim();
+            let (text, error) = match q.strip_prefix("@fail") {
+                Some(why) => (String::new(), Some(why.trim().to_string())),
+                None => (
+                    format!(
+                        "**Side answer** about *{}*: the agent is working on it as asked.
+
+- You asked: {q}
+- Nothing was sent to the agent.",
+                        s.title
+                    ),
+                    None,
+                ),
+            };
+            inner.emit(CoreEvent::BtwDone(BtwAnswer { btw_id: id, session_id: s.id.clone(), text, cost_usd: 0.0021, error }));
+        };
+        if self.inner.options.live {
+            thread::spawn(finish);
+        } else {
+            finish();
+        }
+        ready(Ok(btw_id))
+    }
+
     fn quick_list(&self) -> CoreResult<QuickChats> {
         ready(Ok(quick_chats(&self.inner.state.lock().sessions)))
     }

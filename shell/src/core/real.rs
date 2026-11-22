@@ -408,6 +408,18 @@ impl Inner {
                     }));
                 }
             }
+            "btw.done" => {
+                let Some(n) = parse::<p::notifications::BtwDoneParams>(method, params) else { return };
+                if self.mirror.lock().ours(&n.project_id) {
+                    self.emit(CoreEvent::BtwDone(BtwAnswer {
+                        btw_id: n.btw_id,
+                        session_id: n.session_id.0,
+                        text: n.text,
+                        cost_usd: n.usage.cost_usd,
+                        error: n.error,
+                    }));
+                }
+            }
             "session.draft" => {
                 let Some(n) = parse::<p::notifications::SessionDraftParams>(method, params) else { return };
                 if self.mirror.lock().ours(&n.project_id) {
@@ -1210,6 +1222,15 @@ impl CoreClient for RealCore {
                 .await?;
             inner.upsert_session(s);
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn session_btw(&self, session: SessionId, question: String) -> CoreResult<String> {
+        let inner = self.inner.clone();
+        async move {
+            let r = inner.call::<m::SessionBtw>(m::SessionBtwParams { session_id: session.into(), question }).await?;
+            Ok(r.btw_id)
         }
         .boxed()
     }

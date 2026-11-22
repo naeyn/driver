@@ -400,6 +400,7 @@ pub async fn dispatch(
         InitStatus => |p| audit::init::status(app, p),
         InitOutcomeGet => |p| audit::init::outcome(app, p),
         InitApply => |p| audit::init::apply(app, p),
+        SessionBtw => |p| crate::btw::ask(app, p),
 
         EventsQuery => |p: EventsQueryParams| async move {
             let ctx = app.project(&p.project_id)?;

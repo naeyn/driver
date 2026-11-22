@@ -815,6 +815,25 @@ impl Render for SettingsView {
                                 "On: the session gets the same request as Resolve in session, without you pressing it. Off: only the Inbox item.",
                             )),
                         cx,
+                    ))
+                    .child(Self::row(
+                        "Accepted proposals",
+                        Some("When you accept an audit proposal.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                Switch::new("settings-commit-proposals")
+                                    .checked(s.commit_accepted_proposals)
+                                    .label("Commit them and update the sessions' branches")
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, move |s| s.commit_accepted_proposals = on);
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "On: only the proposal's files are committed on the checked-out branch, and running sessions get them merged in at their next pause. Off: the files stay uncommitted in your checkout.",
+                            )),
+                        cx,
                     )),
             )
             .child(

@@ -177,6 +177,125 @@ pub trait BackendAdapter: Send + Sync {
         spec.resume = Some(backend_session_id.to_string());
         self.start(spec).await
     }
+    /// Whether [`BackendAdapter::side_question`] is implemented.
+    fn answers_side_questions(&self) -> bool {
+        false
+    }
+    /// Answer a side question about a conversation (`session.btw`) in a throwaway,
+    /// read-only fork of it: the conversation itself is not changed. Backends that
+    /// cannot fork a conversation refuse.
+    async fn side_question(&self, q: SideQuestion) -> CoreResult<SideAnswer> {
+        let _ = q;
+        Err(CoreError::backend(format!(
+            "{} cannot answer side questions (/btw)",
+            self.info().name
+        )))
+    }
+}
+
+/// A `/btw` question for [`BackendAdapter::side_question`].
+#[derive(Clone, Debug)]
+pub struct SideQuestion {
+    /// The conversation to fork.
+    pub backend_session_id: String,
+    /// Where the fork runs (the session's workspace).
+    pub workspace: PathBuf,
+    pub model: Option<String>,
+    pub question: String,
+    /// Wall-clock limit; the fork is killed after it.
+    pub timeout: std::time::Duration,
+}
+
+/// The answer to a [`SideQuestion`].
+#[derive(Clone, Debug, Default)]
+pub struct SideAnswer {
+    pub text: String,
+    pub usage: driver_proto::Usage,
+}
+
+/// Send `question` to a freshly started side-question process and collect its answer:
+/// the turn's final text (else all top-level assistant text), its usage, or the error.
+/// The process is killed after `timeout`, and shut down once the turn ended.
+pub async fn collect_side_answer(
+    started: StartedSession,
+    question: &str,
+    timeout: std::time::Duration,
+) -> CoreResult<SideAnswer> {
+    let StartedSession {
+        handle, mut events, ..
+    } = started;
+    handle.send(question).await?;
+    let collect = async {
+        let mut said = String::new();
+        let mut stderr: Vec<String> = Vec::new();
+        while let Some(ev) = events.recv().await {
+            match ev {
+                AdapterEvent::Record(EventData::AssistantText {
+                    text,
+                    parent_tool_use_id: None,
+                }) => {
+                    if !said.is_empty() {
+                        said.push_str("
+
+");
+                    }
+                    said.push_str(text.trim());
+                }
+                AdapterEvent::Record(EventData::TurnEnded {
+                    outcome,
+                    result,
+                    usage,
+                    error,
+                    ..
+                }) => {
+                    if outcome == driver_proto::TurnOutcome::Error {
+                        let why = error
+                            .or(result)
+                            .unwrap_or_else(|| "the side question failed".into());
+                        return Err(CoreError::backend(why));
+                    }
+                    let text = result
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or(said);
+                    return Ok(SideAnswer { text, usage });
+                }
+                AdapterEvent::Stderr(line) => {
+                    stderr.push(line);
+                    if stderr.len() > 5 {
+                        stderr.remove(0);
+                    }
+                }
+                AdapterEvent::Exited { code, error } => {
+                    let why = error.unwrap_or_else(|| {
+                        let tail = stderr.join("
+");
+                        format!(
+                            "the backend exited (code {}) before answering{}{}",
+                            code.map(|c| c.to_string()).unwrap_or("?".into()),
+                            if tail.is_empty() { "" } else { ": " },
+                            tail
+                        )
+                    });
+                    return Err(CoreError::backend(why));
+                }
+                _ => {}
+            }
+        }
+        Err(CoreError::backend("the backend stopped before answering"))
+    };
+    match tokio::time::timeout(timeout, collect).await {
+        Ok(r) => {
+            handle.shutdown(std::time::Duration::from_secs(5)).await;
+            r
+        }
+        Err(_) => {
+            handle.kill();
+            Err(CoreError::backend(format!(
+                "no answer within {} s",
+                timeout.as_secs()
+            )))
+        }
+    }
 }
 
 /// One live backend process.

@@ -327,6 +327,11 @@ methods! {
     /// `outcome.plugin_suggestions`). Skill proposals of the outcome are ordinary
     /// proposals (inbox, `proposal.decide`).
     InitApply = "init.apply" (InitApplyParams) -> InitApplyResult;
+
+    /// `/btw`: a side question about a session. The core forks the session's backend
+    /// conversation read-only (it never changes the session or its transcript) and
+    /// answers with `btw.done`. Works while the session is idle or mid-turn.
+    SessionBtw = "session.btw" (SessionBtwParams) -> SessionBtwResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,6 +1134,20 @@ pub struct ProposalDecideResult {
     /// Accept: what was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ApplyOutcome>,
+    /// Accept: the commit of the written files (setting `commit_accepted_proposals`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<ProposalCommit>,
+    /// Accept: why the written files were not committed, when the setting is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_skipped: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProposalCommit {
+    pub commit: String,
+    pub branch: String,
+    /// Repository-relative paths in the commit.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1470,4 +1489,19 @@ pub struct InitExtraCard {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InitApplyResult {
     pub cards: Vec<Card>,
+}
+
+// ---------------------------------------------------------------------------
+// /btw side questions
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionBtwParams {
+    pub session_id: SessionId,
+    pub question: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionBtwResult {
+    /// Matches `btw.done`.
+    pub btw_id: String,
 }

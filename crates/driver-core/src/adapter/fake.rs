@@ -42,7 +42,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, watch};
 
-use crate::adapter::{AdapterEvent, BackendAdapter, BackendSession, SessionSpec, StartedSession};
+use crate::adapter::{
+    AdapterEvent, BackendAdapter, BackendSession, SessionSpec, SideAnswer, SideQuestion, StartedSession,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::util;
 
@@ -85,6 +87,34 @@ impl BackendAdapter for FakeAdapter {
             efforts: driver_proto::Effort::ALL.to_vec(),
             advisor_models: vec!["fake-advisor".into()],
         }
+    }
+
+    fn answers_side_questions(&self) -> bool {
+        true
+    }
+
+    /// `/btw`: answers `btw (<model>) <conversation>: <question>` after 50 ms, or
+    /// fails when the question starts with `@fail`.
+    async fn side_question(&self, q: SideQuestion) -> CoreResult<SideAnswer> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(why) = q.question.trim().strip_prefix("@fail") {
+            return Err(CoreError::backend(why.trim().to_string()));
+        }
+        Ok(SideAnswer {
+            text: format!(
+                "btw ({}) {}: {}",
+                q.model.as_deref().unwrap_or("default"),
+                q.backend_session_id,
+                q.question.trim()
+            ),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 1,
+                cost_usd: FAKE_TURN_COST,
+                turns: 1,
+                ..Usage::default()
+            },
+        })
     }
 
     async fn start(&self, spec: SessionSpec) -> CoreResult<StartedSession> {

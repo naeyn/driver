@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use driver_proto::{BackendCapabilities, BackendId, BackendInfo};
 
-use crate::adapter::{BackendAdapter, SessionSpec, StartedSession};
+use crate::adapter::{BackendAdapter, SessionSpec, SideAnswer, SideQuestion, StartedSession};
 use crate::error::{CoreError, CoreResult};
 use crate::util;
 
@@ -292,6 +292,28 @@ impl BackendAdapter for ClaudeAdapter {
                 .push(driver_proto::EventData::ClassifierInactive { reason });
         }
         Ok(started)
+    }
+
+    fn answers_side_questions(&self) -> bool {
+        true
+    }
+
+    async fn side_question(&self, q: SideQuestion) -> CoreResult<SideAnswer> {
+        let bin = self
+            .bin()
+            .ok_or_else(|| CoreError::backend(not_found_message()))?;
+        let argv = args::btw_args(&q.backend_session_id, q.model.as_deref());
+        let started = process::spawn(&bin, argv, &q.workspace, Vec::new()).await?;
+        crate::adapter::collect_side_answer(started, &q.question, q.timeout)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if is_login_error(&msg) {
+                    CoreError::backend(login_message(&msg))
+                } else {
+                    e
+                }
+            })
     }
 }
 

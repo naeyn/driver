@@ -94,6 +94,12 @@ pub struct ProjectSettings {
     /// its own (`review.resolve_conflicts`). Off: only the inbox item. Default `true`.
     #[serde(default = "default_true")]
     pub auto_resolve_conflicts: bool,
+    /// After `proposal.decide` applied an accepted proposal to the checkout, commit exactly
+    /// the files it wrote (as the repo user, `Driver: apply proposal "<title>"`) when the
+    /// checkout is on the sessions' target branch and none of those files had uncommitted
+    /// changes; then bring idle worktree sessions on that branch up to date. Default `true`.
+    #[serde(default = "default_true")]
+    pub commit_accepted_proposals: bool,
 }
 
 /// Default of [`ProjectSettings::worktree_setup_timeout_secs`].
@@ -136,6 +142,7 @@ impl Default for ProjectSettings {
             worktree_setup: None,
             worktree_setup_timeout_secs: None,
             auto_resolve_conflicts: true,
+            commit_accepted_proposals: true,
         }
     }
 }

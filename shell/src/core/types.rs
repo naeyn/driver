@@ -154,6 +154,9 @@ pub struct ProjectSettings {
     pub worktree_setup: Option<String>,
     /// A changeset that newly conflicts after a merge goes back to its idle session on its own.
     pub auto_resolve_conflicts: bool,
+    /// An accepted audit proposal is committed on the checkout's branch and merged into the
+    /// worktree sessions based on it.
+    pub commit_accepted_proposals: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -757,6 +760,19 @@ pub enum CoreEvent {
     ChecksUpdated { changeset_id: Option<ChangesetId>, revision: Option<u32>, running: bool, results: Option<Vec<audit::CheckResult>> },
     /// A proposal was filed or decided (`proposal.updated`).
     ProposalUpdated(Box<audit::Proposal>),
+    /// The answer to a `/btw` side question (`btw.done`).
+    BtwDone(BtwAnswer),
+}
+
+/// The answer to a `/btw` side question (`session.btw` → `btw.done`). `error`: the question
+/// could not be answered (`text` is then empty).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtwAnswer {
+    pub btw_id: String,
+    pub session_id: SessionId,
+    pub text: String,
+    pub cost_usd: f64,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -184,6 +184,12 @@ pub trait CoreClient: Send + Sync + 'static {
     ) -> CoreResult<()> {
         unsupported("session.set_options")
     }
+    /// `session.btw`: a side question about the session, answered by a read-only fork of its
+    /// conversation without disturbing it (idle or mid-turn). Returns the `btw_id`; the answer
+    /// arrives as `CoreEvent::BtwDone`.
+    fn session_btw(&self, _session: SessionId, _question: String) -> CoreResult<String> {
+        unsupported("session.btw")
+    }
     /// `quick.list`: the active quick chat and the archived ones (newest first). The shell gets
     /// the same from the project snapshot and `session.upserted`; this is for re-reads.
     #[allow(dead_code)]

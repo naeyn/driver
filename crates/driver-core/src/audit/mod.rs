@@ -611,9 +611,14 @@ pub async fn decide(
         }
     })
     .await?;
+    drop(_g);
     if preset_changed {
         let view = app.project_view(&p).await;
         app.bus.publish::<ProjectUpdated>(Some(&p.id), None, &view);
+    }
+    // Existing worktree sessions on that branch take the commit in (in the background).
+    if let Some(c) = &res.commit {
+        crate::review::propagate::spawn_propagation(app, &p, c.branch.clone());
     }
     Ok(res)
 }
@@ -652,6 +657,8 @@ fn reject_sync(
     Ok(ProposalDecideResult {
         proposal: prop,
         outcome: None,
+        commit: None,
+        commit_skipped: None,
     })
 }
 
@@ -732,6 +739,8 @@ fn accept_sync(
     if note.is_some() {
         prop.decision_note = note;
     }
+    // What the user had uncommitted before the apply: those files are not committed.
+    let dirty = crate::review::propagate::dirty_before(p);
     // Write first: when the target changed since (stale) nothing is saved and the
     // proposal stays pending.
     let backup = store.backup_dir(&prop.id).map_err(proposal_err)?;
@@ -782,6 +791,8 @@ fn accept_sync(
             },
         );
     }
+    let (commit, commit_skipped) =
+        crate::review::propagate::commit_accepted(app, p, &prop.id, &prop.title, &paths, dirty);
     if !paths.is_empty() {
         publish_instructions(app, p, paths);
     }
@@ -794,6 +805,8 @@ fn accept_sync(
         ProposalDecideResult {
             proposal: prop,
             outcome: Some(outcome),
+            commit,
+            commit_skipped,
         },
         preset_changed,
     ))

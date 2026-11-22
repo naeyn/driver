@@ -49,6 +49,7 @@ pub fn project(root: &Path) -> ProjectInfo {
             permission_classifier: false,
             worktree_setup: None,
             auto_resolve_conflicts: true,
+            commit_accepted_proposals: true,
         },
         has_commits: true,
     }

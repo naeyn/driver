@@ -435,6 +435,35 @@ pub enum EventData {
         trigger: HintTrigger,
         title: String,
     },
+    /// The files an accepted proposal wrote were committed on the checkout's branch
+    /// (setting `commit_accepted_proposals`).
+    ProposalCommitted {
+        proposal_id: String,
+        commit: String,
+        branch: String,
+        /// Repository-relative paths in the commit.
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// The core merged the target branch into this session's branch (an accepted
+    /// proposal was committed there). Session-scoped.
+    BranchUpdated {
+        /// The branch merged in.
+        target: String,
+        /// The session branch's new tip.
+        commit: String,
+        /// Why, for the transcript line.
+        reason: String,
+    },
+    /// A `/btw` side question was answered (`session.btw`). Session-scoped, but not a
+    /// transcript line: it carries only the cost of the forked run.
+    SideQuestion {
+        btw_id: String,
+        #[serde(default)]
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 impl EventData {
@@ -482,6 +511,9 @@ impl EventData {
             EventData::ProposalDecided { .. } => "proposal_decided",
             EventData::ProposalApplied { .. } => "proposal_applied",
             EventData::HintRaised { .. } => "hint_raised",
+            EventData::ProposalCommitted { .. } => "proposal_committed",
+            EventData::BranchUpdated { .. } => "branch_updated",
+            EventData::SideQuestion { .. } => "side_question",
         }
     }
 }

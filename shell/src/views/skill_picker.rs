@@ -1,6 +1,7 @@
 //! The `/` skill picker of the session message field. While the field holds only `/word`, it
 //! lists the skills the session's agent can use: the names its backend reported at start
-//! (plugin and user skills included) plus the project's skills, with their descriptions.
+//! (plugin and user skills included) plus the project's skills, with their descriptions, and
+//! Driver's own commands ([`BUILTINS`]: `/btw`).
 //! Up/Down choose, Enter or Tab insert `/name `, Esc closes it until the text changes.
 
 use gpui_kit::component::{v_flex, ActiveTheme as _};
@@ -15,6 +16,10 @@ pub struct SkillChoice {
 
 /// Rows shown at once.
 const MAX_ROWS: usize = 8;
+
+/// Commands of Driver itself, offered beside the skills (the session view handles them;
+/// they never reach the agent as typed).
+pub const BUILTINS: &[(&str, &str)] = &[("btw", "Ask a quick question without interrupting the agent")];
 
 #[derive(Default)]
 pub struct SkillPicker {
@@ -62,6 +67,11 @@ impl SkillPicker {
         let described = |name: &str| self.known.iter().find(|k| k.name == name).map(|k| k.description.clone()).unwrap_or_default();
         let mut all: Vec<SkillChoice> = self.session.iter().map(|n| SkillChoice { name: n.clone(), description: described(n) }).collect();
         all.extend(self.known.iter().filter(|k| !self.session.contains(&k.name)).cloned());
+        for (name, description) in BUILTINS {
+            if !all.iter().any(|c| c.name == *name) {
+                all.push(SkillChoice { name: name.to_string(), description: description.to_string() });
+            }
+        }
         let mut ranked: Vec<(u8, SkillChoice)> = all
             .into_iter()
             .filter_map(|c| {
@@ -162,7 +172,8 @@ mod tests {
     #[test]
     fn opens_only_on_a_leading_word() {
         let p = picker();
-        assert_eq!(p.matches("/").len(), 4);
+        assert_eq!(p.matches("/").len(), 5);
+        assert_eq!(p.matches("/bt")[0].name, "btw");
         assert!(p.matches("hello /re").is_empty());
         assert!(p.matches("/release-notes now").is_empty());
     }

@@ -228,6 +228,50 @@ fn merge_list(args: &mut Vec<String>, flag: &str, items: Vec<String>) {
     }
 }
 
+// ---------------------------------------------------------------------- /btw
+
+/// Tools a side question may use: reading and searching, nothing that changes files
+/// or runs commands.
+pub const BTW_TOOLS: &str = "Read,Grep,Glob";
+
+/// Appended to the system prompt of a side question.
+pub const BTW_SYSTEM_HINT: &str = "The user is asking a quick side question about this \
+     conversation. Answer the side question briefly; do not change anything (no edits, no \
+     commands), and do not continue the task.";
+
+/// Command line for a `/btw` side question: a throwaway fork of the conversation
+/// (`--fork-session --no-session-persistence`, so the session's own transcript is not
+/// touched and nothing is saved), read-only tools, no MCP servers (so no bridge and no
+/// permission prompt tool: anything else is refused), the session's model. The question
+/// is sent on stdin as one stream-json user message.
+pub fn btw_args(backend_session_id: &str, model: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--resume",
+        backend_session_id,
+        "--fork-session",
+        "--no-session-persistence",
+        "--tools",
+        BTW_TOOLS,
+        "--strict-mcp-config",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(m) = model.filter(|m| !m.is_empty()) {
+        args.push("--model".into());
+        args.push(m.to_string());
+    }
+    args.push("--append-system-prompt".into());
+    args.push(BTW_SYSTEM_HINT.into());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +559,23 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "Edit"));
+    }
+
+    #[test]
+    fn btw_forks_read_only_without_mcp() {
+        let a = btw_args("abc-123", Some("haiku"));
+        let pos = |f: &str| a.iter().position(|x| x == f);
+        assert_eq!(a[pos("--resume").unwrap() + 1], "abc-123");
+        assert!(pos("--fork-session").is_some());
+        assert!(pos("--no-session-persistence").is_some());
+        assert!(pos("--strict-mcp-config").is_some());
+        assert_eq!(a[pos("--tools").unwrap() + 1], "Read,Grep,Glob");
+        assert_eq!(a[pos("--model").unwrap() + 1], "haiku");
+        assert!(a[pos("--append-system-prompt").unwrap() + 1].contains("do not change anything"));
+        for absent in ["--mcp-config", "--permission-prompt-tool", "--session-id", "--settings"] {
+            assert!(pos(absent).is_none(), "{absent} in {a:?}");
+        }
+        assert!(btw_args("x", Some("")).iter().all(|x| x != "--model"));
+        assert!(btw_args("x", None).iter().all(|x| x != "--model"));
     }
 }

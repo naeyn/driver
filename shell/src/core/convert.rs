@@ -33,6 +33,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         permission_classifier: s.permission_classifier,
         worktree_setup: s.worktree_setup.clone(),
         auto_resolve_conflicts: s.auto_resolve_conflicts,
+        commit_accepted_proposals: s.commit_accepted_proposals,
     }
 }
 
@@ -54,6 +55,7 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.permission_classifier = s.permission_classifier;
     out.worktree_setup = s.worktree_setup.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     out.auto_resolve_conflicts = s.auto_resolve_conflicts;
+    out.commit_accepted_proposals = s.commit_accepted_proposals;
     out
 }
 
@@ -425,6 +427,10 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         EventData::ProposalDecided { proposal_id, state, .. } => sys(format!("Proposal {proposal_id} {}", proposal_state_word(*state))),
         EventData::ProposalApplied { proposal_id, files } => sys(format!("Proposal {proposal_id} applied ({})", plural_files(files.len()))),
         EventData::HintRaised { title, .. } => sys(format!("Audit hint: {title}")),
+        EventData::ProposalCommitted { proposal_id, branch, files, .. } => {
+            sys(format!("Proposal {proposal_id} committed on {branch} ({})", plural_files(files.len())))
+        }
+        EventData::BranchUpdated { target, reason, .. } => sys(format!("Merged {target} into this session's branch ({reason})")),
         // Context accounting; summed into the session's tool-cost figures, not a transcript line.
         EventData::InstructionsRendered { .. }
         | EventData::ToolUsage { .. }
@@ -432,7 +438,9 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         | EventData::CardUpdated { .. }
         | EventData::CardMoved { .. }
         | EventData::CardDeleted { .. }
-        | EventData::AgreementChanged { .. } => vec![],
+        | EventData::AgreementChanged { .. }
+        // A `/btw` answer is shown in its own card, never in the transcript.
+        | EventData::SideQuestion { .. } => vec![],
     }
 }
 

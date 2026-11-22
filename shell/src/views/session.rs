@@ -485,6 +485,18 @@ impl SessionView {
         if text.is_empty() {
             return;
         }
+        // `/btw <question>` never reaches the agent: a read-only fork answers it beside the
+        // session, whatever the session is doing.
+        if let Some(question) = btw_question(&text) {
+            if question.is_empty() {
+                self.store.update(cx, |s, cx| s.error("Type the question after /btw.".into(), cx));
+                return;
+            }
+            let (sid, question) = (self.session_id.clone(), question.to_string());
+            self.store.update(cx, |s, cx| s.ask_btw(sid, question, cx));
+            self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
+            return;
+        }
         match self.session(cx).map(|s| s.state) {
             Some(SessionState::TakenOver) => {
                 self.store.update(cx, |s, cx| s.error("You have taken over this session. Hand it back to message the agent.".into(), cx));
@@ -1393,7 +1405,68 @@ impl SessionView {
             })
     }
 
+    /// The `/btw` card above the message field: the question, a spinner until the answer
+    /// arrives, then the answer (markdown, selectable) and its cost; dismissable.
+    fn render_btw(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.store.read(cx).btw.get(&self.session_id).cloned()?;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let body: AnyElement = match &card.answer {
+            None => h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(muted)
+                .child(Spinner::new().xsmall().color(theme.blue))
+                .child("Answering on the side; the agent is not interrupted…")
+                .into_any_element(),
+            Some(a) => match &a.error {
+                Some(e) => div().text_sm().text_color(theme.danger).child(format!("No answer: {e}")).into_any_element(),
+                None => div()
+                    .id("btw-answer")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(TextView::markdown(SharedString::from(format!("btw-{}", a.btw_id)), a.text.clone()).selectable(true))
+                    .into_any_element(),
+            },
+        };
+        let cost = card.answer.as_ref().filter(|a| a.error.is_none() && a.cost_usd > 0.0).map(|a| format!("${:.4}", a.cost_usd));
+        Some(
+            v_flex()
+                .mx_2()
+                .mt_2()
+                .p_2()
+                .gap_1p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.blue.opacity(0.35))
+                .bg(theme.blue.opacity(0.05))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(Icon::new(X::MessageSquare).xsmall().text_color(theme.blue))
+                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child("btw"))
+                        .child(div().flex_1().min_w_0().truncate().text_color(muted).child(card.question.clone()))
+                        .when_some(cost, |d, c| d.child(div().flex_none().text_color(muted).child(c)))
+                        .child(
+                            Button::new("btw-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let sid = this.session_id.clone();
+                                    this.store.update(cx, |s, cx| s.dismiss_btw(&sid, cx));
+                                })),
+                        ),
+                )
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let btw = self.render_btw(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let total = self.transcript.total_usage();
@@ -1481,7 +1554,8 @@ impl SessionView {
             (None, false) => (status_icon, status),
         };
         let picks = self.picker_matches(cx);
-        let blocked = matches!(s.state, SessionState::WaitingPermission | SessionState::WaitingAnswer | SessionState::Finished) || s.stopping;
+        let asks_btw = btw_question(self.prompt.read(cx).value().trim()).is_some();
+        let blocked = !asks_btw && (matches!(s.state, SessionState::WaitingPermission | SessionState::WaitingAnswer | SessionState::Finished) || s.stopping);
         v_flex()
             .flex_none()
             .mx_5()
@@ -1490,6 +1564,7 @@ impl SessionView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
+            .when_some(btw, |d, b| d.child(b))
             .when(!picks.is_empty(), |d| {
                 let weak = cx.weak_entity();
                 d.child(skill_picker::render_list(
@@ -1712,9 +1787,25 @@ pub fn clip(text: &str) -> String {
     out
 }
 
+/// The question of a `/btw <question>` message (empty for a bare `/btw`); `None` for any
+/// other message.
+fn btw_question(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/btw")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clip;
+    use super::{btw_question, clip};
+
+    #[test]
+    fn btw_takes_the_rest_of_the_message() {
+        assert_eq!(btw_question("/btw why is the test slow?"), Some("why is the test slow?"));
+        assert_eq!(btw_question("/btw\nmulti\nline"), Some("multi\nline"));
+        assert_eq!(btw_question("/btw"), Some(""));
+        assert_eq!(btw_question("/btwx"), None);
+        assert_eq!(btw_question("tell me /btw"), None);
+    }
 
     #[test]
     fn clip_keeps_short_text() {

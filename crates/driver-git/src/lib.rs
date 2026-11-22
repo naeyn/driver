@@ -26,6 +26,7 @@ mod error;
 mod exclude;
 mod leftover;
 mod merge;
+mod propagate;
 mod repo;
 mod runner;
 mod snapshot;
@@ -35,6 +36,7 @@ mod worktree;
 
 pub use diff::{Diff, DiffLine, DiffOptions, DiffSide, FileDiff, FileStatus, Hunk, LineKind};
 pub use error::{Error, ErrorKind, Result};
+pub use propagate::{BranchUpdate, PathCommit};
 pub use repo::{Repo, MIN_GIT_VERSION};
 pub use runner::GitOptions;
 pub use types::*;

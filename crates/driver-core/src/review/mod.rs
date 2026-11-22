@@ -15,6 +15,7 @@
 //! is in [`flow`].
 
 pub mod flow;
+pub mod propagate;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -546,6 +547,36 @@ impl Git {
                     .any(|l| matches!(l.trim(), ".driver/" | "/.driver/" | ".driver" | "/.driver"))
             })
             .unwrap_or(false)
+    }
+
+    // ----- accepted proposals (propagate) -----------------------------------
+
+    /// Paths with uncommitted changes in the user's checkout (staged, unstaged,
+    /// untracked; ignored files excluded).
+    pub fn dirty_paths(&self) -> CoreResult<Vec<String>> {
+        Ok(self
+            .repo
+            .status()
+            .map_err(map_git_error)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect())
+    }
+
+    /// Commit exactly `paths` of the checkout on its current branch, as the user.
+    pub fn commit_paths(&self, paths: &[String], message: &str) -> CoreResult<Option<dg::PathCommit>> {
+        let me = self.repo.user_identity();
+        self.repo
+            .commit_paths(paths, message, &me)
+            .map_err(map_git_error)
+    }
+
+    /// Merge `target` into a clean session branch (fast-forward when it has no commits
+    /// of its own); conflicts change nothing.
+    pub fn update_session_branch(&self, sid: &str, target: &str, message: &str) -> CoreResult<dg::BranchUpdate> {
+        self.repo
+            .update_session_branch(sid, target, message, &dg::Identity::driver())
+            .map_err(map_git_error)
     }
 }
 

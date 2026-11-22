@@ -18,7 +18,7 @@ use crate::permission::PermissionRequest;
 use crate::project::Project;
 use crate::question::QuestionRequest;
 use crate::review::Changeset;
-use crate::session::Session;
+use crate::session::{Session, Usage};
 
 /// Ties a notification name to its params type.
 pub trait NotificationMethod {
@@ -95,6 +95,8 @@ notifications! {
     /// The project's init state changed; with `outcome` once the init session
     /// submitted (waits for `init.apply`).
     InitUpdated = "init.updated" (InitUpdatedParams);
+    /// The answer to a `/btw` side question (`session.btw`), or why there is none.
+    BtwDone = "btw.done" (BtwDoneParams);
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -200,4 +202,18 @@ pub struct ShutdownParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaggedParams {
     pub missed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BtwDoneParams {
+    pub project_id: ProjectId,
+    pub session_id: SessionId,
+    pub btw_id: String,
+    /// The answer (markdown); empty on error.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
