@@ -14,6 +14,7 @@ use crate::gateway::PluginInfo;
 use crate::ids::{CardId, ChangesetId, ProjectId, SessionId};
 use crate::methods::{InitStatusInfo, PluginRef};
 use crate::inbox::InboxItem;
+use crate::mcp::{McpRef, McpServerInfo};
 use crate::permission::PermissionRequest;
 use crate::project::Project;
 use crate::question::QuestionRequest;
@@ -97,6 +98,10 @@ notifications! {
     InitUpdated = "init.updated" (InitUpdatedParams);
     /// The answer to a `/btw` side question (`session.btw`), or why there is none.
     BtwDone = "btw.done" (BtwDoneParams);
+    /// An external MCP server of the project changed state, tools, cost or definition.
+    McpUpdated = "mcp.updated" (McpServerInfo);
+    /// A server definition is gone for this project (`mcp.remove`, rejected request).
+    McpRemoved = "mcp.removed" (McpRef);
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

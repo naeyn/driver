@@ -132,7 +132,11 @@ async fn accepted_proposal_is_committed_and_reaches_worktree_sessions() {
     assert!(!core.events_of(&b, "branch_updated").await.is_empty());
     // The busy one at its turn end.
     wait_until!("session c updated after its turn", contains_main(&f, &c).then_some(()));
-    assert!(!core.events_of(&c, "branch_updated").await.is_empty());
+    // The event is recorded right after the merge lands.
+    wait_until!(
+        "branch_updated for c",
+        (!core.events_of(&c, "branch_updated").await.is_empty()).then_some(())
+    );
 
     // Uncommitted user edits in a file the next proposal writes: no commit, a notice.
     std::fs::write(
@@ -210,5 +214,84 @@ async fn btw_answers_beside_the_session() {
     assert_eq!(e.code, 1004, "{e:?}");
 
     core.stop(&sid).await;
+    assert_eq!(core.shutdown().await, 0);
+}
+
+async fn set_commits(core: &Core, pid: &str, on: bool) {
+    let project = core.call("project.get", json!({"project_id": pid})).await;
+    let mut settings = project["settings"].clone();
+    settings["commit_accepted_proposals"] = json!(on);
+    core.call(
+        "project.update_settings",
+        json!({"project_id": pid, "settings": settings}),
+    )
+    .await;
+}
+
+async fn accept(core: &Core, pid: &str, prop: &str) -> Value {
+    core.call(
+        "proposal.decide",
+        json!({"project_id": pid, "proposal_id": prop, "decision": "accept"}),
+    )
+    .await
+}
+
+/// Files an earlier accepted proposal left uncommitted are Driver's own while nobody
+/// changed them: the next accepted proposal that writes them commits them too.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_driver_left_uncommitted_are_committed_with_the_next_proposal() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let audit = core
+        .call("audit.start", json!({"project_id": pid, "backend": "fake"}))
+        .await;
+    let audit = s(&audit["id"]).to_string();
+
+    // Accepted while commits were off (or before Driver committed): untracked files.
+    set_commits(&core, &pid, false).await;
+    let prop = propose(&core, &pid, &audit, "alpha", "Alpha rule.").await;
+    let r = accept(&core, &pid, &prop).await;
+    assert!(r.get("commit").is_none() || r["commit"].is_null(), "{r}");
+    let status = git(&f.repo, &["status", "--porcelain", "--untracked-files=all"]);
+    assert!(status.contains("?? CLAUDE.md"), "{status}");
+
+    // The untracked CLAUDE.md Driver wrote is not the user's: committed with the next.
+    set_commits(&core, &pid, true).await;
+    let prop = propose(&core, &pid, &audit, "beta", "Beta rule.").await;
+    let r = accept(&core, &pid, &prop).await;
+    assert_eq!(
+        r["commit"]["files"],
+        json!([".driver/guidelines/beta.md", "CLAUDE.md"]),
+        "{r}"
+    );
+    assert!(f.show_main("CLAUDE.md").unwrap().contains("Beta rule."));
+
+    // Not committed for another reason (detached HEAD): what it wrote is recorded as
+    // Driver's and goes in with the next accept, here a changed tracked CLAUDE.md.
+    git(&f.repo, &["checkout", "-q", "--detach"]);
+    let prop = propose(&core, &pid, &audit, "gamma", "Gamma rule.").await;
+    let r = accept(&core, &pid, &prop).await;
+    assert!(s(&r["commit_skipped"]).contains("detached"), "{r}");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    let prop = propose(&core, &pid, &audit, "delta", "Delta rule.").await;
+    let r = accept(&core, &pid, &prop).await;
+    assert_eq!(
+        r["commit"]["files"],
+        json!([".driver/guidelines/delta.md", "CLAUDE.md"]),
+        "{r}"
+    );
+    assert!(f.show_main("CLAUDE.md").unwrap().contains("Gamma rule."));
+
+    // The user's edit makes CLAUDE.md theirs, also after Driver wrote it again.
+    let claude = f.repo.join("CLAUDE.md");
+    std::fs::write(&claude, std::fs::read_to_string(&claude).unwrap() + "\nmy note\n").unwrap();
+    for name in ["epsilon", "zeta"] {
+        let prop = propose(&core, &pid, &audit, name, "Another rule.").await;
+        let r = accept(&core, &pid, &prop).await;
+        assert!(s(&r["commit_skipped"]).contains("CLAUDE.md"), "{name}: {r}");
+    }
+
+    core.stop(&audit).await;
     assert_eq!(core.shutdown().await, 0);
 }

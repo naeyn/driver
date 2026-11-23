@@ -109,7 +109,7 @@ impl std::fmt::Display for McpError {
         match self {
             McpError::Rpc { code, message } => write!(f, "{message} (MCP error {code})"),
             McpError::Timeout(d) => write!(f, "no answer within {} s", d.as_secs()),
-            McpError::Closed => write!(f, "the plugin's server exited"),
+            McpError::Closed => write!(f, "the server exited"),
             McpError::Spawn(e) => write!(f, "{e}"),
         }
     }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{Hint, Proposal, TokenGateStatus};
 use crate::gateway::PluginRequest;
+use crate::mcp::McpServerRequest;
 use crate::ids::{CardId, ChangesetId, InboxItemId, PermissionRequestId, ProjectId, SessionId};
 use crate::question::QuestionRequest;
 use crate::Timestamp;
@@ -50,6 +51,10 @@ pub enum InboxKind {
     /// agent is told the user declined to answer). Resolves itself when the question
     /// is answered, skipped or withdrawn.
     Question,
+    /// An agent added an external MCP server (`mcp`: the definition and its
+    /// fingerprint). Actions: `accept` (like `mcp.approve`), `reject` (removes the
+    /// definition). Resolves itself when the server is approved or removed.
+    McpApproval,
 }
 
 /// Actions `inbox.resolve` accepts. Each item lists the ones that apply.
@@ -135,6 +140,9 @@ pub struct InboxItem {
     /// Kind `question`: the question as asked (`question.list` has the current state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<QuestionRequest>,
+    /// Kind `mcp_approval`: the server definition to approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpServerRequest>,
     pub actions: Vec<InboxAction>,
     pub state: InboxState,
     #[serde(default)]

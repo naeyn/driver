@@ -270,6 +270,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("o", ItemOpenPanel, Some("Plugins")),
         KeyBinding::new("t", ItemTerminal, Some("Plugins")),
         KeyBinding::new("e", ItemEditor, Some("Plugins")),
+        // connections (list pane)
+        KeyBinding::new("n", ItemNew, Some("Connections")),
+        KeyBinding::new("e", EditItem, Some("Connections")),
+        KeyBinding::new("a", ItemActivate, Some("Connections")),
+        KeyBinding::new("d", ItemDisable, Some("Connections")),
+        KeyBinding::new("r", ItemRestart, Some("Connections")),
+        KeyBinding::new("delete", ItemRemove, Some("Connections")),
         // skills
         KeyBinding::new("p", ItemPromote, Some("Skills")),
         KeyBinding::new("u", ItemUpdate, Some("Skills")),

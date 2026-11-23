@@ -27,11 +27,13 @@ use crate::ui_state::UiPrefs;
 use crate::views::agreement::AgreementView;
 use crate::views::board::BoardView;
 use crate::views::common::*;
+use crate::views::connections::ConnectionsView;
 use crate::views::import::ImportView;
 use crate::views::inbox::InboxView;
 use crate::views::instructions::{InstrKind, InstructionsView};
 use crate::views::plugins::PluginsView;
 use crate::views::skills::SkillsView;
+use crate::views::usage::UsageView;
 use crate::views::palette::{self, Cmd};
 use crate::views::quick::{QuickChatView, QuickEvent};
 use crate::views::start_session::StartSessionForm;
@@ -55,7 +57,9 @@ pub struct Workspace {
     settings: Entity<SettingsView>,
     agreement: Entity<AgreementView>,
     plugins: Entity<PluginsView>,
+    connections: Entity<ConnectionsView>,
     skills: Entity<SkillsView>,
+    usage: Entity<UsageView>,
     guidelines: Entity<InstructionsView>,
     checks: Entity<InstructionsView>,
     manual: Entity<InstructionsView>,
@@ -99,7 +103,9 @@ fn parse_route(s: &str) -> Option<Route> {
         "settings" => Route::Settings,
         "agreement" => Route::Agreement,
         "plugins" => Route::Plugins,
+        "connections" => Route::Connections,
         "skills" => Route::Skills,
+        "usage" => Route::Usage,
         "guidelines" => Route::Guidelines,
         "checks" => Route::Checks,
         "manual" => Route::Manual,
@@ -126,11 +132,13 @@ fn route_name(r: &Route) -> String {
         Route::Settings => "settings".into(),
         Route::Agreement => "agreement".into(),
         Route::Plugins => "plugins".into(),
+        Route::Connections => "connections".into(),
         Route::Skills => "skills".into(),
         Route::Guidelines => "guidelines".into(),
         Route::Checks => "checks".into(),
         Route::Manual => "manual".into(),
         Route::Import => "import".into(),
+        Route::Usage => "usage".into(),
         Route::Session(id) => format!("session:{id}"),
         Route::Review(id) => format!("review:{id}"),
     }
@@ -149,7 +157,9 @@ impl Workspace {
         let settings = cx.new(|cx| SettingsView::new(store.clone(), window, cx));
         let agreement = cx.new(|cx| AgreementView::new(store.clone(), window, cx));
         let plugins = cx.new(|cx| PluginsView::new(store.clone(), window, cx));
+        let connections = cx.new(|cx| ConnectionsView::new(store.clone(), window, cx));
         let skills = cx.new(|cx| SkillsView::new(store.clone(), window, cx));
+        let usage = cx.new(|cx| UsageView::new(store.clone(), None, cx));
         let guidelines = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Guidelines, window, cx));
         let checks = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Checks, window, cx));
         let manual = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Manual, window, cx));
@@ -219,7 +229,9 @@ impl Workspace {
         subs.push(cx.subscribe_in(&settings, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&agreement, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&plugins, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
+        subs.push(cx.subscribe_in(&connections, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&skills, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
+        subs.push(cx.subscribe_in(&usage, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         for v in [&guidelines, &checks, &manual] {
             subs.push(cx.subscribe_in(v, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         }
@@ -251,7 +263,9 @@ impl Workspace {
             settings,
             agreement,
             plugins,
+            connections,
             skills,
+            usage,
             guidelines,
             checks,
             manual,
@@ -662,11 +676,13 @@ impl Workspace {
             }
             // Views over core state that is not pushed: fetch it again when shown.
             Route::Plugins => self.plugins.update(cx, |v, cx| v.refresh(cx)),
+            Route::Connections => self.connections.update(cx, |v, cx| v.refresh(cx)),
             Route::Skills => self.skills.update(cx, |v, cx| v.refresh(cx)),
             Route::Guidelines => self.guidelines.update(cx, |v, cx| v.refresh(cx)),
             Route::Checks => self.checks.update(cx, |v, cx| v.refresh(cx)),
             Route::Manual => self.manual.update(cx, |v, cx| v.refresh(cx)),
             Route::Import => self.import.update(cx, |v, cx| v.refresh(cx)),
+            Route::Usage => self.usage.update(cx, |v, cx| v.refresh(cx)),
             _ => {}
         }
         if !matches!(route, Route::Welcome) {
@@ -734,11 +750,13 @@ impl Workspace {
                 None => self.focus.clone(),
             },
             Route::Plugins => self.plugins.focus_handle(cx),
+            Route::Connections => self.connections.focus_handle(cx),
             Route::Skills => self.skills.focus_handle(cx),
             Route::Guidelines => self.guidelines.focus_handle(cx),
             Route::Checks => self.checks.focus_handle(cx),
             Route::Manual => self.manual.focus_handle(cx),
             Route::Import => self.import.focus_handle(cx),
+            Route::Usage => self.usage.focus_handle(cx),
         }
     }
 
@@ -1077,11 +1095,13 @@ impl Workspace {
                 None => empty_state(X::GitPullRequest, "Changeset not found", id, cx).into_any_element(),
             },
             Route::Plugins => c(&self.plugins),
+            Route::Connections => c(&self.connections),
             Route::Skills => c(&self.skills),
             Route::Guidelines => c(&self.guidelines),
             Route::Checks => c(&self.checks),
             Route::Manual => c(&self.manual),
             Route::Import => c(&self.import),
+            Route::Usage => c(&self.usage),
         }
     }
 
@@ -1213,6 +1233,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PopOutPanel, _, cx| this.panels.update(cx, |p, cx| p.pop_out(None, cx))))
             .on_action(cx.listener(|this, _: &ReloadPanel, _, cx| this.panels.update(cx, |p, cx| p.reload(None, cx))))
             .on_action(cx.listener(|this, _: &ClosePanel, _, cx| this.panels.update(cx, |p, cx| p.close(None, cx))))
+            // A click on something that takes no keyboard itself (a detail pane, a header, empty
+            // space) keeps the keyboard in the current view, so its keys (the hints top right)
+            // keep working. Without this the frame took the keyboard and only global keys worked.
+            // Inner focusable elements (lists, inputs, the terminal) handle the click first.
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                if !window.default_prevented() {
+                    let h = this.view_focus(cx);
+                    window.focus(&h, cx);
+                    window.prevent_default();
+                }
+            }))
             // A click into the app takes the keyboard back from a web panel.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 if this.panels.read(cx).web_focused {

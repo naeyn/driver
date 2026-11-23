@@ -10,6 +10,10 @@
 //! | `session.info` | all | all | nothing |
 //! | `plugin.list`, `plugin.status` | all | all | nothing |
 //! | `plugin.scaffold` | pair, implementer | work | writes `.driver/plugins/<name>/` in the workspace |
+//! | `mcp.list` | all | all | nothing |
+//! | `mcp.add` | pair, implementer | work, quick | adds a *pending* project MCP server; the user approves it |
+//! | `mcp.remove` | pair, implementer | work, quick | removes a project MCP server (not a global one) |
+//! | `mcp.enable`, `mcp.disable` | pair, implementer | work, quick | switches a server on or off in this project (never approves one) |
 //! | `log.events`, `log.sessions` | all | audit, init | nothing |
 //! | `audit.excerpt` | all | audit, init | nothing (reads the event log) |
 //! | `audit.propose` | all | audit | stores a *pending* proposal; never applies it |
@@ -20,6 +24,8 @@
 //! The `audit.*` and `init.*` tools live in [`crate::audit`]. Audit and init sessions
 //! change nothing on the board: what they find goes through proposals and the init
 //! outcome, which only the user applies.
+//!
+//! Agents name secrets of MCP servers (`${secret:NAME}`) but never see or set values.
 //!
 //! Nothing here activates, approves, disables or removes a plugin, sets a card `done`,
 //! or writes user-only state (skills, guidelines, checks, the manual guide, the
@@ -35,6 +41,7 @@
 //! session's card ([`crate::sessions::move_work_cards`]): in progress, review with the
 //! changeset, done when it merges, ready when the session stops without work.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use driver_proto::methods::SessionListParams;
@@ -42,6 +49,7 @@ use driver_proto::{
     Author, Card, CardId, CardState, CardsMode, EventData, PluginState, Preset, SessionId,
     ToolScope, WorkspaceKind,
 };
+use driver_proto::{McpScope, McpSetEnabledParams, McpTransport};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,8 +100,9 @@ fn author_str(a: Author) -> &'static str {
     }
 }
 
-fn card_json(c: &Card) -> Value {
-    json!({
+/// `cards`: the whole board, for the relations (shown only when there are some).
+fn card_json(c: &Card, cards: &[Card]) -> Value {
+    let mut v = json!({
         "id": c.id,
         "title": c.title,
         "state": c.state.as_str(),
@@ -103,7 +112,48 @@ fn card_json(c: &Card) -> Value {
         "sessions": c.sessions,
         "file": c.file,
         "follows": c.follows,
-    })
+    });
+    let deps: Vec<String> = c
+        .depends_on
+        .iter()
+        .map(|d| match cards.iter().find(|x| &x.id == d) {
+            Some(x) => card_line(x),
+            None => format!("{d} · (deleted)"),
+        })
+        .collect();
+    if !deps.is_empty() {
+        v["depends_on"] = json!(deps);
+    }
+    let blocks: Vec<String> = crate::board::blocks(cards, &c.id)
+        .into_iter()
+        .map(card_line)
+        .collect();
+    if !blocks.is_empty() {
+        v["blocks"] = json!(blocks);
+    }
+    v
+}
+
+/// `id · title · state`: one related card in a tool result.
+fn card_line(c: &Card) -> String {
+    format!("{} · {} · {}", c.id, c.title, c.state.as_str())
+}
+
+/// " Warning: blocked by …" when card `id` waits on cards not done yet; empty
+/// otherwise. Starting a blocked card is allowed; the agent is told.
+fn blocked_warning(p: &ProjectCtx, id: &CardId) -> String {
+    let cards = p.board.list().unwrap_or_default();
+    let Some(card) = cards.iter().find(|c| &c.id == id) else {
+        return String::new();
+    };
+    let open: Vec<String> = crate::board::blocked_by(&cards, card)
+        .into_iter()
+        .map(card_line)
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    format!(" Warning: blocked by {} (not done yet).", open.join("; "))
 }
 
 /// Register every builtin. Called once per opened project.
@@ -120,6 +170,7 @@ fn defs() -> Vec<ToolDef> {
     let state_any = json!({"type": "string", "enum": ["backlog", "ready", "in_progress", "review", "done"]});
     let state_agent = json!({"type": "string", "enum": ["ready", "backlog"]});
     let card_id = json!({"type": "string"});
+    let card_ids = json!({"type": "array", "items": {"type": "string"}});
     let no_focus = Access::Presets(vec![Preset::Advisor, Preset::Pair, Preset::Implementer]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
     // Board tools that create, change or focus cards: task sessions only (a quick chat
@@ -129,21 +180,24 @@ fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "board.list",
-            "List the board's cards: id, state, title.\nOptional: state (one column), query (words that must appear in the title or description).",
-            schema(json!({"state": state_any, "query": {"type": "string"}}), &[]),
+            "List the board's cards: id, state, title, open dependencies.\nOptional: state (one column), query (words that must appear in the title or description), actionable (only ready cards whose dependencies are done).",
+            schema(
+                json!({"state": state_any, "query": {"type": "string"}, "actionable": {"type": "boolean"}}),
+                &[],
+            ),
             handler(|cx, a| async move { board_list(&cx, parse(a)?) }),
         )
         .read_only(),
         ToolDef::new(
             "board.get",
-            "Read one card: title, state, author, description, acceptance notes, sessions.",
+            "Read one card: title, state, author, description, acceptance notes, sessions, dependencies.",
             schema(json!({"card_id": card_id}), &["card_id"]),
             handler(|cx, a| async move { board_get(&cx, parse(a)?) }),
         )
         .read_only(),
         ToolDef::new(
             "board.create",
-            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.\nWhen the card follows up an earlier card (a fix for it, or the rest of its work), set follows to that card's id.",
+            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.\nWhen the card follows up an earlier card (a fix for it, or the rest of its work), set follows to that card's id. depends_on: ids of cards that must be done first.",
             schema(
                 json!({
                     "title": {"type": "string"},
@@ -151,7 +205,8 @@ fn defs() -> Vec<ToolDef> {
                     "acceptance": {"type": "string", "description": "Acceptance notes: how to tell the work is done."},
                     "state": state_agent,
                     "this_session": {"type": "boolean", "description": "You will work on this card in this session too (default false)."},
-                    "follows": {"type": "string", "description": "Id of the earlier card this one follows up."}
+                    "follows": {"type": "string", "description": "Id of the earlier card this one follows up."},
+                    "depends_on": card_ids.clone()
                 }),
                 &["title"],
             ),
@@ -160,13 +215,16 @@ fn defs() -> Vec<ToolDef> {
         .scopes(work.clone()),
         ToolDef::new(
             "board.update",
-            "Edit the title, description or acceptance notes of a card an agent created.\nCards the user wrote and done cards cannot be edited.",
+            "Edit the title, description, acceptance notes or dependencies of a card an agent created.\ndepends_on replaces the dependencies; add_depends_on and remove_depends_on change them. Cards the user wrote and done cards cannot be edited.",
             schema(
                 json!({
                     "card_id": card_id,
                     "title": {"type": "string"},
                     "description": {"type": "string"},
-                    "acceptance": {"type": "string"}
+                    "acceptance": {"type": "string"},
+                    "depends_on": card_ids.clone(),
+                    "add_depends_on": card_ids.clone(),
+                    "remove_depends_on": card_ids
                 }),
                 &["card_id"],
             ),
@@ -237,6 +295,58 @@ fn defs() -> Vec<ToolDef> {
         .scopes(work_or_quick)
         .access(Access::Editing),
         ToolDef::new(
+            "mcp.list",
+            "List the external MCP servers this project sees: state, tools, estimated context cost, calls, missing secrets.\nTheir tools are behind this gateway as mcp.<server>.<tool> (find them with the server name).",
+            schema(json!({}), &[]),
+            handler(|cx, _| async move { mcp_list(&cx) }),
+        )
+        .read_only(),
+        ToolDef::new(
+            "mcp.add",
+            "Ask to connect an external MCP server for this project. It stays pending until the user approves it in Agentic Driver; then its tools appear as mcp.<name>.<tool>.\nGive either command (+ args, env, cwd) for a local stdio server or url (+ headers) for a streamable HTTP server. Secrets: write ${secret:NAME} in env or header values and list the names in secrets; the user sets the values. Never put a secret value in the definition.",
+            schema(
+                json!({
+                    "name": {"type": "string", "description": "Lowercase letters, digits, - and _."},
+                    "description": {"type": "string"},
+                    "command": {"type": "string", "description": "stdio: the program, e.g. npx."},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "cwd": {"type": "string", "description": "Relative to the project root (default)."},
+                    "url": {"type": "string", "description": "HTTP: the MCP endpoint."},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "secrets": {"type": "array", "items": {"type": "string"}, "description": "Names of the secrets the definition uses."}
+                }),
+                &["name"],
+            ),
+            handler(|cx, a| async move { mcp_add(&cx, parse(a)?) }),
+        )
+        .scopes(Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]))
+        .access(Access::Editing),
+        ToolDef::new(
+            "mcp.remove",
+            "Remove one of this project's external MCP servers (also a pending request). Global servers can only be switched off here (mcp.disable).",
+            schema(json!({"name": {"type": "string"}}), &["name"]),
+            handler(|cx, a| async move { mcp_remove(&cx, parse(a)?) }),
+        )
+        .scopes(Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]))
+        .access(Access::Editing),
+        ToolDef::new(
+            "mcp.enable",
+            "Switch an external MCP server on in this project. A pending server still needs the user's approval.",
+            schema(json!({"name": {"type": "string"}}), &["name"]),
+            handler(|cx, a| async move { mcp_set_enabled(&cx, parse(a)?, true) }),
+        )
+        .scopes(Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]))
+        .access(Access::Editing),
+        ToolDef::new(
+            "mcp.disable",
+            "Switch an external MCP server off in this project: it stops and its tools disappear.",
+            schema(json!({"name": {"type": "string"}}), &["name"]),
+            handler(|cx, a| async move { mcp_set_enabled(&cx, parse(a)?, false) }),
+        )
+        .scopes(Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]))
+        .access(Access::Editing),
+        ToolDef::new(
             "log.events",
             "Read the project's event log, oldest first.\nOptional: session_id, after_seq (continue from a seq), limit (default 100, max 1000), kinds (event kinds such as session_started, tool_call, card_moved).",
             schema(
@@ -272,6 +382,9 @@ struct ListArgs {
     state: Option<CardState>,
     #[serde(default)]
     query: Option<String>,
+    /// Only ready cards whose dependencies are done.
+    #[serde(default)]
+    actionable: bool,
 }
 
 fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
@@ -286,14 +399,28 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let mut cards: Vec<Card> = p
-        .board
-        .list()?
-        .into_iter()
+    let all = p.board.list()?;
+    // Ready cards the actionable filter left out because they are blocked.
+    let mut blocked_ready = 0;
+    let mut cards: Vec<&Card> = all
+        .iter()
         .filter(|c| a.state.is_none_or(|s| c.state == s))
         .filter(|c| {
             let hay = format!("{} {}", c.title, c.description).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .filter(|c| {
+            if !a.actionable {
+                return true;
+            }
+            if c.state != CardState::Ready {
+                return false;
+            }
+            let blocked = !crate::board::blocked_by(&all, c).is_empty();
+            if blocked {
+                blocked_ready += 1;
+            }
+            !blocked
         })
         .collect();
     let col = |s: CardState| CardState::ALL.iter().position(|x| *x == s).unwrap_or(0);
@@ -302,8 +429,17 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
             .cmp(&col(y.state))
             .then_with(|| crate::board::board_order(x, y))
     });
+    let blocked_note = match blocked_ready {
+        0 => String::new(),
+        1 => "1 more ready card is blocked.".to_string(),
+        n => format!("{n} more ready cards are blocked."),
+    };
     if cards.is_empty() {
-        return Ok(ToolOutput::text("No cards match."));
+        return Ok(ToolOutput::text(
+            format!("No cards match. {blocked_note}")
+                .trim_end()
+                .to_string(),
+        ));
     }
     let mut s = String::new();
     for c in &cards {
@@ -316,8 +452,16 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
         } else if also.contains(&c.id) {
             s.push_str(" <- this session (included)");
         }
+        let open: Vec<&str> = crate::board::blocked_by(&all, c)
+            .into_iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        if !open.is_empty() && c.state != CardState::Done {
+            s.push_str(&format!(" blocked_by: {}", open.join(",")));
+        }
         s.push('\n');
     }
+    s.push_str(&blocked_note);
     Ok(ToolOutput::text(s.trim_end().to_string()))
 }
 
@@ -329,7 +473,8 @@ struct CardArg {
 
 fn board_get(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
     let c = cx.project.board.get(&a.card_id)?;
-    Ok(ToolOutput::json(&card_json(&c)))
+    let cards = cx.project.board.list().unwrap_or_default();
+    Ok(ToolOutput::json(&card_json(&c, &cards)))
 }
 #[derive(Deserialize)]
 struct CreateArgs {
@@ -346,6 +491,9 @@ struct CreateArgs {
     /// The earlier card this one follows up.
     #[serde(default)]
     follows: Option<CardId>,
+    /// Cards that must be done first.
+    #[serde(default)]
+    depends_on: Vec<CardId>,
 }
 
 /// Target column of an agent move or extra card: ready or backlog only.
@@ -385,6 +533,7 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             .get(f)
             .map_err(|_| CoreError::invalid_params(format!("follows: there is no card {f}")))?;
     }
+    let deps = p.board.check_depends_on(None, &a.depends_on)?;
     let _g = ADOPT.lock().unwrap();
     let rec = s.snapshot();
     let adopt = rec.cards == Some(CardsMode::Create)
@@ -417,6 +566,7 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
                     c.sessions.push(s.id.clone());
                 }
                 c.follows = a.follows.clone();
+                c.depends_on = deps;
             })
             .unwrap_or(c)
     };
@@ -438,6 +588,10 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if let Some(f) = &card.follows {
         msg.push_str(&format!(" It follows up {f}."));
     }
+    if !card.depends_on.is_empty() {
+        let deps: Vec<&str> = card.depends_on.iter().map(|d| d.as_str()).collect();
+        msg.push_str(&format!(" It depends on {}.", deps.join(", ")));
+    }
     if adopt {
         let (id, title) = (card.id.clone(), card.title.clone());
         s.update(app, |r| {
@@ -446,6 +600,7 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
         });
         forget_reverse_prompt(p, &s.id);
         msg.push_str(" It is this session's card now: work on it.");
+        msg.push_str(&blocked_warning(p, &card.id));
         if is_implementer(&rec) {
             msg.push_str(" Your changes go to review as this card's changeset when your turn ends.");
         }
@@ -502,6 +657,13 @@ struct UpdateArgs {
     description: Option<String>,
     #[serde(default)]
     acceptance: Option<String>,
+    /// Replaces the dependencies.
+    #[serde(default)]
+    depends_on: Option<Vec<CardId>>,
+    #[serde(default)]
+    add_depends_on: Vec<CardId>,
+    #[serde(default)]
+    remove_depends_on: Vec<CardId>,
 }
 
 fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
@@ -509,10 +671,32 @@ fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
     if a.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(CoreError::invalid_params("title is empty"));
     }
+    let changed_deps =
+        a.depends_on.is_some() || !a.add_depends_on.is_empty() || !a.remove_depends_on.is_empty();
     let card = {
         let _b = p.board_lock.lock().unwrap();
-        agent_card(p, &a.card_id)?;
+        let cur = agent_card(p, &a.card_id)?;
+        let deps = if changed_deps {
+            // Ids of deleted cards (a hand edit) are dropped from the current list.
+            let mut d: Vec<CardId> = match &a.depends_on {
+                Some(d) => d.clone(),
+                None => cur
+                    .depends_on
+                    .iter()
+                    .filter(|d| p.board.get(d).is_ok())
+                    .cloned()
+                    .collect(),
+            };
+            d.extend(a.add_depends_on.iter().cloned());
+            d.retain(|x| !a.remove_depends_on.contains(x));
+            Some(p.board.check_depends_on(Some(&a.card_id), &d)?)
+        } else {
+            None
+        };
         p.board.update(&a.card_id, |c| {
+            if let Some(d) = deps {
+                c.depends_on = d;
+            }
             if let Some(t) = a.title {
                 c.title = t.trim().to_string();
             }
@@ -536,7 +720,16 @@ fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
         let t = card.title.clone();
         s.update(app, |r| r.title = t);
     }
-    Ok(ToolOutput::text(format!("Updated card {}.", card.id)))
+    let mut msg = format!("Updated card {}.", card.id);
+    if changed_deps {
+        let deps: Vec<&str> = card.depends_on.iter().map(|d| d.as_str()).collect();
+        if deps.is_empty() {
+            msg.push_str(" It depends on no card.");
+        } else {
+            msg.push_str(&format!(" It depends on {}.", deps.join(", ")));
+        }
+    }
+    Ok(ToolOutput::text(msg))
 }
 
 #[derive(Deserialize)]
@@ -664,6 +857,7 @@ fn focus(app: &App, p: &ProjectCtx, s: &SessionEntry, id: CardId) -> CoreResult<
     if is_implementer(&rec) {
         msg.push_str(" Your changes go to review as this card's changeset.");
     }
+    msg.push_str(&blocked_warning(p, &id));
     Ok(msg)
 }
 
@@ -716,6 +910,7 @@ fn take(app: &App, p: &ProjectCtx, s: &SessionEntry, id: &CardId) -> CoreResult<
         msg.push_str(" and goes to review with this session's changeset");
     }
     msg.push('.');
+    msg.push_str(&blocked_warning(p, id));
     Ok(msg)
 }
 
@@ -1043,4 +1238,132 @@ fn log_sessions(cx: &CallCtx, a: SessionsArgs) -> CoreResult<ToolOutput> {
         })
         .collect();
     Ok(ToolOutput::json(&json!({"sessions": rows})))
+}
+
+// ---------------------------------------------------------------------------
+// external MCP servers
+
+fn mcp_list(cx: &CallCtx) -> CoreResult<ToolOutput> {
+    let infos = crate::connections::list(&cx.app, &cx.project);
+    if infos.is_empty() {
+        return Ok(ToolOutput::text(
+            "No external MCP servers. mcp.add asks the user to connect one.",
+        ));
+    }
+    let mut s = String::new();
+    for i in &infos {
+        let scope = match i.scope {
+            McpScope::Global => "global",
+            McpScope::Project => "project",
+        };
+        s.push_str(&format!(
+            "{} [{}] {scope}: {} tools, ~{} tokens, {} calls",
+            i.name,
+            i.state.as_str(),
+            i.tools.len(),
+            i.est_tokens,
+            i.calls
+        ));
+        if !i.description.is_empty() {
+            s.push_str(&format!(" - {}", util::one_line(&i.description, 100)));
+        }
+        let missing: Vec<&str> = i
+            .secrets
+            .iter()
+            .filter(|x| !x.set)
+            .map(|x| x.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            s.push_str(&format!(" (missing secrets: {})", missing.join(", ")));
+        }
+        if let Some(e) = &i.error {
+            s.push_str(&format!(" error: {}", util::one_line(e.lines().next().unwrap_or(""), 160)));
+        }
+        s.push('\n');
+    }
+    Ok(ToolOutput::text(s.trim_end().to_string()))
+}
+
+#[derive(Deserialize)]
+struct McpAddArgs {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    secrets: Vec<String>,
+}
+
+fn mcp_add(cx: &CallCtx, a: McpAddArgs) -> CoreResult<ToolOutput> {
+    let transport = match (a.command, a.url) {
+        (Some(command), None) => McpTransport::Stdio {
+            command,
+            args: a.args,
+            env: a.env,
+            cwd: a.cwd,
+        },
+        (None, Some(url)) => McpTransport::Http {
+            url,
+            headers: a.headers,
+        },
+        _ => {
+            return Err(CoreError::invalid_params(
+                "give either command (stdio) or url (HTTP)",
+            ))
+        }
+    };
+    let i = crate::connections::agent_add(
+        &cx.app,
+        &cx.project,
+        &cx.session.id,
+        &a.name,
+        &a.description,
+        transport,
+        a.secrets,
+    )?;
+    let missing: Vec<&str> = i
+        .secrets
+        .iter()
+        .filter(|x| !x.set)
+        .map(|x| x.name.as_str())
+        .collect();
+    let mut s = format!(
+        "Requested: {} waits for the user's approval in Agentic Driver (inbox). Its tools appear as mcp.{}.<tool> once approved; agents cannot approve it.",
+        i.name, i.name
+    );
+    if !missing.is_empty() {
+        s.push_str(&format!(
+            " The user also has to set the secrets {} in Connections.",
+            missing.join(", ")
+        ));
+    }
+    Ok(ToolOutput::text(s))
+}
+
+fn mcp_remove(cx: &CallCtx, a: NameArg) -> CoreResult<ToolOutput> {
+    crate::connections::agent_remove(&cx.app, &cx.project, &a.name)?;
+    Ok(ToolOutput::text(format!("Removed {}.", a.name.trim())))
+}
+
+fn mcp_set_enabled(cx: &CallCtx, a: NameArg, enabled: bool) -> CoreResult<ToolOutput> {
+    let i = crate::connections::set_enabled(
+        &cx.app,
+        McpSetEnabledParams {
+            project_id: cx.project.id.clone(),
+            name: a.name.trim().to_string(),
+            enabled,
+        },
+    )?;
+    Ok(ToolOutput::text(format!("{} is {} in this project.", i.name, i.state.as_str())))
 }

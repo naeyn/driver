@@ -19,6 +19,7 @@ use crate::app::{App, ProjectCtx};
 use crate::audit;
 use crate::auth::Role;
 use crate::cleanup;
+use crate::connections;
 use crate::error::{CoreError, CoreResult};
 use crate::gateway;
 use crate::inbox;
@@ -401,11 +402,26 @@ pub async fn dispatch(
         InitOutcomeGet => |p| audit::init::outcome(app, p),
         InitApply => |p| audit::init::apply(app, p),
         SessionBtw => |p| crate::btw::ask(app, p),
+        UsageSummaryGet => |p| crate::usage::summary(app, p),
 
         EventsQuery => |p: EventsQueryParams| async move {
             let ctx = app.project(&p.project_id)?;
             ctx.store.query(p.session_id.as_ref(), p.after_seq, p.limit, p.kinds.as_deref())
         },
+
+        McpList => |p: ProjectRef| async move {
+            let ctx = app.project(&p.project_id)?;
+            Ok(driver_proto::McpListResult { servers: connections::list(app, &ctx) })
+        },
+        McpSave => |p| async move { connections::save(app, p) },
+        McpRemove => |p| async move { connections::remove(app, p) },
+        McpSetEnabled => |p| async move { connections::set_enabled(app, p) },
+        McpApprove => |p| async move { connections::approve(app, p) },
+        McpReconnect => |p| connections::reconnect(app, p),
+        // The value goes to the keychain only; params are never logged.
+        McpSecretSet => |p| async move { connections::secret_set(app, p) },
+        McpSecretDelete => |p| async move { connections::secret_delete(app, p) },
+        McpSecretStatus => |p| async move { connections::secret_status(p) },
     });
     r.map_err(|e| e.to_rpc())
 }
@@ -606,13 +622,19 @@ async fn card_create(app: &Arc<App>, p: CardCreateParams) -> CoreResult<Card> {
     let ctx = app.project(&p.project_id)?;
     let card = {
         let _g = ctx.board_lock.lock().unwrap();
-        ctx.board.create(
+        let deps = ctx.board.check_depends_on(None, &p.depends_on)?;
+        let card = ctx.board.create(
             &p.title,
             &p.description,
             &p.acceptance,
             p.state,
             Author::User,
-        )?
+        )?;
+        if deps.is_empty() {
+            card
+        } else {
+            ctx.board.update(&card.id, |c| c.depends_on = deps)?
+        }
     };
     app.record(
         &ctx,
@@ -633,7 +655,14 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
     }
     let card = {
         let _g = ctx.board_lock.lock().unwrap();
+        let deps = match &p.depends_on {
+            Some(d) => Some(ctx.board.check_depends_on(Some(&p.card_id), d)?),
+            None => None,
+        };
         ctx.board.update(&p.card_id, |c| {
+            if let Some(d) = deps {
+                c.depends_on = d;
+            }
             if let Some(t) = p.title {
                 c.title = t.trim().to_string();
             }
@@ -670,9 +699,17 @@ async fn card_delete(app: &Arc<App>, p: CardRef) -> CoreResult<Empty> {
             "a session is working on this card; stop it first",
         ));
     }
-    {
+    // Cards that depended on it lose the dependency (no dangling ids on disk).
+    let dependents = {
         let _g = ctx.board_lock.lock().unwrap();
         ctx.board.delete(&p.card_id)?;
+        ctx.board.drop_dependency(&p.card_id).unwrap_or_else(|e| {
+            tracing::warn!("cannot drop card {} from its dependents: {e}", p.card_id);
+            Vec::new()
+        })
+    };
+    for c in &dependents {
+        app.publish_card(&ctx, c);
     }
     app.record(
         &ctx,
@@ -767,6 +804,17 @@ mod tests {
             // Answers to the agent's own questions come from the user only.
             "question.list",
             "question.answer",
+            // External MCP servers and their secrets: the user's (agents use the
+            // gateway's mcp.* tools, which never approve or touch secrets).
+            "mcp.list",
+            "mcp.save",
+            "mcp.remove",
+            "mcp.set_enabled",
+            "mcp.approve",
+            "mcp.reconnect",
+            "mcp.secret_set",
+            "mcp.secret_delete",
+            "mcp.secret_status",
         ] {
             assert!(forbidden(authorize(dir, bridge.clone(), user_only)), "{user_only}");
             assert!(authorize(dir, Role::User, user_only).is_ok());

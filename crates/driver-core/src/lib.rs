@@ -15,7 +15,7 @@
 //! * [`permissions`], [`bridge`]: permission routing; the bridge also serves the
 //!   `driver` gateway tool.
 //! * [`gateway`]: the tool registry behind the `driver` tool (find / describe / call),
-//!   token accounting and the result budget.
+//!   token accounting and the result budget; [`usage`]: the usage summary over it.
 //! * [`plugins`]: project plugins (`.driver/plugins/<name>/`): detection, approval,
 //!   MCP server processes, the plugin library and panels.
 //! * [`review`]: the git boundary (worktrees, diffs, merges) and the review flow.
@@ -32,6 +32,7 @@ pub mod bridge;
 pub mod btw;
 pub mod cleanup;
 pub mod client;
+pub mod connections;
 pub mod diffutil;
 pub mod error;
 pub mod gateway;
@@ -47,10 +48,12 @@ pub mod project;
 pub mod questions;
 pub mod quick;
 pub mod review;
+pub mod secrets;
 pub mod server;
 pub mod sessions;
 pub mod store;
 pub mod transport;
+pub mod usage;
 pub mod util;
 
 pub use error::{CoreError, CoreResult};

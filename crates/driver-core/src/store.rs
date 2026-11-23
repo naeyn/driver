@@ -247,6 +247,28 @@ impl Store {
         Ok(out)
     }
 
+    /// Gateway calls per tool source whose label starts with `prefix` (e.g. `mcp:`):
+    /// `(source, calls, estimated result tokens)`.
+    pub fn call_usage(&self, prefix: &str) -> CoreResult<Vec<(String, u64, u64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(data, '$.source') AS src, COUNT(*),
+                    COALESCE(SUM(json_extract(data, '$.est_output_tokens')), 0)
+             FROM events
+             WHERE kind = 'tool_usage' AND json_extract(data, '$.op') = 'call'
+               AND substr(src, 1, ?2) = ?1
+             GROUP BY src ORDER BY src",
+        )?;
+        let rows = stmt.query_map(params![prefix, prefix.len() as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     // ---------------------------------------------------------------- kv
 
     pub fn kv_get(&self, key: &str) -> CoreResult<Option<String>> {

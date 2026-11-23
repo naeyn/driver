@@ -731,15 +731,20 @@ pub async fn start_with(
         ));
     }
     if cards == Some(CardsMode::Create) {
-        let mut ready: Vec<_> = p
-            .board
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.state == CardState::Ready && other_session_on(app, &p, &sid, &c.id).is_none())
-            .collect();
+        // Blocked ready cards are only counted: they wait on cards not done yet.
+        let all = p.board.list().unwrap_or_default();
+        let (mut ready, blocked): (Vec<_>, Vec<_>) = all
+            .iter()
+            .filter(|c| {
+                c.state == CardState::Ready && other_session_on(app, &p, &sid, &c.id).is_none()
+            })
+            .cloned()
+            .partition(|c| crate::board::blocked_by(&all, c).is_empty());
         ready.sort_by(crate::board::board_order);
-        first.push_str(&crate::gateway::reverse_mode_instruction(&ready));
+        first.push_str(&crate::gateway::reverse_mode_instruction(
+            &ready,
+            blocked.len(),
+        ));
         first.push('\n');
         // For the fallback card when the agent creates none in its first turn.
         crate::gateway::builtins::remember_reverse_prompt(

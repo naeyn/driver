@@ -39,6 +39,7 @@ similar.workspace = true
 globset.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -19,7 +19,8 @@
 //! shows), a JSON schema, the source, the scopes and presets that may use it, and an
 //! async handler. Builtins are registered when the project opens ([`builtins`]);
 //! plugin tools (`plugin.<name>.<tool>`) when a plugin's server is up
-//! ([`crate::plugins`]); [`ToolSource::Mcp`] is the seam for external MCP servers.
+//! ([`crate::plugins`]); external MCP servers' tools (`mcp.<server>.<tool>`) from the
+//! cached or live tool list ([`crate::connections`]).
 //!
 //! ```ignore
 //! reg.register(
@@ -86,20 +87,25 @@ pub const REVERSE_MODE_MAX_LISTED: usize = 12;
 
 /// [`REVERSE_MODE_INSTRUCTION`] plus the cards waiting in ready (board order, at most
 /// [`REVERSE_MODE_MAX_LISTED`]), so a request that is already on the board takes its
-/// card instead of creating a duplicate.
-pub fn reverse_mode_instruction(ready: &[driver_proto::board::Card]) -> String {
+/// card instead of creating a duplicate. `ready` holds only unblocked cards; `blocked`
+/// counts the ready cards left out because they wait on cards not done yet.
+pub fn reverse_mode_instruction(ready: &[driver_proto::board::Card], blocked: usize) -> String {
     let mut s = REVERSE_MODE_INSTRUCTION.to_string();
-    if ready.is_empty() {
-        return s;
+    if !ready.is_empty() {
+        s.push_str("\nThese cards are already waiting in ready. If the request is one of them, call board.focus with its card_id instead of creating a card (board.include for each further one):");
+        for c in ready.iter().take(REVERSE_MODE_MAX_LISTED) {
+            s.push_str(&format!("\n- {}: {}", c.id, c.title));
+        }
+        if ready.len() > REVERSE_MODE_MAX_LISTED {
+            s.push_str(&format!(
+                "\n- … {} more (board.list state ready)",
+                ready.len() - REVERSE_MODE_MAX_LISTED
+            ));
+        }
     }
-    s.push_str("\nThese cards are already waiting in ready. If the request is one of them, call board.focus with its card_id instead of creating a card (board.include for each further one):");
-    for c in ready.iter().take(REVERSE_MODE_MAX_LISTED) {
-        s.push_str(&format!("\n- {}: {}", c.id, c.title));
-    }
-    if ready.len() > REVERSE_MODE_MAX_LISTED {
+    if blocked > 0 {
         s.push_str(&format!(
-            "\n- … {} more (board.list state ready)",
-            ready.len() - REVERSE_MODE_MAX_LISTED
+            "\n{blocked} more ready card(s) wait on cards not done yet (board.list state ready)."
         ));
     }
     s
@@ -141,7 +147,7 @@ pub enum ToolSource {
     Builtin,
     /// A project plugin (folder name).
     Plugin(String),
-    /// An external MCP server (seam; nothing registers these yet).
+    /// An external MCP server ([`crate::connections`]).
     Mcp(String),
 }
 

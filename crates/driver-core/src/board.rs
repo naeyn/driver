@@ -11,6 +11,7 @@
 //! sessions: [s-0f1e2d3c4b5a]
 //! order: 2048
 //! follows: card-0a1b2c3d
+//! depends_on: [card-9f8e7d6c]
 //! ---
 //! Free-form description.
 //!
@@ -177,6 +178,7 @@ impl Board {
             file: String::new(),
             order: Some(self.end_of(state, None)?),
             follows: None,
+            depends_on: Vec::new(),
         };
         self.write(&CardFile {
             card,
@@ -326,6 +328,126 @@ pub fn card_prompt(card: &Card) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// relations
+//
+// Only `depends_on` is stored. Who a card blocks and which of its dependencies are
+// still open are derived from the whole board, so they never go stale when one card
+// changes. Ids of cards that no longer exist (a hand edit) are ignored.
+
+impl Board {
+    /// [`check_depends_on`] against the cards on disk.
+    pub fn check_depends_on(
+        &self,
+        id: Option<&CardId>,
+        deps: &[CardId],
+    ) -> CoreResult<Vec<CardId>> {
+        check_depends_on(&self.list()?, id, deps)
+    }
+
+    /// Remove `id` from every card's `depends_on` (the card was deleted). Returns the
+    /// cards it rewrote.
+    pub fn drop_dependency(&self, id: &CardId) -> CoreResult<Vec<Card>> {
+        let mut out = Vec::new();
+        for c in self.list()? {
+            if c.depends_on.contains(id) {
+                out.push(self.update(&c.id, |c| c.depends_on.retain(|d| d != id))?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Validate `deps` as the dependencies of card `id` (`None`: a card not created yet):
+/// no self-dependency, no unknown card, no cycle. Returns them without duplicates.
+pub fn check_depends_on(
+    cards: &[Card],
+    id: Option<&CardId>,
+    deps: &[CardId],
+) -> CoreResult<Vec<CardId>> {
+    let mut out: Vec<CardId> = Vec::new();
+    for d in deps {
+        if Some(d) == id {
+            return Err(CoreError::invalid_params(format!(
+                "depends_on: {d} cannot depend on itself"
+            )));
+        }
+        if !cards.iter().any(|c| &c.id == d) {
+            return Err(CoreError::invalid_params(format!(
+                "depends_on: there is no card {d}"
+            )));
+        }
+        if !out.contains(d) {
+            out.push(d.clone());
+        }
+    }
+    // A new card has no dependents, so it cannot close a cycle.
+    let Some(id) = id else {
+        return Ok(out);
+    };
+    for d in &out {
+        if let Some(path) = dependency_path(cards, d, id) {
+            let chain: Vec<&str> = path.iter().map(|c| c.as_str()).collect();
+            return Err(CoreError::invalid_params(format!(
+                "depends_on: {d} would make a cycle ({id} -> {})",
+                chain.join(" -> ")
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// The chain of `depends_on` links from `from` to `to` (both included), if any.
+fn dependency_path(cards: &[Card], from: &CardId, to: &CardId) -> Option<Vec<CardId>> {
+    let mut seen: Vec<&CardId> = Vec::new();
+    let mut stack: Vec<Vec<CardId>> = vec![vec![from.clone()]];
+    while let Some(path) = stack.pop() {
+        let last = path.last()?.clone();
+        if &last == to {
+            return Some(path);
+        }
+        let Some(card) = cards.iter().find(|c| c.id == last) else {
+            continue;
+        };
+        if seen.contains(&&card.id) {
+            continue;
+        }
+        seen.push(&card.id);
+        for d in &card.depends_on {
+            let mut next = path.clone();
+            next.push(d.clone());
+            stack.push(next);
+        }
+    }
+    None
+}
+
+/// The dependencies of `card` that are not done yet (unknown ids are ignored).
+pub fn blocked_by<'a>(cards: &'a [Card], card: &Card) -> Vec<&'a Card> {
+    card.depends_on
+        .iter()
+        .filter_map(|d| cards.iter().find(|c| &c.id == d))
+        .filter(|c| c.state != CardState::Done)
+        .collect()
+}
+
+/// The open cards (not done) that depend on `id`.
+pub fn blocks<'a>(cards: &'a [Card], id: &CardId) -> Vec<&'a Card> {
+    cards
+        .iter()
+        .filter(|c| c.state != CardState::Done && c.depends_on.contains(id))
+        .collect()
+}
+
+/// The cards `id` unblocked by being done: the ones depending on it that wait for
+/// nothing else now. `cards` shows `id` as done.
+pub fn unblocked_by<'a>(cards: &'a [Card], id: &CardId) -> Vec<&'a Card> {
+    blocks(cards, id)
+        .into_iter()
+        .filter(|c| blocked_by(cards, c).is_empty())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // format
 
 fn quote(s: &str) -> String {
@@ -407,6 +529,7 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
         file: String::new(),
         order: None,
         follows: None,
+        depends_on: Vec::new(),
     };
     let mut extra = Vec::new();
     for (k, v) in header {
@@ -433,6 +556,9 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
             "follows" => {
                 let f = unquote(&v);
                 card.follows = (!f.is_empty()).then(|| CardId::new(f));
+            }
+            "depends_on" => {
+                card.depends_on = parse_list(&v).into_iter().map(CardId::new).collect();
             }
             _ => extra.push((k, v)),
         }
@@ -489,6 +615,10 @@ pub fn render(cf: &CardFile) -> String {
     }
     if let Some(f) = &c.follows {
         s.push_str(&format!("follows: {f}\n"));
+    }
+    if !c.depends_on.is_empty() {
+        let deps: Vec<&str> = c.depends_on.iter().map(|d| d.as_str()).collect();
+        s.push_str(&format!("depends_on: [{}]\n", deps.join(", ")));
     }
     for (k, v) in &cf.extra {
         s.push_str(&format!("{k}: {v}\n"));
@@ -652,5 +782,107 @@ mod tests {
             .iter()
             .filter(|c| c.state == CardState::Ready)
             .all(|c| c.order.is_some()));
+    }
+
+    #[test]
+    fn depends_on_round_trips() {
+        let text = "---\nid: card-3\ntitle: Last\nstate: ready\ncreated: x\nsessions: []\ndepends_on: [card-1, card-2]\n---\n";
+        let cf = parse(text).unwrap();
+        assert_eq!(
+            cf.card.depends_on,
+            [CardId::new("card-1"), CardId::new("card-2")]
+        );
+        assert!(cf.extra.is_empty());
+        let out = render(&cf);
+        assert!(out.contains("depends_on: [card-1, card-2]\n"), "{out}");
+        assert_eq!(out.matches("depends_on").count(), 1);
+        assert_eq!(parse(&out).unwrap().card.depends_on, cf.card.depends_on);
+        // A bare list is read too; an empty one is not written.
+        let cf =
+            parse("---\nid: card-4\ntitle: x\nstate: ready\ncreated: x\ndepends_on: card-1\n---\n")
+                .unwrap();
+        assert_eq!(cf.card.depends_on, [CardId::new("card-1")]);
+        let mut cf = cf;
+        cf.card.depends_on.clear();
+        assert!(!render(&cf).contains("depends_on"));
+    }
+
+    fn card(id: &str, state: CardState, deps: &[&str]) -> Card {
+        let mut c = parse(&format!(
+            "---\nid: {id}\ntitle: {id}\nstate: {}\ncreated: x\n---\n",
+            state.as_str()
+        ))
+        .unwrap()
+        .card;
+        c.depends_on = deps.iter().map(|d| CardId::new(*d)).collect();
+        c
+    }
+
+    #[test]
+    fn depends_on_rejects_self_unknown_and_cycles() {
+        let cards = vec![
+            card("a", CardState::Ready, &[]),
+            card("b", CardState::Ready, &["a"]),
+            card("c", CardState::Ready, &["b", "gone"]),
+        ];
+        let id = |s: &str| CardId::new(s);
+        let err = |r: CoreResult<Vec<CardId>>| r.unwrap_err().to_string();
+        assert!(err(check_depends_on(&cards, Some(&id("a")), &[id("a")])).contains("itself"));
+        assert!(err(check_depends_on(&cards, Some(&id("a")), &[id("zz")])).contains("no card zz"));
+        let e = err(check_depends_on(&cards, Some(&id("a")), &[id("c")]));
+        assert!(e.contains("cycle (a -> c -> b -> a)"), "{e}");
+        assert!(err(check_depends_on(&cards, Some(&id("a")), &[id("b")])).contains("cycle"));
+        // Fine: duplicates collapse, a new card cannot close a cycle.
+        assert_eq!(
+            check_depends_on(&cards, Some(&id("c")), &[id("a"), id("a")]).unwrap(),
+            [id("a")]
+        );
+        assert_eq!(
+            check_depends_on(&cards, None, &[id("c")]).unwrap(),
+            [id("c")]
+        );
+        // A cycle already on disk (hand edit) does not hang the check.
+        let looped = vec![
+            card("x", CardState::Ready, &["y"]),
+            card("y", CardState::Ready, &["x"]),
+        ];
+        assert!(check_depends_on(&looped, None, &[id("x")]).is_ok());
+    }
+
+    #[test]
+    fn derived_relations() {
+        let cards = vec![
+            card("a", CardState::Done, &[]),
+            card("b", CardState::InProgress, &[]),
+            card("c", CardState::Ready, &["a", "b", "gone"]),
+            card("d", CardState::Ready, &["a"]),
+            card("e", CardState::Done, &["a"]),
+        ];
+        let ids = |v: Vec<&Card>| v.into_iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(blocked_by(&cards, &cards[2])), ["b"]);
+        assert!(blocked_by(&cards, &cards[3]).is_empty());
+        assert_eq!(ids(blocks(&cards, &CardId::new("a"))), ["c", "d"]);
+        assert_eq!(ids(unblocked_by(&cards, &CardId::new("a"))), ["d"]);
+    }
+
+    #[test]
+    fn deleting_a_card_drops_it_from_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new(dir.path());
+        let a = board
+            .create("A", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let b = board
+            .create("B", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let deps = board
+            .check_depends_on(Some(&b.id), &[a.id.clone()])
+            .unwrap();
+        board.update(&b.id, |c| c.depends_on = deps).unwrap();
+        assert_eq!(board.get(&b.id).unwrap().depends_on, [a.id.clone()]);
+        board.delete(&a.id).unwrap();
+        let changed = board.drop_dependency(&a.id).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(board.get(&b.id).unwrap().depends_on.is_empty());
     }
 }

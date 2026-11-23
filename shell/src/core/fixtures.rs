@@ -67,6 +67,7 @@ fn card(id: &str, title: &str, column: Column, rank: i64, agent: bool, session: 
         session_id: session.map(Into::into),
         created_by_session: None,
         follows: None,
+        depends_on: Vec::new(),
     }
 }
 
@@ -94,6 +95,9 @@ pub fn cards() -> Vec<Card> {
     cards[3].description_md = "Squash merges should keep the agent as `Co-authored-by`.".into();
     cards[6].description_md = "Use `\\\\.\\pipe\\driver-<project-id>`; one instance per project.".into();
     cards[8].description_md = "_Proposed by session s-5._ Cards live in `.driver/board/<id>.md`.".into();
+    // Relations: c-109 waits on c-107 (c-113 is done); c-112 waits on c-107 and c-110.
+    cards[8].depends_on = vec!["c-107".into(), "c-113".into()];
+    cards[11].depends_on = vec!["c-107".into(), "c-110".into()];
     cards
 }
 
@@ -771,4 +775,54 @@ pub fn big_diff() -> String {
         writeln!(out, "-{{\"legacy\":true,\"n\":{i}}}").unwrap();
     }
     out
+}
+
+/// `usage.summary` for the mock: a project over four sessions, or one session (a quarter of it).
+pub fn usage_summary(session: Option<&str>) -> UsageSummary {
+    let div = if session.is_some() { 4 } else { 1 };
+    let share = |kind, source: Option<&str>, est: u64| UsageShare { kind, source: source.map(Into::into), est_tokens: est / div };
+    let row = |tool: &str, source: &str, calls: u32, defs: u32, inp: u64, out: u64, spilled: u32, largest: u64| UsageToolRow {
+        tool: tool.into(),
+        source: source.into(),
+        calls: calls / div as u32,
+        errors: if tool == "cargo.test" { 1 } else { 0 },
+        definitions: defs,
+        est_input_tokens: inp / div,
+        est_output_tokens: out / div,
+        spilled: spilled / div as u32,
+        largest_result_tokens: largest,
+    };
+    UsageSummary {
+        session_id: session.map(|s| s.to_string().into()),
+        sessions: if session.is_some() { 1 } else { 4 },
+        shares: vec![
+            share(UsageShareKind::Results, Some("plugin:cargo"), 48_200),
+            share(UsageShareKind::Gateway, None, 22_400),
+            share(UsageShareKind::Results, Some("builtin"), 14_900),
+            share(UsageShareKind::Instructions, None, 9_600),
+            share(UsageShareKind::Skills, None, 5_200),
+            share(UsageShareKind::Results, Some("mcp:github"), 4_100),
+            share(UsageShareKind::Definitions, None, 2_800),
+        ],
+        tools: vec![
+            row("cargo.test", "plugin:cargo", 24, 1, 960, 31_400, 4, 6_000),
+            row("cargo.check", "plugin:cargo", 32, 1, 640, 16_800, 0, 2_100),
+            row("board.list", "builtin", 18, 0, 360, 8_200, 0, 900),
+            row("board.get", "builtin", 22, 0, 440, 5_900, 0, 600),
+            row("github.search_issues", "mcp:github", 4, 2, 280, 4_100, 0, 1_800),
+            row("cargo.clippy", "plugin:cargo", 0, 1, 0, 0, 0, 0),
+            row("github.create_pr", "mcp:github", 0, 1, 0, 0, 0, 0),
+        ],
+        never_called: vec!["cargo.clippy".into(), "github.create_pr".into()],
+        budget: UsageBudget { max_tool_result_tokens: DEFAULT_MAX_TOOL_RESULT_TOKENS, spilled: 4 / div as u32, bytes_kept_out: 412_000 / div },
+        totals: driver_proto::session::Usage {
+            input_tokens: 1_240_000 / div,
+            output_tokens: 86_000 / div,
+            cache_read_tokens: 3_900_000 / div,
+            cache_creation_tokens: 210_000 / div,
+            cost_usd: 7.84 / div as f64,
+            turns: 96 / div as u32,
+            partial_turns: 0,
+        },
+    }
 }

@@ -10,6 +10,7 @@
 pub mod convert;
 pub mod fixtures;
 pub mod fixtures_audit;
+pub mod fixtures_mcp;
 pub mod fixtures_plugins;
 pub mod mock;
 pub mod real;
@@ -242,6 +243,12 @@ pub trait CoreClient: Send + Sync + 'static {
         Box::pin(async { Ok(CheckList::default()) })
     }
 
+    // Usage (`usage.summary`).
+    /// `usage.summary`: where context tokens went, for one session or (`None`) the project.
+    fn usage_summary(&self, _session: Option<SessionId>) -> CoreResult<UsageSummary> {
+        unsupported("usage.summary")
+    }
+
     // Skills, guidelines, manual guide (`skill.*`, `guideline.list`, `manual.*`).
     /// `skill.list`: project skills and library skills not in the project.
     fn skill_list(&self) -> CoreResult<Vec<audit::SkillInfo>> {
@@ -309,6 +316,48 @@ pub trait CoreClient: Send + Sync + 'static {
     fn init_apply(&self, _apply: InitApply) -> CoreResult<Vec<CardId>> {
         unsupported("init.apply")
     }
+
+    // External MCP servers (`mcp.*`) of the open project. Secrets are write-only: the shell
+    // sets, deletes and asks "is it set", it never gets a value back. The defaults answer like
+    // a core without connections.
+    /// `mcp.list`: every server the project sees (its own, the global ones, pending requests).
+    fn mcp_servers(&self) -> CoreResult<Vec<McpServerInfo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `mcp.save`: adds or replaces a definition by name in `scope` (approved as saved).
+    fn mcp_save(&self, _scope: McpScope, _server: McpServerConfig) -> CoreResult<McpServerInfo> {
+        unsupported("mcp.save")
+    }
+    /// `mcp.remove`: deletes the definition (`scope` `None`: the project's, else the global one).
+    fn mcp_remove(&self, _name: String, _scope: Option<McpScope>) -> CoreResult<()> {
+        unsupported("mcp.remove")
+    }
+    /// `mcp.set_enabled`: on or off in this project; never approves a pending server.
+    fn mcp_set_enabled(&self, _name: String, _enabled: bool) -> CoreResult<McpServerInfo> {
+        unsupported("mcp.set_enabled")
+    }
+    /// `mcp.approve`: approves a pending server as the user saw it (`fingerprint`); a changed
+    /// definition fails with `McpChanged` 1074.
+    fn mcp_approve(&self, _name: String, _fingerprint: Option<String>) -> CoreResult<McpServerInfo> {
+        unsupported("mcp.approve")
+    }
+    /// `mcp.reconnect`: drops the connection and connects now (a failure shows in the state).
+    fn mcp_reconnect(&self, _name: String) -> CoreResult<McpServerInfo> {
+        unsupported("mcp.reconnect")
+    }
+    /// `mcp.secret_set`: the value goes to the keychain; never logged, never returned.
+    fn mcp_secret_set(&self, _name: String, _value: String) -> CoreResult<McpSecret> {
+        unsupported("mcp.secret_set")
+    }
+    /// `mcp.secret_delete`.
+    fn mcp_secret_delete(&self, _name: String) -> CoreResult<McpSecret> {
+        unsupported("mcp.secret_delete")
+    }
+    /// `mcp.secret_status`: whether each name is set.
+    #[allow(dead_code)]
+    fn mcp_secret_status(&self, _names: Vec<String>) -> CoreResult<Vec<McpSecret>> {
+        unsupported("mcp.secret_status")
+    }
 }
 
 /// A `CoreResult` error for a feature the connected core does not offer yet.
@@ -333,6 +382,45 @@ pub enum PluginFiles {
 
 /// `PluginChanged` (1072): the file is not the one the listing showed.
 pub const PLUGIN_CHANGED: i64 = 1072;
+
+/// `McpChanged` (1074): the MCP server definition is not the one the user approved.
+pub const MCP_CHANGED: i64 = 1074;
+
+/// Names of the `${secret:NAME}` placeholders in a server's env or header values (sorted, each
+/// once): the secrets it needs. Placeholders elsewhere are refused by the core.
+pub fn mcp_secret_names(t: &McpTransport) -> Vec<String> {
+    let values: Vec<&String> = match t {
+        McpTransport::Stdio { env, .. } => env.values().collect(),
+        McpTransport::Http { headers, .. } => headers.values().collect(),
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for v in values {
+        let mut rest = v.as_str();
+        while let Some(at) = rest.find("${secret:") {
+            rest = &rest[at + "${secret:".len()..];
+            let Some(end) = rest.find('}') else { break };
+            if valid_secret_name(&rest[..end]) {
+                names.insert(rest[..end].to_string());
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// A server name the core accepts: lowercase letters, digits, `-` and `_`, starting with a
+/// letter or digit, at most 64 characters.
+pub fn valid_mcp_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// A secret name the core accepts: letters, digits, `_`, `-`, `.`, at most 64 characters.
+pub fn valid_secret_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
 
 /// Reads `file.path` (relative, `/` separators) below the plugin folder `dir` and checks it
 /// against `file.hash` (FNV-1a 64, as the core lists it); refuses anything that leaves the
@@ -376,6 +464,29 @@ pub fn fnv1a(data: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod mcp_name_tests {
+    use super::*;
+
+    #[test]
+    fn secret_placeholders_are_found_in_env_and_header_values() {
+        let env = [("A".to_string(), "${secret:TOKEN}".to_string()), ("B".to_string(), "x ${secret:B.2} ${secret:TOKEN} ${secret:bad name}".to_string())];
+        let t = McpTransport::Stdio { command: "${secret:NOPE}".into(), args: Vec::new(), env: env.into_iter().collect(), cwd: None };
+        assert_eq!(mcp_secret_names(&t), vec!["B.2".to_string(), "TOKEN".to_string()]);
+        let h = [("Authorization".to_string(), "Bearer ${secret:GH}".to_string())];
+        let t = McpTransport::Http { url: "https://x/${secret:U}".into(), headers: h.into_iter().collect() };
+        assert_eq!(mcp_secret_names(&t), vec!["GH".to_string()]);
+    }
+
+    #[test]
+    fn names_follow_the_core_rules() {
+        assert!(valid_mcp_name("github") && valid_mcp_name("pg-2_x"));
+        assert!(!valid_mcp_name("GitHub") && !valid_mcp_name("-x") && !valid_mcp_name("") && !valid_mcp_name("a.b"));
+        assert!(valid_secret_name("GITHUB_TOKEN") && valid_secret_name("a.b-c"));
+        assert!(!valid_secret_name("a b") && !valid_secret_name("") && !valid_secret_name(&"x".repeat(65)));
+    }
 }
 
 #[cfg(test)]

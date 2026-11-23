@@ -25,11 +25,16 @@ use crate::gateway::{
 };
 use crate::ids::*;
 use crate::inbox::{InboxAction, InboxItem};
+use crate::mcp::{
+    McpApproveParams, McpListResult, McpRef, McpSaveParams, McpSecret, McpSecretRef,
+    McpSecretSetParams, McpSecretStatusParams, McpSecretStatusResult, McpServerInfo,
+    McpSetEnabledParams,
+};
 use crate::permission::{Behavior, PermissionRequest};
 use crate::project::{MergeStyle, Project, ProjectSettings};
 use crate::question::QuestionRequest;
 use crate::review::{Changeset, QueueEntry, ReviewComment};
-use crate::session::{BackendInfo, Effort, HandoffBrief, Session, WorkspaceKind};
+use crate::session::{BackendInfo, Effort, HandoffBrief, Session, Usage, WorkspaceKind};
 
 /// Ties a method name to its params and result types.
 pub trait Method {
@@ -332,6 +337,29 @@ methods! {
     /// conversation read-only (it never changes the session or its transcript) and
     /// answers with `btw.done`. Works while the session is idle or mid-turn.
     SessionBtw = "session.btw" (SessionBtwParams) -> SessionBtwResult;
+    /// Where context tokens went, per project or per session: shares by source, tool
+    /// rows, tools described but never called, the result budget, backend totals.
+    /// Computed from the event log on request.
+    UsageSummaryGet = "usage.summary" (UsageSummaryParams) -> UsageSummary;
+    /// External MCP servers (user only). Global and project servers as seen from the
+    /// project, with state, tools and cost.
+    McpList = "mcp.list" (ProjectRef) -> McpListResult;
+    /// Add or replace a server definition in `scope`. Saved by the user = approved.
+    McpSave = "mcp.save" (McpSaveParams) -> McpServerInfo;
+    /// Delete a definition (`scope`, default: the project's, else the global one) and
+    /// stop its server. Resolves a pending approval.
+    McpRemove = "mcp.remove" (McpRef) -> Empty;
+    /// Switch a server on or off in this project (a global one only here).
+    McpSetEnabled = "mcp.set_enabled" (McpSetEnabledParams) -> McpServerInfo;
+    /// Approve an agent-added server. Resolves its inbox item.
+    McpApprove = "mcp.approve" (McpApproveParams) -> McpServerInfo;
+    /// (Re)connect now and refresh the tool list: the "test" button.
+    McpReconnect = "mcp.reconnect" (McpRef) -> McpServerInfo;
+    /// Store a secret in the OS keychain. Write-only: no method returns a value.
+    McpSecretSet = "mcp.secret_set" (McpSecretSetParams) -> McpSecret;
+    McpSecretDelete = "mcp.secret_delete" (McpSecretRef) -> McpSecret;
+    /// Which of these secrets are set.
+    McpSecretStatus = "mcp.secret_status" (McpSecretStatusParams) -> McpSecretStatusResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +546,9 @@ pub struct CardCreateParams {
     /// Initial column; default `backlog`. `done` is not allowed.
     #[serde(default)]
     pub state: Option<CardState>,
+    /// Cards this one depends on (see [`Card::depends_on`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<CardId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -530,6 +561,10 @@ pub struct CardUpdateParams {
     pub description: Option<String>,
     #[serde(default)]
     pub acceptance: Option<String>,
+    /// Replaces the card's dependencies (`[]` clears them). Self-dependencies,
+    /// unknown cards and cycles are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<CardId>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1504,4 +1539,87 @@ pub struct SessionBtwParams {
 pub struct SessionBtwResult {
     /// Matches `btw.done`.
     pub btw_id: String,
+}
+
+// usage
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageSummaryParams {
+    pub project_id: ProjectId,
+    /// One session; `None`: the whole project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// Kind of a [`UsageShare`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageShareKind {
+    /// The guideline block of `CLAUDE.md`, once per session.
+    Instructions,
+    /// Skill descriptions, once per session (the project's current skills).
+    Skills,
+    /// What the gateway always lists: its tools' schemas and server instructions,
+    /// once per session.
+    Gateway,
+    /// Tool definitions served by `find` and `describe`.
+    Definitions,
+    /// Tool results; `source` names where they came from.
+    Results,
+}
+
+/// Estimated tokens that entered agents' context from one source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageShare {
+    pub kind: UsageShareKind,
+    /// For `results`: `builtin`, `plugin:<name>` or `mcp:<server>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub est_tokens: u64,
+}
+
+/// One gateway tool in scope (described or called at least once).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageToolRow {
+    pub tool: String,
+    pub source: String,
+    pub calls: u32,
+    pub errors: u32,
+    /// Times its definition was served (`describe`).
+    pub definitions: u32,
+    /// Estimated tokens of the arguments of all calls.
+    pub est_input_tokens: u64,
+    /// Estimated tokens of all results (as shown to the agent, after spilling).
+    pub est_output_tokens: u64,
+    /// Results spilled to a file.
+    pub spilled: u32,
+    /// Estimated tokens of the largest result shown.
+    pub largest_result_tokens: u64,
+}
+
+/// The result budget and what it kept out of context.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageBudget {
+    /// The project's limit (`0`: never spill).
+    pub max_tool_result_tokens: u32,
+    pub spilled: u32,
+    /// Bytes of spilled results that stayed in their files.
+    pub bytes_kept_out: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Sessions in scope (with a `session_started` event).
+    pub sessions: u32,
+    /// Largest first; sources with no tokens left out.
+    pub shares: Vec<UsageShare>,
+    /// By estimated tokens (results plus definitions), largest first.
+    pub tools: Vec<UsageToolRow>,
+    /// Tools whose definition was served but that were never called in scope.
+    pub never_called: Vec<String>,
+    pub budget: UsageBudget,
+    /// Sum of `turn_ended` usage in scope (backend numbers, not estimates).
+    pub totals: Usage,
 }

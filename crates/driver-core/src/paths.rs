@@ -21,6 +21,11 @@
 //!                                 tamper-checked like agreement.toml)
 //!     plugin-logs/<name>.log      stderr of each plugin server
 //!     removed-plugins/<name>-<t>/ plugin folders moved out by `plugin.remove`
+//!     connections.toml            the project's external MCP servers and switches for
+//!                                 global ones (user-only, tamper-checked)
+//!     mcp-cache/<name>.json       last tool list of each external MCP server
+//!     mcp-logs/<name>.log         stderr of each stdio MCP server
+//!   connections.toml              global external MCP servers (user-only)
 //!   library/plugins/<name>/       the personal plugin library (user-only)
 //!   wt/<project-id>/<short-id>/   implementer worktrees; `<short-id>` is the session id's
 //!                                 first 12 alphanumerics (short paths stay clear of
@@ -100,6 +105,22 @@ impl AppPaths {
     /// The personal plugin library.
     pub fn library_dir(&self) -> PathBuf {
         self.root.join("library").join("plugins")
+    }
+    /// Global external MCP servers (`connections.toml`).
+    pub fn connections_global(&self) -> PathBuf {
+        self.root.join("connections.toml")
+    }
+    /// The project's external MCP servers (tamper-checked).
+    pub fn connections_file(&self, id: &ProjectId) -> PathBuf {
+        self.project_dir(id).join("connections.toml")
+    }
+    /// Cached tool lists of the project's external MCP servers.
+    pub fn mcp_cache(&self, id: &ProjectId) -> PathBuf {
+        self.project_dir(id).join("mcp-cache")
+    }
+    /// stderr of the project's stdio MCP servers.
+    pub fn mcp_logs(&self, id: &ProjectId) -> PathBuf {
+        self.project_dir(id).join("mcp-logs")
     }
     pub fn is_inside(&self, p: &Path) -> bool {
         crate::util::relative_to(&p.to_string_lossy(), &self.root.to_string_lossy()).is_some()

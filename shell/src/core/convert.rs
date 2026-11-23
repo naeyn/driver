@@ -142,6 +142,7 @@ pub fn card(c: &p::board::Card, position: usize) -> Card {
         // reverse-mode session that wrote it (other cards it wrote are not linked).
         created_by_session: (c.author == p::board::Author::Agent).then(|| c.sessions.first().map(|s| s.0.clone())).flatten(),
         follows: c.follows.as_ref().map(|f| f.0.clone()),
+        depends_on: c.depends_on.iter().map(|d| d.0.clone()).collect(),
     }
 }
 
@@ -688,6 +689,10 @@ pub fn inbox_item(i: &p::inbox::InboxItem, session_title: impl Fn(&str) -> Optio
             status: i.token_gate,
         }),
         K::InitOutcome => InboxKind::InitOutcome { title: i.title.clone(), detail: i.detail.clone(), session_id: sid.clone() },
+        K::McpApproval => match &i.mcp {
+            Some(req) => InboxKind::McpApproval(Box::new(req.clone())),
+            None => notice(),
+        },
         K::PluginActivation => match &i.plugin {
             Some(req) => InboxKind::PluginActivation(Box::new(req.clone())),
             // A core that names the plugin only in the title: show it as a notice.

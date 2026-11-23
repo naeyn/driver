@@ -213,6 +213,11 @@ pub enum ErrorCode {
     /// The plugin's server failed the call: crashed, timed out or answered with a
     /// JSON-RPC error (`message` carries it).
     PluginCallFailed = 1073,
+    /// `mcp.approve` with a `fingerprint` that no longer matches the definition.
+    /// `data.fingerprint` is the current one.
+    McpChanged = 1074,
+    /// An external MCP server could not be reached or failed the call (`message`).
+    McpFailed = 1075,
     /// A proposal, init output or check/skill/manual write failed validation (bad
     /// target name, size limits, evidence that does not exist, an edit that changes
     /// nothing). `data.problems` is the list of reasons.
@@ -256,6 +261,8 @@ impl ErrorCode {
             1071 => PluginInvalid,
             1072 => PluginChanged,
             1073 => PluginCallFailed,
+            1074 => McpChanged,
+            1075 => McpFailed,
             1080 => ProposalInvalid,
             1081 => ProposalStale,
             _ => return None,

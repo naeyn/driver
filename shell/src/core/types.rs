@@ -17,6 +17,9 @@ pub use driver_proto::audit;
 pub use driver_proto::question::{Question, QuestionAnswer, QuestionKind, QuestionOption, QuestionRequest, QuestionState};
 /// Reasoning effort (`--effort`), shown as it comes.
 pub use driver_proto::Effort;
+/// External MCP servers (Connections view, inbox), shown as they come. Never carry a secret
+/// value: only `${secret:NAME}` placeholders and whether each name is set.
+pub use driver_proto::{McpScope, McpSecret, McpServerConfig, McpServerInfo, McpServerRequest, McpState, McpToolInfo, McpTransport};
 
 pub type CardId = String;
 pub type SessionId = String;
@@ -265,6 +268,9 @@ pub struct Card {
     pub created_by_session: Option<SessionId>,
     /// The earlier card this one follows up (an agent named it when creating the card).
     pub follows: Option<CardId>,
+    /// Cards that must be done before this one. Only this is stored; "blocks" and "blocked by"
+    /// are derived (`model::board`).
+    pub depends_on: Vec<CardId>,
 }
 
 /// Fields the user edits in the card editor.
@@ -274,6 +280,8 @@ pub struct CardDraft {
     pub description_md: String,
     pub acceptance_md: String,
     pub column: Option<Column>,
+    /// `None`: unchanged (edit) or none (create).
+    pub depends_on: Option<Vec<CardId>>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -656,6 +664,9 @@ pub enum InboxKind {
     Notice(InboxNotice),
     /// A plugin waits for activation (new, or its command or capabilities changed).
     PluginActivation(Box<PluginRequest>),
+    /// An agent asked to connect an external MCP server; it waits for the user's approval
+    /// (Accept / Reject).
+    McpApproval(Box<McpServerRequest>),
     /// The audit noticed something worth an audit session.
     Hint(Box<audit::Hint>),
     /// A proposed change to a skill, guideline, check, the manual guide or the agreement.
@@ -742,6 +753,10 @@ pub enum CoreEvent {
     /// A plugin of the open project was detected or changed.
     PluginUpserted(Box<PluginInfo>),
     PluginRemoved(String),
+    /// An external MCP server of the open project changed (`mcp.updated`).
+    McpUpserted(Box<McpServerInfo>),
+    /// The open project no longer sees this server (`mcp.removed`).
+    McpRemoved(String),
     /// The plugin's code changed and its server restarted: open panels fetch their content again.
     PanelReload { plugin: String },
     /// The agent called a plugin tool; that plugin's panels receive input and result.
@@ -938,3 +953,5 @@ pub struct RunSpec {
 pub use driver_proto::audit::AuditSettings;
 pub use driver_proto::project::DEFAULT_MAX_TOOL_RESULT_TOKENS;
 pub use driver_proto::methods::{InitState, InitStatusInfo};
+/// `usage.summary`: where context tokens went, per project or per session.
+pub use driver_proto::methods::{UsageBudget, UsageShare, UsageShareKind, UsageSummary, UsageToolRow};

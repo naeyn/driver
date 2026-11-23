@@ -491,6 +491,27 @@ async fn large_results_spill_to_a_file_removed_with_the_session() {
             && u["full_bytes"].as_u64().unwrap() > u["output_bytes"].as_u64().unwrap()),
         "{usage:?}"
     );
+    // usage.summary surfaces the spill: the budget, the row, the result share.
+    let sum = core
+        .call("usage.summary", json!({"project_id": pid, "session_id": sid}))
+        .await;
+    assert_eq!(sum["sessions"], 1, "{sum}");
+    assert_eq!(sum["budget"]["max_tool_result_tokens"], 40, "{sum}");
+    assert_eq!(sum["budget"]["spilled"], 1, "{sum}");
+    assert!(sum["budget"]["bytes_kept_out"].as_u64().unwrap() > 0, "{sum}");
+    let rows = sum["tools"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|r| r["tool"] == "board.list" && r["calls"] == 1 && r["spilled"] == 1),
+        "{sum}"
+    );
+    assert!(
+        sum["shares"].as_array().unwrap().iter().any(|x| x["kind"] == "results"),
+        "{sum}"
+    );
+    let e = core
+        .call_err("usage.summary", json!({"project_id": pid, "session_id": "s-none"}))
+        .await;
+    assert!(e.message.contains("s-none"), "{e:?}");
 
     core.wait_state(&sid, &["idle"]).await;
     core.stop(&sid).await;
@@ -1095,5 +1116,59 @@ async fn board_create_follows_an_earlier_card() {
     let t = texts(&core, &sid).await;
     assert!(t.iter().any(|x| x.contains("there is no card card-missing")), "{t:?}");
     assert!(t.iter().any(|x| x.contains(&format!("It follows up {eid}"))), "{t:?}");
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// `depends_on`: reverse mode lists only unblocked ready cards and counts the rest, the
+/// actionable list does the same, rows name their open dependencies, cycles and unknown
+/// cards are refused, and focusing a blocked card warns.
+#[tokio::test(flavor = "multi_thread")]
+async fn board_dependencies_filter_refuse_cycles_and_warn() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let first = core
+        .call("card.create", json!({"project_id": pid, "title": "First", "state": "ready"}))
+        .await;
+    let a = s(&first["id"]).to_string();
+    let second = core
+        .call(
+            "card.create",
+            json!({"project_id": pid, "title": "Second", "state": "ready", "depends_on": [a]}),
+        )
+        .await;
+    let b = s(&second["id"]).to_string();
+    assert_eq!(second["depends_on"], json!([a]));
+    let e = core
+        .call_err(
+            "card.update",
+            json!({"project_id": pid, "card_id": a, "depends_on": [b]}),
+        )
+        .await;
+    assert!(e.message.contains("would make a cycle"), "{e:?}");
+
+    let prompt = format!(
+        "@driver call {{\"tool\":\"board.list\",\"arguments\":{{\"actionable\":true}}}}\n\
+         @driver call {{\"tool\":\"board.list\",\"arguments\":{{\"state\":\"ready\"}}}}\n\
+         @driver call {{\"tool\":\"board.create\",\"arguments\":{{\"title\":\"Nope\",\"depends_on\":[\"card-missing\"]}}}}\n\
+         @driver call {{\"tool\":\"board.focus\",\"arguments\":{{\"card_id\":\"{b}\"}}}}"
+    );
+    let sid = start(&core, &pid, "implementer", &prompt, json!({"cards": "create"})).await;
+    core.wait_state(&sid, &["idle"]).await;
+
+    let t = texts(&core, &sid).await;
+    let has = |needle: &str| t.iter().any(|x| x.contains(needle));
+    assert!(has(&format!("- {a}: First")) && !has(&format!("- {b}: Second")), "{t:?}");
+    assert!(has("1 more ready card(s) wait on cards not done yet"), "{t:?}");
+    assert!(
+        t.iter().any(|x| x.contains(&format!("{a} [ready] First"))
+            && !x.contains("Second")
+            && x.contains("1 more ready card is blocked.")),
+        "{t:?}"
+    );
+    assert!(has(&format!("{b} [ready] Second blocked_by: {a}")), "{t:?}");
+    assert!(has("there is no card card-missing"), "{t:?}");
+    assert!(cards(&core, &pid).await.iter().all(|c| c["title"] != "Nope"));
+    assert!(has(&format!("Warning: blocked by {a} · First · ready")), "{t:?}");
     assert_eq!(core.shutdown().await, 0);
 }

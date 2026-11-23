@@ -389,6 +389,18 @@ impl Inner {
                     self.emit(CoreEvent::PluginRemoved(r.name));
                 }
             }
+            "mcp.updated" => {
+                let Some(info) = parse::<p::McpServerInfo>(method, params) else { return };
+                if self.mirror.lock().ours(&info.project_id) {
+                    self.emit(CoreEvent::McpUpserted(Box::new(info)));
+                }
+            }
+            "mcp.removed" => {
+                let Some(r) = parse::<p::McpRef>(method, params) else { return };
+                if self.mirror.lock().ours(&r.project_id) {
+                    self.emit(CoreEvent::McpRemoved(r.name));
+                }
+            }
             "panel.reload" => {
                 let Some(r) = parse::<m::PluginRef>(method, params) else { return };
                 if self.mirror.lock().ours(&r.project_id) {
@@ -1064,6 +1076,7 @@ impl CoreClient for RealCore {
                 description: draft.description_md,
                 acceptance: draft.acceptance_md,
                 state: draft.column.map(cv::column_to_proto),
+                depends_on: draft.depends_on.unwrap_or_default().into_iter().map(Into::into).collect(),
             };
             let card = inner.call::<m::CardCreate>(params).await?;
             inner.emit(CoreEvent::CardUpserted(cv::card(&card, 0)));
@@ -1082,6 +1095,7 @@ impl CoreClient for RealCore {
                 title: Some(draft.title),
                 description: Some(draft.description_md),
                 acceptance: Some(draft.acceptance_md),
+                depends_on: draft.depends_on.map(|d| d.into_iter().map(Into::into).collect()),
             };
             let mut card = inner.call::<m::CardUpdate>(params).await?;
             if let Some(col) = draft.column.map(cv::column_to_proto) {
@@ -1672,6 +1686,11 @@ impl CoreClient for RealCore {
         async move { Ok(inner.call::<m::SkillList>(m::ProjectRef { project_id: inner.project_id()? }).await?.skills) }.boxed()
     }
 
+    fn usage_summary(&self, session: Option<SessionId>) -> CoreResult<UsageSummary> {
+        let inner = self.inner.clone();
+        async move { Ok(inner.call::<m::UsageSummaryGet>(m::UsageSummaryParams { project_id: inner.project_id()?, session_id: session.map(Into::into) }).await?) }.boxed()
+    }
+
     fn skill_get(&self, name: String, scope: Option<audit::SkillScope>) -> CoreResult<Vec<audit::ProposalFile>> {
         let inner = self.inner.clone();
         async move {
@@ -1813,6 +1832,78 @@ impl CoreClient for RealCore {
             Ok(ids)
         }
         .boxed()
+    }
+
+    fn mcp_servers(&self) -> CoreResult<Vec<McpServerInfo>> {
+        let inner = self.inner.clone();
+        async move { Ok(inner.call::<m::McpList>(m::ProjectRef { project_id: inner.project_id()? }).await?.servers) }.boxed()
+    }
+
+    fn mcp_save(&self, scope: McpScope, server: McpServerConfig) -> CoreResult<McpServerInfo> {
+        let inner = self.inner.clone();
+        async move {
+            let info = inner.call::<m::McpSave>(p::McpSaveParams { project_id: inner.project_id()?, scope, server }).await?;
+            inner.emit(CoreEvent::McpUpserted(Box::new(info.clone())));
+            Ok(info)
+        }
+        .boxed()
+    }
+
+    fn mcp_remove(&self, name: String, scope: Option<McpScope>) -> CoreResult<()> {
+        let inner = self.inner.clone();
+        async move {
+            inner.call::<m::McpRemove>(p::McpRef { project_id: inner.project_id()?, name, scope }).await?;
+            // The core says what the project sees now (`mcp.removed`, or `mcp.updated` for a
+            // global server that a removed project server shadowed).
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn mcp_set_enabled(&self, name: String, enabled: bool) -> CoreResult<McpServerInfo> {
+        let inner = self.inner.clone();
+        async move {
+            let info = inner.call::<m::McpSetEnabled>(p::McpSetEnabledParams { project_id: inner.project_id()?, name, enabled }).await?;
+            inner.emit(CoreEvent::McpUpserted(Box::new(info.clone())));
+            Ok(info)
+        }
+        .boxed()
+    }
+
+    fn mcp_approve(&self, name: String, fingerprint: Option<String>) -> CoreResult<McpServerInfo> {
+        let inner = self.inner.clone();
+        async move {
+            let info = inner.call::<m::McpApprove>(p::McpApproveParams { project_id: inner.project_id()?, name, fingerprint }).await?;
+            inner.emit(CoreEvent::McpUpserted(Box::new(info.clone())));
+            Ok(info)
+        }
+        .boxed()
+    }
+
+    fn mcp_reconnect(&self, name: String) -> CoreResult<McpServerInfo> {
+        let inner = self.inner.clone();
+        async move {
+            let info = inner.call::<m::McpReconnect>(p::McpRef { project_id: inner.project_id()?, name, scope: None }).await?;
+            inner.emit(CoreEvent::McpUpserted(Box::new(info.clone())));
+            Ok(info)
+        }
+        .boxed()
+    }
+
+    fn mcp_secret_set(&self, name: String, value: String) -> CoreResult<McpSecret> {
+        let inner = self.inner.clone();
+        // The value goes out in this one request and is dropped with it; nothing logs params.
+        async move { inner.call::<m::McpSecretSet>(p::McpSecretSetParams { name, value }).await }.boxed()
+    }
+
+    fn mcp_secret_delete(&self, name: String) -> CoreResult<McpSecret> {
+        let inner = self.inner.clone();
+        async move { inner.call::<m::McpSecretDelete>(p::McpSecretRef { name }).await }.boxed()
+    }
+
+    fn mcp_secret_status(&self, names: Vec<String>) -> CoreResult<Vec<McpSecret>> {
+        let inner = self.inner.clone();
+        async move { Ok(inner.call::<m::McpSecretStatus>(p::McpSecretStatusParams { names }).await?.secrets) }.boxed()
     }
 }
 

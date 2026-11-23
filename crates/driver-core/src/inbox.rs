@@ -29,6 +29,7 @@ pub fn new_item(p: &ProjectCtx, kind: InboxKind, title: &str) -> InboxItem {
         proposal: None,
         token_gate: None,
         question: None,
+        mcp: None,
         actions: vec![InboxAction::Dismiss],
         state: InboxState::Open,
         resolution: None,
@@ -49,6 +50,7 @@ fn same_subject(a: &InboxItem, b: &InboxItem) -> bool {
         && a.hint.as_ref().map(|h| &h.id) == b.hint.as_ref().map(|h| &h.id)
         && a.proposal.as_ref().map(|p| &p.id) == b.proposal.as_ref().map(|p| &p.id)
         && a.question.as_ref().map(|q| &q.id) == b.question.as_ref().map(|q| &q.id)
+        && a.mcp.as_ref().map(|r| (&r.name, r.scope)) == b.mcp.as_ref().map(|r| (&r.name, r.scope))
 }
 
 /// Add an item. An open item about the same thing is updated instead of duplicated.

@@ -1,4 +1,5 @@
-//! Create / edit a card: title, Markdown description (write/preview) and acceptance notes.
+//! Create / edit a card: title, Markdown description (write/preview), acceptance notes and the
+//! cards it depends on.
 
 use std::cell::Cell;
 
@@ -8,7 +9,7 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogClose, DialogFooter},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    select::{Select, SelectState},
+    select::{Select, SelectEvent, SelectState},
     text::TextView,
     v_flex, WindowExt as _,
 };
@@ -29,6 +30,12 @@ pub struct CardEditor {
     description: Entity<TextareaState>,
     acceptance: Entity<TextareaState>,
     column: Entity<SelectState<Vec<SharedString>>>,
+    /// The cards this one depends on, as edited; `deps_before` is what the card had (ids of
+    /// deleted cards left out).
+    deps: Vec<CardId>,
+    deps_before: Vec<CardId>,
+    /// "id · title" of the cards that may be added (`model::board::dependency_candidates`).
+    dep_picker: Entity<SelectState<Vec<SharedString>>>,
     preview: bool,
     error: Option<SharedString>,
     /// Called with the new card's id once the core created it (the board selects it).
@@ -61,7 +68,13 @@ impl CardEditor {
         });
         let labels: Vec<SharedString> = Column::ALL.iter().map(|c| c.label().into()).collect();
         let column = cx.new(|cx| SelectState::new(labels, Some(IndexPath::new(column.index())), window, cx));
-        let subs = vec![cx.subscribe_in(&title, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+        let deps: Vec<CardId> = {
+            let cards = &store.read(cx).cards;
+            card.iter().flat_map(|c| c.depends_on.iter()).filter(|d| cards.iter().any(|c| &c.id == *d)).cloned().collect()
+        };
+        let items = dep_items(&store, card.as_ref().map(|c| c.id.as_str()), &deps, cx);
+        let dep_picker = cx.new(|cx| SelectState::new(items, None, window, cx).searchable(true));
+        let mut subs = vec![cx.subscribe_in(&title, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 if this.error.take().is_some() {
                     cx.notify();
@@ -73,7 +86,25 @@ impl CardEditor {
                 }
             _ => {}
         })];
-        Self { store, card, title, description, acceptance, column, preview: false, error: None, on_created: None, sent: false, _subs: subs }
+        subs.push(cx.subscribe_in(&dep_picker, window, |this: &mut Self, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
+            let SelectEvent::Confirm(Some(v)) = ev else { return };
+            let id = v.split_once(" · ").map_or(v.as_ref(), |(id, _)| id).to_string();
+            if !this.deps.contains(&id) {
+                this.deps.push(id);
+            }
+            this.refresh_deps(window, cx);
+        }));
+        Self { store, card, title, description, acceptance, column, deps_before: deps.clone(), deps, dep_picker, preview: false, error: None, on_created: None, sent: false, _subs: subs }
+    }
+
+    /// Rebuilds the picker's choices after `deps` changed.
+    fn refresh_deps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = dep_items(&self.store, self.card.as_ref().map(|c| c.id.as_str()), &self.deps, cx);
+        self.dep_picker.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            s.set_selected_index(None, window, cx);
+        });
+        cx.notify();
     }
 
     /// Opens the editor as a dialog. `card` is `None` for a new card created in `column`.
@@ -134,6 +165,7 @@ impl CardEditor {
             description_md: self.description.read(cx).value().to_string(),
             acceptance_md: self.acceptance.read(cx).value().to_string(),
             column: if self.card.is_none() { column } else { None },
+            depends_on: if self.card.is_some() { (self.deps != self.deps_before).then(|| self.deps.clone()) } else { (!self.deps.is_empty()).then(|| self.deps.clone()) },
         };
         let core = self.store.read(cx).core();
         self.sent = true;
@@ -154,6 +186,11 @@ impl CardEditor {
 
 fn field(label: &'static str, cx: &App) -> Div {
     v_flex().gap_1p5().child(section_label(label, cx))
+}
+
+/// The picker's choices: "id · title" of each card `id` may depend on.
+fn dep_items(store: &Entity<Store>, id: Option<&str>, chosen: &[CardId], cx: &App) -> Vec<SharedString> {
+    crate::model::board::dependency_candidates(&store.read(cx).cards, id, chosen).into_iter().map(|c| format!("{} · {}", c.id, c.title).into()).collect()
 }
 
 impl Render for CardEditor {
@@ -219,7 +256,8 @@ impl Render for CardEditor {
                     .child(h_flex().justify_between().child(section_label("Description", cx)).child(tabs))
                     .child(description),
             )
-            .child(field("Acceptance notes", cx).child(Textarea::new(&self.acceptance).h(px(100.))));
+            .child(field("Acceptance notes", cx).child(Textarea::new(&self.acceptance).h(px(100.))))
+            .child(self.render_deps(cx));
         if self.card.is_none() {
             body = body.child(field("Column", cx).child(div().w(px(200.)).child(Select::new(&self.column).small())));
         } else if let Some(card) = &self.card {
@@ -237,5 +275,51 @@ impl Render for CardEditor {
             );
         }
         body
+    }
+}
+
+impl CardEditor {
+    /// "Depends on": a chip per chosen card (x removes it) and a searchable picker.
+    fn render_deps(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let cards = &self.store.read(cx).cards;
+        let mut chips = h_flex().gap_1p5().flex_wrap();
+        for (ix, id) in self.deps.iter().enumerate() {
+            let card = cards.iter().find(|c| &c.id == id);
+            let done = card.is_some_and(|c| c.column == Column::Done);
+            let title = card.map(|c| c.title.clone()).unwrap_or_default();
+            chips = chips.child(
+                h_flex()
+                    .gap_1()
+                    .pl_2()
+                    .pr_0p5()
+                    .py_0p5()
+                    .max_w(px(300.))
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("#{id}")))
+                    .child(div().truncate().text_color(theme.muted_foreground).child(title))
+                    .when(done, |d| d.child(div().text_color(theme.success).child("done")))
+                    .child(
+                        Button::new(("dep-x", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::component::IconName::Close)
+                            .tooltip("Remove this dependency")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if ix < this.deps.len() {
+                                    this.deps.remove(ix);
+                                }
+                                this.refresh_deps(window, cx);
+                            })),
+                    ),
+            );
+        }
+        field("Depends on", cx)
+            .child(div().text_xs().text_color(theme.muted_foreground).child("Cards to finish first. A card waiting on open cards shows as blocked; nothing stops you from starting it."))
+            .when(!self.deps.is_empty(), |d| d.child(chips))
+            .child(div().w(px(360.)).child(Select::new(&self.dep_picker).small().placeholder("Add a card this one waits on").search_placeholder("Search by id or title")))
     }
 }

@@ -233,8 +233,20 @@ impl BoardView {
 
     pub fn move_card(&mut self, id: CardId, column: Column, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(id.clone());
+        // Agents never set done, so the user learns here which cards are free to start now.
+        let notice = {
+            let cards = &self.store.read(cx).cards;
+            let to_done = column == Column::Done && cards.iter().any(|c| c.id == id && c.column != Column::Done);
+            if to_done { model::unblocked_notice(cards, std::slice::from_ref(&id)) } else { None }
+        };
         let fut = self.store.read(cx).core().move_card(id, column, index);
-        store::fire(&self.store, cx, "Moving the card", fut);
+        let Some(text) = notice else {
+            store::fire(&self.store, cx, "Moving the card", fut);
+            return;
+        };
+        store::call(&self.store, cx, "Moving the card", fut, move |this: &mut Self, _, cx| {
+            this.store.update(cx, |s, cx| s.notice(NoticeLevel::Info, text, cx));
+        });
     }
 
     fn selected_card(&self, cx: &App) -> Option<Card> {
@@ -334,6 +346,18 @@ impl BoardView {
         if let Some(f) = &card.follows {
             meta = meta.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("follows {f}")));
         }
+        // Relations, derived from `depends_on`: open dependencies and the open cards waiting on this one.
+        let blocked_by = model::blocked_by(&store.cards, card);
+        let blocks = if card.column == Column::Done { 0 } else { model::blocks(&store.cards, &card.id).len() };
+        if let Some(first) = blocked_by.first() {
+            let more = if blocked_by.len() > 1 { format!(" +{}", blocked_by.len() - 1) } else { String::new() };
+            meta = meta.child(div().text_xs().text_color(warn_text(cx)).truncate().child(format!("blocked by #{}{more}", first.id)));
+        }
+        if blocks > 0 {
+            meta = meta.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("blocks {blocks}")));
+        }
+        // Ready cards that still wait on others are listed but de-emphasized.
+        let dim = column == Column::Ready && !blocked_by.is_empty();
         if card.agent_authored {
             meta = meta.child(
                 h_flex()
@@ -384,6 +408,7 @@ impl BoardView {
             .shadow_xs()
             .cursor_pointer()
             .hover(|s| s.bg(theme.list_hover))
+            .when(dim, |d| d.opacity(0.6))
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_height(rems(1.3)).child(title.clone()))
             .when(!desc.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).line_clamp(2).text_ellipsis().child(desc)))
             .child(h_flex().flex_wrap().justify_between().gap_x_2().gap_y_1().child(meta).children(session_el))

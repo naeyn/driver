@@ -80,4 +80,9 @@ pub struct Card {
     /// `board.create { follows }` (header key `follows`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<CardId>,
+    /// Cards that must be done before this one (header key `depends_on`). Only this
+    /// side is stored: who a card blocks, and which of its dependencies are not done
+    /// yet, are derived from the whole board. Ids of deleted cards are dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<CardId>,
 }

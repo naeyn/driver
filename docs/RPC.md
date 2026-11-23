@@ -21,7 +21,10 @@ The classifier option added `ProjectSettings.permission_classifier`,
 `SessionStartExtra.permission_classifier`, `Session.permission_classifier` and
 `EventData::{ClassifierDenied, ClassifierInactive}`. "Resolve in session" added the
 method `review.resolve_conflicts` (`ReviewResolveConflictsParams`) and
-`Changeset.conflicts`. Questions added the methods `question.list` /
+`Changeset.conflicts`. External MCP servers added the `mcp.*` methods (`McpSaveParams`,
+`McpRef`, `McpSetEnabledParams`, `McpApproveParams`, `McpSecret*`), `McpServerInfo`,
+the notifications `mcp.updated` / `mcp.removed`, `InboxKind::McpApproval` with
+`InboxItem.mcp` and error codes 1074–1075. Questions added the methods `question.list` /
 `question.answer`, the notifications `question.requested` / `question.resolved`,
 `ProjectSnapshotResult.questions`, `InboxItem.question` and the enum variants
 `SessionState::WaitingAnswer`, `InboxKind::Question` and
@@ -38,6 +41,8 @@ Committed proposals added `ProjectSettings.commit_accepted_proposals`,
 `ProposalDecideResult.commit` / `commit_skipped` and the events `proposal_committed` and
 `branch_updated`. Side questions added the method `session.btw`, the notification
 `btw.done` and the event `side_question`.
+Card relations added `Card.depends_on`, `CardCreateParams.depends_on` and
+`CardUpdateParams.depends_on`; the usage view added the method `usage.summary`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -213,6 +218,8 @@ commands. So each connection gets a role from the credential it sends in
 | `lagged` | `{missed}` | This connection fell behind the 4096-entry ring and `missed` notifications were dropped. |
 | `plugin.updated` | `PluginInfo` | A plugin was detected, or changed state, tools or files. |
 | `plugin.removed` | `{project_id, name}` | Its folder is gone (deleted by hand, or `plugin.remove`). |
+| `mcp.updated` | `McpServerInfo` | An external MCP server was added or changed definition, state, tools or usage (see External MCP servers). Never carries a secret value. |
+| `mcp.removed` | `{project_id, name}` | The server is no longer seen by this project (removed, or its definition is gone). |
 | `panel.reload` | `{project_id, name}` | The plugin's code changed (or `plugin.restart`) and its server is up again: `panel.fetch` its open panels again. |
 | `panel.tool_result` | `{project_id, plugin, tool, resource_uri?, session_id?, arguments, result}` | An agent called a tool of this plugin through the gateway. `tool` is the server's own name, `result` its MCP `CallToolResult` before spilling. Forward it to that plugin's open panels as MCP Apps `ui/notifications/tool-input` and `ui/notifications/tool-result` (the panel showing `resource_uri` first). |
 | `session.draft` | `{project_id, session_id?, plugin, panel?, text}` | A panel offered text (`panel.message`). Put it in the session's message field as a draft for the user to edit and send. **Never send it automatically.** No `session_id`: the session the user has open. |
@@ -295,10 +302,10 @@ Most of the time goes to git processes, at about 25 ms each on Windows.
 |---|---|---|
 | `card.list` | `{project_id, state?}` → `{cards}` | In **board order** (§6). |
 | `card.get` | `{project_id, card_id}` → `Card` | |
-| `card.create` | `{project_id, title, description?, acceptance?, state?}` → `Card` | Default column `backlog`; `done` is refused. Appended at the end of the column. |
-| `card.update` | `{project_id, card_id, title?, description?, acceptance?}` → `Card` | |
+| `card.create` | `{project_id, title, description?, acceptance?, state?, depends_on?}` → `Card` | Default column `backlog`; `done` is refused. Appended at the end of the column. `depends_on`: see Dependencies below. |
+| `card.update` | `{project_id, card_id, title?, description?, acceptance?, depends_on?}` → `Card` | `depends_on` replaces the list (`[]` clears it). |
 | **`card.move`** | `{project_id, card_id, state, index?}` → `Card` | Changes column and/or position. Clients act for the user, so `done` is allowed. See §6 for `index`. |
-| `card.delete` | `{project_id, card_id}` → `{}` | |
+| `card.delete` | `{project_id, card_id}` → `{}` | Also removes the card from every `depends_on` naming it (each such card gets `card.updated`). |
 
 Automatic transitions:
 
@@ -344,7 +351,25 @@ notifications. What an agent may do:
   to `review` with it and to `done` when it merges. Refused for Reviewers and for the
   same cards as `board.focus`. `board.move` of an included card takes it out of the
   session's work.
+- Dependencies (see below): `board.create {depends_on}` and `board.update
+  {depends_on | add_depends_on | remove_depends_on}` set them; `board.list` rows end
+  with `blocked_by: <ids>` for open dependencies, and `board.list {actionable: true}`
+  lists only unblocked `ready` cards plus a count of the blocked ones; `board.get`
+  shows `depends_on` and `blocks` as `id · title · state` lines; `board.focus`,
+  `board.include` and reverse-mode adoption of a blocked card succeed with a
+  warning naming the open dependencies.
 - No gateway tool sets `done`, deletes a card or edits a card the user wrote.
+
+**Dependencies.** `Card.depends_on` (header key `depends_on: [card-a, card-b]`)
+lists the cards that must be `done` before this one. Only this list is stored; a
+card *blocks* the cards that depend on it, and is *blocked by* its dependencies that
+are not `done`. Clients derive both from `card.list`. Setting it refuses (-32602) a
+card depending on itself, an unknown card and a cycle (the message names the path),
+and drops duplicates. Deleting a card strips it from its dependents; an id that is
+still dangling (a hand edit) counts as satisfied. Being blocked is advice only: no
+method refuses to start or move a blocked card. Since only the user (`card.move`)
+or a merge sets `done`, agents never see a card become unblocked; the shell tells the
+user which cards a move to `done` unblocked.
 
 ### Working agreement (user-only state in app data, never in the repo)
 
@@ -424,7 +449,8 @@ starts without a card and creates its own.
   `board.create`, one card per distinct unit of work), then work on the first one;
   the core moves the cards on the board itself. When cards wait in `ready`, it lists
   them (up to 12, with id and title) and says to `board.focus` the one the request
-  matches instead of creating a duplicate.
+  matches instead of creating a duplicate. Only unblocked cards are listed; blocked
+  ready cards are counted in one line after the list.
 - The first card the session creates becomes its card: `Session.card_id` and
   `title` change (`session.updated`), and the card goes to `in_progress` (Reviewer:
   `ready`). From there the usual transitions apply (`review` when the changeset is
@@ -534,8 +560,8 @@ only (another `session_id` fails with `Forbidden` 1050):
 
 **Tool ids and sources.** Ids are namespaced: `board.*`, `session.*`, `plugin.*` and
 `log.*` are built in (source `builtin`); a plugin's tools are
-`plugin.<plugin>.<tool>` (source `plugin:<plugin>`); `mcp:<server>` is reserved for
-external MCP servers (the registry has the seam; nothing registers one yet).
+`plugin.<plugin>.<tool>` (source `plugin:<plugin>`); an external MCP server's tools
+are `mcp.<server>.<tool>` (source `mcp:<server>`, see External MCP servers).
 
 **Scopes and presets.** A session's `tool_scope` (`work`, `audit`, `init`) decides
 which tools exist for it at all; a tool outside the scope is never listed and is
@@ -545,14 +571,18 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
-| `board.list {state?, query?}`, `board.get {card_id}` | all | all | read |
-| `board.create {title, description?, acceptance?, state?, this_session?, follows?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up |
-| `board.update {card_id, title?, description?, acceptance?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
+| `board.list {state?, query?, actionable?}`, `board.get {card_id}` | all | all | read; `actionable`: unblocked `ready` cards only (see Board) |
+| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first |
+| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
 | `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
 | `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |
 | `plugin.list`, `plugin.status {name}` | all | all | read |
 | `plugin.scaffold {name, template?, description?, panel?}` | pair, implementer | `work` | writes `.driver/plugins/<name>/` in the session's workspace (see `docs/plugins.md`) |
+| `mcp.list` | all | all | read: the project's external MCP servers with state, tools, cost, calls and missing secret names |
+| `mcp.add {name, description?, command?, args?, env?, cwd?, url?, headers?, secrets?}` | pair, implementer | `work` | adds a **pending** project server (either `command` for stdio or `url` for HTTP) and an `mcp_approval` inbox item; secrets only as `${secret:NAME}` placeholders and names |
+| `mcp.remove {name}` | pair, implementer | `work` | removes a project server or pending request; a global server is refused (only the user removes it) |
+| `mcp.enable {name}`, `mcp.disable {name}` | pair, implementer | `work` | switches a server on or off in this project; never approves a pending one |
 | `log.events {session_id?, after_seq?, limit?, kinds?}`, `log.sessions {include_final?}` | all | `audit`, `init` | read the event log and the session list |
 | `audit.excerpt {cursor?, sessions?, kinds?, until_seq?}` | all | `audit`, `init` | read: a page of the event log of **work** sessions (audit and init sessions are left out), one event per line, ending with the next cursor. Page size: `settings.audit.page_tokens`. |
 | `audit.reference_page {repo, path, line?}` | all | `audit` | read: a numbered page of a file in the session's reference repository (`audit.start {reference_repo}`); `repo` is its label. Paths outside the repository are refused. |
@@ -562,7 +592,8 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 
 A plugin tool with the MCP annotation `readOnlyHint: true` is open to every preset
 and scope; any other plugin tool only to the editing presets (Pair, Implementer), so
-never to audit or init sessions (always Advisor).
+never to audit or init sessions (always Advisor). The same rule applies to the tools
+of external MCP servers.
 
 **Trust boundary.** No gateway tool writes user-only state. In `audit` and `init`
 sessions the agent can only read and store something pending: skills, guidelines,
@@ -598,6 +629,35 @@ is_error, duration_ms, spilled?, full_bytes?}`.
 - Token numbers are estimates: characters / 4, rounded up. Show them as such.
 - `output_*` is what entered the context; after a spill that is the summary, and
   `full_bytes` is the full result's size.
+
+**Usage summary** (user only):
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `usage.summary` | `{project_id, session_id?}` → `UsageSummary` | One session, or the whole project without `session_id`. Computed from the event log on each call (`session_started`, `tool_usage`, `turn_ended`, `instructions_rendered`); an unknown session is `NotFound`. |
+
+`UsageSummary`: `{session_id?, sessions, shares, tools, never_called, budget, totals}`.
+
+- `shares`: `[{kind, source?, est_tokens}]`, largest first, empty ones left out.
+  `kind` is `instructions` (the guideline block of `CLAUDE.md` as last rendered
+  before each session started), `skills` (the project's skill descriptions as they
+  are *now*), `gateway` (the `standing` events: what the bridge always lists),
+  `definitions` (what `find` and `describe` returned) or `results` (call results as
+  shown, after spilling; one entry per `source`). `instructions`, `skills` and
+  `gateway` are paid once per session, so the project view sums them over its
+  sessions.
+- `tools`: `[{tool, source, calls, errors, definitions, est_input_tokens,
+  est_output_tokens, spilled, largest_result_tokens}]`, one row per tool described or
+  called, by `est_input_tokens + est_output_tokens`, largest first. `definitions`
+  counts `describe` results.
+- `never_called`: tools whose definition was served but that were never called.
+- `budget`: `{max_tool_result_tokens, spilled, bytes_kept_out}`: the current limit,
+  the spilled results and the bytes they kept out of context (`full_bytes -
+  output_bytes`).
+- `totals`: a `Usage` summed over the `turn_ended` events (backend numbers, not
+  estimates).
+- Panel calls and reads (`panel_call`, `panel_read`) are not agent context and are
+  left out. Every other number is an estimate.
 
 ### Plugins (user only)
 
@@ -688,6 +748,82 @@ connect-src <connect>|'none'; frame-src <frame>|'none'; base-uri <base>|'self'; 
 match an approved `capabilities.network` entry (`host` or `*.host`). A plugin without
 network capabilities gets panels with no network at all.
 
+### External MCP servers (user only)
+
+A server is connected once, globally or for one project, and served on every backend
+through the gateway as `mcp.<server>.<tool>`: its tools stay out of the context until
+an agent finds them (`driver find`), and the result budget (spill) and `tool_usage`
+accounting (source `mcp:<server>`) apply as for every other tool.
+
+**Definitions** live in app data, never in the checkout (`.driver/` is writable by the
+agents): `<data dir>/connections.toml` (global, may be edited by hand; not
+tamper-checked) and `<data dir>/projects/<id>/connections.toml` (the project's
+servers and `[globals] <name> = false|true` to switch a global server off or on here;
+tamper-checked like the plugin approvals, because pending requests wait in it). A
+project server with the name of a global one shadows it. Names: lowercase letters,
+digits, `-` and `_`.
+
+**Transports.**
+
+- `{type: "stdio", command, args, env, cwd?}`: the stdio MCP client of plugins. The
+  process gets a minimal environment plus `env`; `cwd` defaults to the project root.
+  Its stderr goes to `<data dir>/projects/<id>/mcp-logs/<name>.log`.
+- `{type: "http", url, headers}`: MCP streamable HTTP (POST, JSON or SSE answers,
+  `Mcp-Session-Id`, re-initialize once on a 404 of an expired session), with static
+  headers. Not supported: the GET stream for server-initiated messages (so no
+  `tools/list_changed`; `mcp.reconnect` refreshes the list) and server requests
+  (sampling, elicitation).
+- **OAuth is deferred.** A server that needs it can only be used with a token in a
+  header (`Authorization: Bearer ${secret:NAME}`).
+
+**Secrets.** Values in `env` and `headers` may contain `${secret:NAME}` (NAME:
+letters, digits, `_`, `-`, `.`, at most 64); a placeholder anywhere else (command, args, url) is
+refused with -32602. Values live in the OS keychain: on Windows the Credential
+Manager, generic credential `driver/mcp/<NAME>`; other platforms are not supported
+yet (`mcp.secret_set` fails with `McpFailed` 1075). `DRIVER_SECRET_STORE=memory` keeps
+them in process memory (tests). Over RPC secrets are **write-only**: set, delete and
+"is it set", never read back. Values are substituted only when connecting and never
+appear in a result, notification, event, log or anything an agent sees.
+
+**Lifecycle.** When a project opens, every enabled, approved server's tools are
+registered from the cache of its last connection (`mcp-cache/<name>.json`, keyed by the
+definition's fingerprint) without starting it; a server without a cache connects in
+the background. Otherwise a server connects on its first call. A server that exits or
+drops the connection is reconnected by the next call. Setting a secret drops the
+connections that use it; a server that failed or has no tool list yet connects again
+right away. Closing the project or the core stops every server. Timeouts: 15 s to
+initialize (10 s to open an HTTP connection), 10 s per tool-list page, 300 s per call.
+
+**Trust.** A server the user saves (`mcp.save`) is approved as saved. A server an
+agent asks for (`mcp.add`) is `pending`: it never starts and offers no tools, and an
+inbox item of kind `mcp_approval` (`InboxItem.mcp: McpServerRequest {name, scope,
+description, transport, secrets, fingerprint}`; actions `accept`, `reject`)
+asks the user. `accept` approves exactly that definition (`mcp.approve` with its
+fingerprint); `reject` removes it. Agents can name secrets but never set or see
+values; the user sets them in Connections.
+
+| Method | Params → Result | Notes |
+|---|---|---|
+| `mcp.list` | `{project_id}` → `{servers: [McpServerInfo]}` | Every server the project sees: its own, the global ones (also those switched off here) and pending requests, by name. |
+| `mcp.save` | `{project_id, scope: global\|project, server: {name, description?, transport, enabled?}}` → `McpServerInfo` | Adds or replaces a definition (by name, in `scope`); approved as saved; resolves an `mcp_approval` item for that name. A rename is `mcp.save` under the new name plus `mcp.remove` of the old one. -32602 for an invalid name, transport or secret placeholder. |
+| `mcp.remove` | `{project_id, name, scope?}` → `{}` | Deletes the definition (default: the project's, else the global one), stops the server and drops its cache. `NotFound` 1004. |
+| `mcp.set_enabled` | `{project_id, name, enabled}` → `McpServerInfo` | On or off in this project (for a global server: the project's override). Off stops the server and unregisters its tools. Never approves a pending server. |
+| `mcp.approve` | `{project_id, name, fingerprint?}` → `McpServerInfo` | Approves a pending server and connects it. Pass the `fingerprint` the user reviewed: a changed definition fails with `McpChanged` 1074 and `data {fingerprint}`. Resolves its inbox item. |
+| `mcp.reconnect` | `{project_id, name}` → `McpServerInfo` | Drops the connection and connects now (the "test" button); a failure shows in `state: error` and `error`, not as an RPC error. `InvalidState` 1020 for a pending or switched-off server. |
+| `mcp.secret_set` | `{name, value}` → `{name, set: true}` | Into the keychain. The value is never returned or logged. `McpFailed` 1075 when the keychain fails or is unsupported. |
+| `mcp.secret_delete` | `{name}` → `{name, set: false}` | |
+| `mcp.secret_status` | `{names}` → `{secrets: [{name, set}]}` | |
+
+**McpServerInfo**: `project_id`, `name`, `scope`, `description`, `transport` (with
+the placeholders, never values), `enabled` (in this project), `state`
+(`connected|connecting|idle|error|pending|disabled`), `error?`, `tools` (`[{name,
+tool, summary, est_tokens, read_only}]`, live or from the cache), `tools_cached`,
+`est_tokens` (the cost of finding and describing every tool once: what the server
+can add to a context), `calls` and `result_tokens` (gateway calls of its tools in this
+project and the tokens of their results, from `tool_usage`), `secrets` (`[{name,
+set}]`), `requested_by?` (the session of a pending request), `fingerprint`, `pid?`,
+`stderr_tail?`, `log?`, `updated`.
+
 ### Audit loop (user only)
 
 The audit loop keeps the project's instructions honest: it mines the event log for
@@ -712,7 +848,7 @@ rejection memory in `audit-state.json`, the init marker in `init-state.json`.
 |---|---|---|
 | `proposal.list` | `{project_id, include_decided?}` → `{proposals: [Proposal], problems}` | Newest first; pending only unless `include_decided`. `problems`: unreadable proposal files. |
 | `proposal.get` | `{project_id, proposal_id}` → `Proposal` | `NotFound` 1004. |
-| `proposal.decide` | `{project_id, proposal_id, decision: accept\|reject, content?, note?}` → `{proposal, outcome?: ApplyOutcome, commit?: {commit, branch, files}, commit_skipped?}` | **Accept** (optionally with the user's edited `content`, state `edited_accepted`) writes the change into the checkout, keeping backups, under the project's operation lock. Then it re-renders the `CLAUDE.md` block (`instructions_rendered` event), re-places skills under `.claude/skills/` (skill targets: `skill.updated`), publishes `instructions.updated {paths}`, records `proposal_decided` and `proposal_applied {files}`, and resolves the proposal's inbox item. `outcome` = `{proposal_id, changes: [FileChange{path, kind, bytes}], agreement?}`. A working-agreement proposal is never written as a file: its rules are merged into the agreement (`add`: appended unless present, `edit`: replaced by tool+pattern, `remove`: deleted) through the normal tamper-checked agreement path (`agreement.updated`); a changed `preset` also becomes `default_preset` (`project.updated`). **Commit** (with `settings.commit_accepted_proposals`, default `true`): the files the accept wrote (target, `CLAUDE.md`, placed skills) are committed on the checkout's current branch with exactly those paths, as the user's git identity, message `Driver: apply proposal "<title>"`, without hooks; anything else the user changed or staged stays out of the commit and as it was. Ignored paths are skipped (with `commit_rule: exclude_locally` the `.driver/` files stay uncommitted). The result's `commit` names it and a `proposal_committed` event is recorded. It is skipped, with the reason in `commit_skipped` and one open inbox notice "Accepted proposal not committed" per project, when the checkout is on a detached HEAD, when it is on a branch that no open worktree session or changeset targets (while there are some), when one of the files already had uncommitted changes of the user before the accept, or when git fails; the accept itself still succeeds. A working-agreement proposal commits nothing. Then, in the background, every worktree session whose `base_branch` is that branch takes the commit in: an idle session's uncommitted work is captured first, then the branch is merged into `driver/<session-id>` (a fast-forward without own commits, else a merge commit by the core); a session mid-turn, taken over, stopping or with background tasks running is updated when its turn ends. Each update records `branch_updated` on the session and refreshes its changeset's base, stats and mergeability without a new revision. A merge that would conflict changes nothing: a changeset is flagged `needs_update` by the usual re-test (§5), a session without one gets an inbox notice. Merged, discarded and finished sessions are left alone. **Reject** records the rejection: the same change is not raised again until new evidence appears. Errors: `ProposalInvalid` 1080 (edited content fails validation; `data.problems`), `ProposalStale` 1081 (the target changed since the proposal was made; nothing is written, it stays pending), `InvalidState` 1020 (not pending). Both publish `proposal.updated`. |
+| `proposal.decide` | `{project_id, proposal_id, decision: accept\|reject, content?, note?}` → `{proposal, outcome?: ApplyOutcome, commit?: {commit, branch, files}, commit_skipped?}` | **Accept** (optionally with the user's edited `content`, state `edited_accepted`) writes the change into the checkout, keeping backups, under the project's operation lock. Then it re-renders the `CLAUDE.md` block (`instructions_rendered` event), re-places skills under `.claude/skills/` (skill targets: `skill.updated`), publishes `instructions.updated {paths}`, records `proposal_decided` and `proposal_applied {files}`, and resolves the proposal's inbox item. `outcome` = `{proposal_id, changes: [FileChange{path, kind, bytes}], agreement?}`. A working-agreement proposal is never written as a file: its rules are merged into the agreement (`add`: appended unless present, `edit`: replaced by tool+pattern, `remove`: deleted) through the normal tamper-checked agreement path (`agreement.updated`); a changed `preset` also becomes `default_preset` (`project.updated`). **Commit** (with `settings.commit_accepted_proposals`, default `true`): the files the accept wrote (target, `CLAUDE.md`, placed skills) are committed on the checkout's current branch with exactly those paths, as the user's git identity, message `Driver: apply proposal "<title>"`, without hooks; anything else the user changed or staged stays out of the commit and as it was. Ignored paths are skipped (with `commit_rule: exclude_locally` the `.driver/` files stay uncommitted). The result's `commit` names it and a `proposal_committed` event is recorded. It is skipped, with the reason in `commit_skipped` and one open inbox notice "Accepted proposal not committed" per project, when the checkout is on a detached HEAD, when it is on a branch that no open worktree session or changeset targets (while there are some), when one of the files already had uncommitted changes of the user before the accept, or when git fails; the accept itself still succeeds. Uncommitted files Driver wrote itself and nobody changed since do not count as the user's and are committed with the next accept that writes them: files an accept that was not committed wrote into a clean state (the core keeps their content hash; one that already held the user's changes stays theirs until committed), generated skill copies under `.claude/skills/` without hand edits, and untracked files an earlier accept wrote (target or rendered `CLAUDE.md`) that were not modified after it. A working-agreement proposal commits nothing. Then, in the background, every worktree session whose `base_branch` is that branch takes the commit in: an idle session's uncommitted work is captured first, then the branch is merged into `driver/<session-id>` (a fast-forward without own commits, else a merge commit by the core); a session mid-turn, taken over, stopping or with background tasks running is updated when its turn ends. Each update records `branch_updated` on the session and refreshes its changeset's base, stats and mergeability without a new revision. A merge that would conflict changes nothing: a changeset is flagged `needs_update` by the usual re-test (§5), a session without one gets an inbox notice. Merged, discarded and finished sessions are left alone. **Reject** records the rejection: the same change is not raised again until new evidence appears. Errors: `ProposalInvalid` 1080 (edited content fails validation; `data.problems`), `ProposalStale` 1081 (the target changed since the proposal was made; nothing is written, it stays pending), `InvalidState` 1020 (not pending). Both publish `proposal.updated`. |
 
 `Proposal`: `{id, created, title, rationale, target, action, content, evidence, cost,
 origin, state, base_hash?, fingerprint, edited_content?, decided?, decision_note?,
@@ -866,8 +1002,8 @@ or grown ones.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `question` (with `question: QuestionRequest` as asked; answered by `question.answer`, `dismiss` skips it), `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
-| `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed session: `session.resume`; needs-update changeset: `review.resolve_conflicts`), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
+| `inbox.list` | `{project_id?, include_resolved?}` → `{items}` | Kinds: `permission_request`, `question` (with `question: QuestionRequest` as asked; answered by `question.answer`, `dismiss` skips it), `leftover`, `session_failed`, `needs_update`, `notice`, `plugin_activation` (with `plugin: PluginRequest`; answered by `plugin.activate`, see Plugins), `mcp_approval` (with `mcp: McpServerRequest`; see External MCP servers), `hint` (with `hint: Hint`), `proposal` (with `proposal: Proposal`), `token_gate` (with `token_gate` and `session_id`), `init_outcome` (see Audit loop). |
+| `inbox.resolve` | `{item_id, action}` → `InboxItem` | Each item lists its allowed `actions`: `dismiss`, `keep` (leftover: stop reporting it), `delete` (leftover: remove the worktree/branch/ref, explicitly), `open_as_review` (leftover: commit what is there and queue it), `resume` (failed session: `session.resume`; needs-update changeset: `review.resolve_conflicts`), `start_audit` (hint: `audit.start {hint_id}`; the reply is the item, the session arrives as `session.updated`), `accept` / `reject` (proposal: `proposal.decide` without edits; its errors are returned as they are; MCP approval: `mcp.approve` with the item's fingerprint / `mcp.remove`), `continue` / `stop` (token gate: `audit.continue` / `session.stop`). |
 | `events.query` | `{project_id, session_id?, after_seq?, limit?, kinds?}` → `EventPage` | The raw log. |
 
 Event `data.type` values:
@@ -904,7 +1040,8 @@ Event `data.type` values:
     to the defaults).
 - **Card**: `id`, `title`, `state` (`backlog|ready|in_progress|review|done`),
   `created`, `updated`, `author` (`user|agent`), `sessions`, `description`,
-  `acceptance`, `file`, **`order`** (§6).
+  `acceptance`, `file`, **`order`** (§6), `follows?`, `depends_on` (omitted while
+  empty; see Dependencies under Board).
 - **Session**: `id`, `project_id`, `card_id`, `title`, `backend`, `preset`, `model`,
   `state` (`starting|running|waiting_permission|waiting_answer|idle|interrupted|taken_over|finished|failed`),
   `live`, `workspace` (`kind: checkout|worktree`, `path`, `branch`, `base_branch`,
@@ -1060,6 +1197,8 @@ order.
 | 1071 | PluginInvalid | `plugin.toml` is missing or invalid, or the name is not a valid plugin name (`plugin.activate`). |
 | 1072 | PluginChanged | `plugin.activate` with a `fingerprint` the folder no longer has; `data: {fingerprint}` is the current one. `plugin.file` whose content no longer has the reviewed hash; `data: {path, hash}` is the hash on disk. Show the request again. |
 | 1073 | PluginCallFailed | The plugin's server crashed, timed out or answered a panel call with a protocol error. |
+| 1074 | McpChanged | `mcp.approve` (or accepting the inbox item) with a `fingerprint` the definition no longer has; `data: {fingerprint}` is the current one. Show the request again. |
+| 1075 | McpFailed | The keychain failed or is not supported on this platform (`mcp.secret_*`), or the server could not be reached. |
 | 1080 | ProposalInvalid | A proposal, edited proposal content or skill fails validation (`proposal.decide`, `skill.save`, `skill.*` names); `data: {problems: [string]}`. |
 | 1081 | ProposalStale | `proposal.decide` accept: the target file changed since the proposal was made (or a `patch` edit no longer matches). Nothing was written; the proposal stays pending. Show it again or reject it. |
 

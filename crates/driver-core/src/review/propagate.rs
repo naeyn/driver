@@ -9,15 +9,18 @@
 //! ([`drain_pending`]). A conflict changes nothing: the session's changeset is flagged
 //! by the usual re-test, or, without one, an inbox notice says so.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use driver_audit::skills as dskills;
 use driver_proto::methods::ProposalCommit;
-use driver_proto::{EventData, InboxKind, Mergeability, Session, SessionState, WorkspaceKind};
+use driver_proto::{EventData, InboxKind, Mergeability, Session, SessionState, Timestamp, WorkspaceKind};
 
 use crate::app::{App, ProjectCtx};
 use crate::inbox;
 use crate::review::{blocking, flow};
 use crate::sessions::SessionEntry;
+use crate::util;
 use driver_git::BranchUpdate;
 
 /// Title of the notice when an accepted proposal was applied but not committed. One
@@ -116,17 +119,132 @@ pub fn targets(app: &App, p: &ProjectCtx) -> Vec<String> {
     v
 }
 
-/// Uncommitted paths in the checkout before a proposal is applied (`None`: commits
-/// are off, or git could not tell; then nothing is committed).
+/// The user's uncommitted paths in the checkout before a proposal is applied (`None`:
+/// commits are off, or git could not tell; then nothing is committed). Files Driver
+/// wrote itself and nobody changed since ([`drivers_own`]) are not the user's: they are
+/// committed with the next accepted proposal that writes them.
 pub fn dirty_before(p: &ProjectCtx) -> Option<Vec<String>> {
     if !p.settings().commit_accepted_proposals {
         return None;
     }
-    match p.git.dirty_paths() {
-        Ok(v) => Some(v),
+    match p.git.dirty_entries() {
+        Ok(v) => {
+            let mut applied = None;
+            Some(
+                v.into_iter()
+                    .filter(|e| !drivers_own(p, e, &mut applied))
+                    .map(|e| e.path)
+                    .collect(),
+            )
+        }
         Err(e) => {
             tracing::warn!(project = %p.id, "git status before applying a proposal: {e}");
             None
+        }
+    }
+}
+
+/// kv key: the content hash of a file an accepted proposal wrote that was not committed
+/// (and held no uncommitted work of the user's). The file stays Driver's own while it
+/// still has exactly that content.
+fn kv_owned(path: &str) -> String {
+    format!("owned:{path}")
+}
+
+fn file_hash(p: &ProjectCtx, rel: &str) -> Option<String> {
+    let bytes = std::fs::read(p.root.join(rel)).ok()?;
+    Some(format!("fnv64:{:016x}", crate::project::fnv1a(&bytes)))
+}
+
+/// Slack between writing an accepted proposal's files and recording `proposal_applied`.
+const APPLIED_SLACK_SECS: i64 = 2;
+
+/// An uncommitted file Driver wrote itself and nobody changed since, so committing it
+/// takes nothing of the user's:
+/// - a file recorded by [`record_owned`] that still has the recorded content;
+/// - a generated skill copy in `.claude/skills/<name>/` without hand edits (its marker
+///   holds the hash it was written with);
+/// - an untracked file an accepted proposal wrote before Driver recorded ownership, last
+///   modified when that proposal was applied.
+fn drivers_own(
+    p: &ProjectCtx,
+    e: &driver_git::StatusEntry,
+    applied: &mut Option<HashMap<String, Timestamp>>,
+) -> bool {
+    if let Ok(Some(hash)) = p.store.kv_get(&kv_owned(&e.path)) {
+        return file_hash(p, &e.path).as_deref() == Some(hash.as_str());
+    }
+    let copies = format!("{}/", dskills::CLAUDE_SKILLS_DIR);
+    if let Some((name, _)) = e.path.strip_prefix(&copies).and_then(|r| r.split_once('/')) {
+        let dest = p.root.join(dskills::CLAUDE_SKILLS_DIR).join(name);
+        return matches!(
+            dskills::dest_state(&dest),
+            dskills::DestState::Generated { marker_hash, current_hash } if marker_hash == current_hash
+        );
+    }
+    if !e.is_untracked() {
+        return false;
+    }
+    let applied = applied.get_or_insert_with(|| last_applied(p));
+    let Some(at) = applied.get(&e.path).and_then(|t| util::parse_ts(t)) else {
+        return false;
+    };
+    let Ok(modified) = std::fs::metadata(p.root.join(&e.path)).and_then(|m| m.modified()) else {
+        return false;
+    };
+    chrono::DateTime::<chrono::Utc>::from(modified) <= at + chrono::Duration::seconds(APPLIED_SLACK_SECS)
+}
+
+/// Each file accepted proposals wrote (their targets and the rendered `CLAUDE.md`),
+/// with the time of the last such write.
+fn last_applied(p: &ProjectCtx) -> HashMap<String, Timestamp> {
+    let kinds = ["proposal_applied".to_string(), "instructions_rendered".to_string()];
+    let mut out = HashMap::new();
+    let mut after = None;
+    loop {
+        let Ok(page) = p.store.query(None, after, Some(1000), Some(&kinds)) else {
+            break;
+        };
+        for ev in &page.events {
+            match &ev.data {
+                EventData::ProposalApplied { files, .. } => {
+                    for f in files {
+                        out.insert(f.clone(), ev.at.clone());
+                    }
+                }
+                EventData::InstructionsRendered { target, changed: true, .. } => {
+                    out.insert(target.clone(), ev.at.clone());
+                }
+                _ => {}
+            }
+        }
+        match page.events.last() {
+            Some(last) if page.more => after = Some(last.seq),
+            _ => break,
+        }
+    }
+    out
+}
+
+/// [`kv_owned`] value of a file that mixes the user's uncommitted work with Driver's:
+/// the user's until it is committed.
+const OWNED_BY_USER: &str = "user";
+
+/// After an accepted proposal was not committed: remember the files it wrote that held
+/// no uncommitted work of the user's, so the next accepted proposal commits them; the
+/// ones that did stay the user's even though Driver wrote them last.
+fn record_owned(p: &ProjectCtx, changed: &[String], user_dirty: &[String]) {
+    for path in changed {
+        if !p.root.join(path).is_file() {
+            continue;
+        }
+        let value = if user_dirty.iter().any(|d| overlaps(path, d)) {
+            Some(OWNED_BY_USER.to_string())
+        } else {
+            file_hash(p, path)
+        };
+        if let Some(v) = value {
+            let _ = p.store.kv_set(&kv_owned(path), &v);
         }
     }
 }
@@ -149,6 +267,7 @@ pub fn commit_accepted(
         Ok(b) => b,
         Err(e) => {
             let why = format!("git could not tell the branch: {}", e.to_rpc().message);
+            record_owned(p, changed, &dirty);
             return skipped(app, p, title, why);
         }
     };
@@ -161,12 +280,18 @@ pub fn commit_accepted(
     );
     let branch = match plan {
         CommitPlan::Nothing => return (None, None),
-        CommitPlan::Skip(why) => return skipped(app, p, title, why),
+        CommitPlan::Skip(why) => {
+            record_owned(p, changed, &dirty);
+            return skipped(app, p, title, why);
+        }
         CommitPlan::Commit { branch } => branch,
     };
     let message = format!("Driver: apply proposal \"{}\"", util_title(title));
     match p.git.commit_paths(changed, &message) {
         Ok(Some(c)) => {
+            for path in changed {
+                let _ = p.store.kv_delete(&kv_owned(path));
+            }
             let commit = ProposalCommit {
                 commit: c.commit.to_string(),
                 branch: c.branch,
@@ -187,7 +312,10 @@ pub fn commit_accepted(
         }
         // Ignored files only, or nothing differs from HEAD.
         Ok(None) => (None, None),
-        Err(e) => skipped(app, p, title, format!("the commit failed: {}", e.to_rpc().message)),
+        Err(e) => {
+            record_owned(p, changed, &dirty);
+            skipped(app, p, title, format!("the commit failed: {}", e.to_rpc().message))
+        }
     }
 }
 

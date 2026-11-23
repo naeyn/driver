@@ -62,6 +62,7 @@ fn rank(item: &InboxItem) -> u8 {
         InboxKind::Question(_) => 1,
         InboxKind::TokenGate(_) => 2,
         InboxKind::PluginActivation(_) => 3,
+        InboxKind::McpApproval(_) => 3,
         InboxKind::FailedSession(_) => 4,
         InboxKind::InitOutcome { .. } => 5,
         InboxKind::Proposal(_) => 6,
@@ -88,6 +89,7 @@ fn group_label(item: &InboxItem) -> &'static str {
         InboxKind::Notice(_) => "NOTICES",
         InboxKind::Leftover(_) => "LEFT OVER AFTER A CRASH",
         InboxKind::PluginActivation(_) => "PLUGINS WAITING FOR ACTIVATION",
+        InboxKind::McpApproval(_) => "MCP SERVERS WAITING FOR APPROVAL",
         InboxKind::Hint(_) => "AUDIT HINTS",
         InboxKind::Proposal(_) => "PROPOSALS",
         InboxKind::TokenGate(_) => "PAUSED AT THE TOKEN LIMIT",
@@ -243,7 +245,9 @@ impl InboxView {
             InboxKind::FailedSession(f) => cx.emit(Nav::Go(Route::Session(f.session_id))),
             InboxKind::Leftover(_) if item.actions.contains(&InboxAction::OpenAsReview) => self.resolve(InboxAction::OpenAsReview, cx),
             InboxKind::Leftover(_) => {}
-            InboxKind::PluginActivation(_) | InboxKind::Hint(_) | InboxKind::Proposal(_) | InboxKind::TokenGate(_) => self.focus_detail(window, cx),
+            InboxKind::PluginActivation(_) | InboxKind::McpApproval(_) | InboxKind::Hint(_) | InboxKind::Proposal(_) | InboxKind::TokenGate(_) => {
+                self.focus_detail(window, cx)
+            }
             InboxKind::InitOutcome { .. } => cx.emit(Nav::Go(Route::Import)),
             InboxKind::Notice(n) => {
                 if let Some(cs) = n.changeset_id {
@@ -293,6 +297,7 @@ impl InboxView {
                     format!("Activate plugin {}?", r.name),
                     if r.changes.is_empty() { format!("new · runs {}", r.manifest.server.command) } else { format!("changed since approval · {}", plural(r.changes.len(), "change", "changes")) },
                 ),
+                InboxKind::McpApproval(r) => (Icon::new(X::Plug), warn_text(cx), format!("Connect MCP server {}?", r.name), format!("asked by an agent · {}", r.transport.summary())),
                 InboxKind::Hint(h) => (Icon::new(X::Lightbulb), theme.blue, h.title.clone(), h.summary.lines().next().unwrap_or_default().to_string()),
                 InboxKind::Proposal(p) => (Icon::new(X::FilePen), theme.primary, p.title.clone(), proposal_subtitle(p)),
                 InboxKind::TokenGate(g) => (Icon::new(X::Gauge), warn_text(cx), format!("{} paused", g.session_title), token_gate_line(g.status.as_ref())),
@@ -726,6 +731,133 @@ impl InboxView {
         }
     }
 
+    /// Accepts the MCP server request as shown: the core approves exactly the item's fingerprint
+    /// (a definition that changed since fails with `McpChanged`; the store then refetches).
+    fn approve_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item @ InboxItem { kind: InboxKind::McpApproval(_), .. }) = self.current(cx) else { return };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let fut = self.store.read(cx).core().resolve_inbox(item.id.clone(), InboxAction::Accept);
+        let store = self.store.clone();
+        store::call_or(
+            &self.store,
+            cx,
+            "Approving the MCP server",
+            fut,
+            |this: &mut Self, _, cx| {
+                this.busy = false;
+                cx.notify();
+            },
+            move |this: &mut Self, _, cx| {
+                this.busy = false;
+                store.update(cx, |s, cx| s.refresh_mcp(cx));
+                cx.notify();
+            },
+        );
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn reject_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.current(cx).map(|i| i.kind), Some(InboxKind::McpApproval(_))) {
+            self.resolve(InboxAction::Reject, cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn render_mcp_approval(&self, item: &InboxItem, r: &McpServerRequest, window: &Window, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let warn = warn_text(cx);
+        let scope = match r.scope {
+            McpScope::Global => "every project",
+            McpScope::Project => "this project",
+        };
+        let meta = div().text_sm().text_color(muted).child(format!("asked by an agent for {scope} · {}", item.created)).into_any_element();
+        let (what, facts) = match &r.transport {
+            McpTransport::Stdio { command, args, env, cwd } => {
+                let line = std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
+                let mut facts = vec![("Runs", line.clone()), ("Working dir", cwd.clone().unwrap_or_else(|| "(project root)".into()))];
+                for (k, v) in env {
+                    facts.push(("Env", format!("{k}={v}")));
+                }
+                (format!("Approving starts \"{line}\" as you, outside any sandbox, whenever an agent calls one of its tools, and offers its tools to every agent in {scope}."), facts)
+            }
+            McpTransport::Http { url, headers } => {
+                let mut facts = vec![("URL", url.clone())];
+                for (k, v) in headers {
+                    facts.push(("Header", format!("{k}: {v}")));
+                }
+                (format!("Approving lets agents in {scope} call this server's tools over HTTP; every request carries the headers below."), facts)
+            }
+        };
+        let mut fact_box = detail_box(cx).child(fact("Name", r.name.clone(), cx)).child(fact("Description", if r.description.is_empty() { "(none)".to_string() } else { r.description.clone() }, cx));
+        for (label, value) in facts {
+            fact_box = fact_box.child(fact(label, value, cx));
+        }
+        fact_box = fact_box.child(fact("Fingerprint", r.fingerprint.clone(), cx));
+        let mut secrets = v_flex().gap_1();
+        for s in &r.secrets {
+            secrets = secrets.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().font_family(theme.mono_font_family.clone()).child(s.name.clone()))
+                    .child(if s.set { pill("set", theme.success, cx) } else { pill("not set", warn, cx) }),
+            );
+        }
+        let focused = self.detail_focus.is_focused(window);
+        v_flex()
+            .key_context("Activation")
+            .track_focus(&self.detail_focus)
+            .on_action(cx.listener(|this, _: &AcceptItem, w, cx| this.approve_mcp(w, cx)))
+            .on_action(cx.listener(|this, _: &RejectItem, w, cx| this.reject_mcp(w, cx)))
+            .on_action(cx.listener(|this, _: &Back, w, cx| this.back_to_list(w, cx)))
+            .gap_4()
+            .child(focus_bar(focused, cx))
+            .child(self.detail_header(Icon::new(X::Plug), warn, format!("Connect MCP server {}?", r.name), meta, cx))
+            .child(div().text_sm().whitespace_normal().child(what))
+            .child(v_flex().gap_1p5().child(section_label("DEFINITION", cx)).child(fact_box))
+            .when(!r.secrets.is_empty(), |d| {
+                d.child(
+                    detail_section("SECRETS", Some("values never reach the agent; set them in Connections".into()), cx).child(detail_box(cx).child(secrets)),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("mcp-approve")
+                            .small()
+                            .primary()
+                            .icon(IconName::Check)
+                            .label("Approve and connect")
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.approve_mcp(w, cx))),
+                    )
+                    .child(
+                        Button::new("mcp-reject")
+                            .small()
+                            .outline()
+                            .label("Reject")
+                            .tooltip("Remove the request. The agent can ask again.")
+                            .on_click(cx.listener(|this, _, w, cx| this.reject_mcp(w, cx))),
+                    )
+                    .child(
+                        Button::new("mcp-open")
+                            .small()
+                            .ghost()
+                            .icon(Icon::new(X::Plug))
+                            .label("Connections")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Connections)))),
+                    )
+                    .child(div().flex_1())
+                    .child(key_hint("ctrl-enter", "approve", cx))
+                    .child(key_hint("alt-r", "reject", cx)),
+            )
+    }
+
     fn run_audit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(InboxItem { kind: InboxKind::Hint(h), .. }) = self.current(cx) else { return };
         if self.busy {
@@ -1056,6 +1188,7 @@ impl Render for InboxView {
                 InboxKind::FailedSession(f) => self.render_failed(&item, f, cx),
                 InboxKind::Notice(n) => self.render_notice(&item, n, cx),
                 InboxKind::PluginActivation(r) => self.render_activation(&item, r, window, cx),
+                InboxKind::McpApproval(r) => self.render_mcp_approval(&item, r, window, cx),
                 InboxKind::Hint(h) => self.render_hint(&item, h, window, cx),
                 InboxKind::Proposal(p) => self.render_proposal(&item, p, window, cx),
                 InboxKind::TokenGate(g) => self.render_token_gate(&item, g, window, cx),

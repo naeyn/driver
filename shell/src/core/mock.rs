@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::fixtures;
 use super::types::*;
-use super::{fixtures_audit, fixtures_plugins};
+use super::{fixtures_audit, fixtures_mcp, fixtures_plugins};
 use super::{ChangesetDiff, CoreClient, CoreError, CoreResult, PluginFiles};
 
 /// Quick chats of the mock project, as `quick.list` returns them.
@@ -117,6 +117,10 @@ struct State {
     skill_files: HashMap<String, Vec<audit::ProposalFile>>,
     /// Steps of audit/import sessions paused at their token limit, played on Continue.
     paused: HashMap<SessionId, Vec<Step>>,
+    /// External MCP servers of the project.
+    mcp: Vec<McpServerInfo>,
+    /// Names of the secrets in the (fake) keychain. Values are never kept.
+    mcp_secrets: std::collections::BTreeSet<String>,
 }
 
 /// One step of scripted agent activity.
@@ -429,6 +433,7 @@ impl Inner {
                 session_id: None,
                 created_by_session: Some(session.to_string()),
                 follows: None,
+                depends_on: draft.depends_on.unwrap_or_default(),
             };
             st.cards.push(card.clone());
             card
@@ -455,6 +460,7 @@ impl Inner {
                 session_id: focus.then(|| session.to_string()),
                 created_by_session: Some(session.to_string()),
                 follows: None,
+                depends_on: draft.depends_on.unwrap_or_default(),
             };
             st.cards.push(card.clone());
             card
@@ -510,6 +516,60 @@ impl Inner {
             self.emit(CoreEvent::PluginUpserted(Box::new(p.clone())));
         }
         updated
+    }
+
+    fn update_mcp(&self, name: &str, f: impl FnOnce(&mut McpServerInfo)) -> Option<McpServerInfo> {
+        let updated = {
+            let mut st = self.state.lock();
+            st.mcp.iter_mut().find(|s| s.name == name).map(|s| {
+                f(s);
+                s.clone()
+            })
+        };
+        if let Some(s) = &updated {
+            self.emit(CoreEvent::McpUpserted(Box::new(s.clone())));
+        }
+        updated
+    }
+
+    /// Connects a server like the core does: `connecting`, then connected with its tools, or an
+    /// error naming the first missing secret.
+    fn connect_mcp(self: &Arc<Self>, name: &str) -> Option<McpServerInfo> {
+        let starting = self.update_mcp(name, |s| {
+            s.state = McpState::Connecting;
+            s.error = None;
+            s.pid = None;
+        });
+        let inner = self.clone();
+        let name = name.to_string();
+        let live = inner.options.live;
+        let finish = move || {
+            if live {
+                thread::sleep(Duration::from_millis(900));
+            }
+            let set = inner.state.lock().mcp_secrets.clone();
+            inner.update_mcp(&name, |s| {
+                s.secrets = fixtures_mcp::secrets(&s.transport, &set);
+                if let Some(missing) = s.secrets.iter().find(|x| !x.set) {
+                    s.state = McpState::Error;
+                    s.error = Some(format!("secret {} is not set (set it in Connections)", missing.name));
+                    return;
+                }
+                if s.tools.is_empty() {
+                    s.tools = fixtures_mcp::tools_for(&s.name);
+                }
+                s.tools_cached = false;
+                s.est_tokens = s.tools.iter().map(|t| t.est_tokens).sum();
+                s.state = McpState::Connected;
+                s.pid = matches!(s.transport, McpTransport::Stdio { .. }).then_some(52_100);
+            });
+        };
+        if live {
+            thread::spawn(finish);
+        } else {
+            finish();
+        }
+        starting
     }
 
     /// Files the activation request of a pending plugin in the inbox.
@@ -890,7 +950,7 @@ impl Inner {
     fn reverse_steps(&self, prompt: &str) -> Vec<Step> {
         let short: String = prompt.lines().next().unwrap_or("").chars().take(60).collect();
         let short = if short.trim().is_empty() { "New work".to_string() } else { short.trim().to_string() };
-        let card = |title: String, column: Column, description: &str| CardDraft { title, description_md: description.into(), acceptance_md: String::new(), column: Some(column) };
+        let card = |title: String, column: Column, description: &str| CardDraft { title, description_md: description.into(), acceptance_md: String::new(), column: Some(column), depends_on: None };
         let mut steps = vec![
             Step::Wait(400),
             Step::Event(TranscriptEvent::UserMessage { id: "u1".into(), text: prompt.to_string() }),
@@ -1130,6 +1190,8 @@ impl CoreClient for MockCore {
             let (pid, root) = st.project.as_ref().map(|p| (p.id.clone(), p.root.display().to_string())).unwrap_or_default();
             st.plugins = fixtures_plugins::plugins(&pid, &root);
             st.library = fixtures_plugins::library();
+            st.mcp = fixtures_mcp::servers(&pid, &root);
+            st.mcp_secrets = fixtures_mcp::secrets_set();
             st.skills = fixtures_audit::skills();
             st.checks = fixtures_audit::checks();
             st.guidelines = fixtures_audit::guidelines();
@@ -1142,6 +1204,11 @@ impl CoreClient for MockCore {
             for p in st.plugins.iter().filter(|p| p.state == PluginState::Pending) {
                 if let Some(req) = fixtures_plugins::activation_request(p) {
                     extra.push(InboxItem { id: format!("in-plugin-{}", p.name), created: "10 min ago".into(), kind: InboxKind::PluginActivation(Box::new(req)), actions: vec![InboxAction::Dismiss] });
+                }
+            }
+            for s in &st.mcp {
+                if let Some(req) = fixtures_mcp::request(s) {
+                    extra.push(InboxItem { id: format!("in-mcp-{}", s.name), created: "5 min ago".into(), kind: InboxKind::McpApproval(Box::new(req)), actions: vec![InboxAction::Accept, InboxAction::Reject] });
                 }
             }
             for h in fixtures_audit::hints() {
@@ -1202,6 +1269,10 @@ impl CoreClient for MockCore {
     }
 
     fn create_card(&self, draft: CardDraft) -> CoreResult<CardId> {
+        let deps = draft.depends_on.unwrap_or_default();
+        if let Err(e) = crate::model::board::check_depends_on(&self.inner.state.lock().cards, None, &deps) {
+            return ready(Err(anyhow::anyhow!(e)));
+        }
         let id = self.inner.next_id("c");
         let column = draft.column.unwrap_or(Column::Backlog);
         let card = {
@@ -1218,6 +1289,7 @@ impl CoreClient for MockCore {
                 session_id: None,
                 created_by_session: None,
                 follows: None,
+                depends_on: deps,
             };
             st.cards.push(card.clone());
             card
@@ -1230,10 +1302,18 @@ impl CoreClient for MockCore {
         if draft.title.trim().is_empty() {
             return ready(Err(anyhow::anyhow!("a card needs a title")));
         }
+        if let Some(deps) = &draft.depends_on {
+            if let Err(e) = crate::model::board::check_depends_on(&self.inner.state.lock().cards, Some(&id), deps) {
+                return ready(Err(anyhow::anyhow!(e)));
+            }
+        }
         self.inner.update_card(&id, |c| {
             c.title = draft.title;
             c.description_md = draft.description_md;
             c.acceptance_md = draft.acceptance_md;
+            if let Some(deps) = draft.depends_on {
+                c.depends_on = deps;
+            }
         });
         if let Some(column) = draft.column {
             return self.move_card(id, column, usize::MAX);
@@ -1306,7 +1386,12 @@ impl CoreClient for MockCore {
         if !removed {
             return ready(Err(anyhow::anyhow!("unknown card {id}")));
         }
-        self.inner.emit(CoreEvent::CardRemoved(id));
+        self.inner.emit(CoreEvent::CardRemoved(id.clone()));
+        // Like the core: the deleted card leaves every `depends_on` naming it.
+        let dependents: Vec<CardId> = self.inner.state.lock().cards.iter().filter(|c| c.depends_on.contains(&id)).map(|c| c.id.clone()).collect();
+        for d in dependents {
+            self.inner.update_card(&d, |c| c.depends_on.retain(|x| x != &id));
+        }
         ready(Ok(()))
     }
 
@@ -2049,6 +2134,9 @@ impl CoreClient for MockCore {
             (InboxKind::TokenGate(g), InboxAction::Stop) => return self.stop_session(g.session_id.clone()),
             // Dismissing a question skips it: the agent is told the user declined to answer.
             (InboxKind::Question(q), InboxAction::Dismiss) => return self.answer_question(q.id.0.clone(), Vec::new(), true, None),
+            // Accept approves exactly the definition the item shows; reject removes the request.
+            (InboxKind::McpApproval(r), InboxAction::Accept) => return self.mcp_approve(r.name.clone(), Some(r.fingerprint.clone())).map(|r| r.map(|_| ())).boxed(),
+            (InboxKind::McpApproval(r), InboxAction::Reject) => return self.mcp_remove(r.name.clone(), Some(McpScope::Project)),
             _ => {}
         }
         inner.remove_inbox(&item);
@@ -2095,6 +2183,173 @@ impl CoreClient for MockCore {
 
     // -----------------------------------------------------------------------------------------
     // Plugins
+
+    // -----------------------------------------------------------------------------------------
+    // External MCP servers
+
+    fn mcp_servers(&self) -> CoreResult<Vec<McpServerInfo>> {
+        ready(Ok(self.inner.state.lock().mcp.clone()))
+    }
+
+    fn mcp_save(&self, scope: McpScope, server: McpServerConfig) -> CoreResult<McpServerInfo> {
+        let inner = &self.inner;
+        let name = server.name.trim().to_string();
+        if !super::valid_mcp_name(&name) {
+            return ready(Err(CoreError { code: -32602, message: format!("invalid server name {name:?}: lowercase letters, digits, - and _"), refusal: None }.into()));
+        }
+        let misplaced = match &server.transport {
+            McpTransport::Stdio { command, args, cwd, .. } => command.contains("${secret:") || args.iter().any(|a| a.contains("${secret:")) || cwd.as_deref().is_some_and(|c| c.contains("${secret:")),
+            McpTransport::Http { url, .. } => url.contains("${secret:"),
+        };
+        if misplaced {
+            return ready(Err(CoreError { code: -32602, message: "${secret:NAME} is only allowed in env and header values".into(), refusal: None }.into()));
+        }
+        let (pid, set) = {
+            let st = inner.state.lock();
+            (st.project.as_ref().map(|p| p.id.clone()).unwrap_or_default(), st.mcp_secrets.clone())
+        };
+        let info = McpServerInfo {
+            project_id: driver_proto::ProjectId::new(pid),
+            name: name.clone(),
+            scope,
+            description: server.description,
+            secrets: fixtures_mcp::secrets(&server.transport, &set),
+            fingerprint: fixtures_mcp::fingerprint(&name, &server.transport),
+            transport: server.transport,
+            enabled: server.enabled,
+            state: if server.enabled { McpState::Idle } else { McpState::Disabled },
+            error: None,
+            tools: Vec::new(),
+            tools_cached: false,
+            est_tokens: 0,
+            calls: 0,
+            result_tokens: 0,
+            requested_by: None,
+            pid: None,
+            stderr_tail: None,
+            log: None,
+            updated: "just now".into(),
+        };
+        {
+            let mut st = inner.state.lock();
+            match st.mcp.iter_mut().find(|s| s.name == name) {
+                Some(slot) => *slot = info.clone(),
+                None => st.mcp.push(info.clone()),
+            }
+        }
+        inner.emit(CoreEvent::McpUpserted(Box::new(info.clone())));
+        inner.remove_inbox(&format!("in-mcp-{name}"));
+        let info = if info.enabled { inner.connect_mcp(&name).unwrap_or(info) } else { info };
+        ready(Ok(info))
+    }
+
+    fn mcp_remove(&self, name: String, _scope: Option<McpScope>) -> CoreResult<()> {
+        let removed = {
+            let mut st = self.inner.state.lock();
+            let before = st.mcp.len();
+            st.mcp.retain(|s| s.name != name);
+            before != st.mcp.len()
+        };
+        if !removed {
+            return ready(Err(CoreError { code: 1004, message: format!("no MCP server {name}"), refusal: None }.into()));
+        }
+        self.inner.remove_inbox(&format!("in-mcp-{name}"));
+        self.inner.emit(CoreEvent::McpRemoved(name));
+        ready(Ok(()))
+    }
+
+    fn mcp_set_enabled(&self, name: String, enabled: bool) -> CoreResult<McpServerInfo> {
+        let updated = self.inner.update_mcp(&name, |s| {
+            s.enabled = enabled;
+            if s.state == McpState::Pending {
+                return;
+            }
+            s.pid = None;
+            s.error = None;
+            if enabled {
+                s.state = McpState::Idle;
+                s.tools_cached = !s.tools.is_empty();
+            } else {
+                s.state = McpState::Disabled;
+            }
+        });
+        ready(updated.ok_or_else(|| CoreError { code: 1004, message: format!("no MCP server {name}"), refusal: None }.into()))
+    }
+
+    fn mcp_approve(&self, name: String, fingerprint: Option<String>) -> CoreResult<McpServerInfo> {
+        let inner = &self.inner;
+        let Some(s) = inner.state.lock().mcp.iter().find(|s| s.name == name).cloned() else {
+            return ready(Err(CoreError { code: 1004, message: format!("no MCP server {name}"), refusal: None }.into()));
+        };
+        if fingerprint.as_ref().is_some_and(|f| *f != s.fingerprint) {
+            return ready(Err(CoreError { code: super::MCP_CHANGED, message: format!("{name} changed since it was shown; review it again"), refusal: None }.into()));
+        }
+        inner.remove_inbox(&format!("in-mcp-{name}"));
+        inner.update_mcp(&name, |s| {
+            s.requested_by = None;
+            s.state = if s.enabled { McpState::Idle } else { McpState::Disabled };
+        });
+        let info = if s.enabled { inner.connect_mcp(&name) } else { inner.state.lock().mcp.iter().find(|s| s.name == name).cloned() };
+        ready(info.ok_or_else(|| anyhow::anyhow!("no MCP server {name}")))
+    }
+
+    fn mcp_reconnect(&self, name: String) -> CoreResult<McpServerInfo> {
+        let inner = &self.inner;
+        let Some(s) = inner.state.lock().mcp.iter().find(|s| s.name == name).cloned() else {
+            return ready(Err(CoreError { code: 1004, message: format!("no MCP server {name}"), refusal: None }.into()));
+        };
+        if matches!(s.state, McpState::Pending | McpState::Disabled) {
+            return ready(Err(CoreError { code: 1020, message: format!("{name} is {}", s.state.as_str()), refusal: None }.into()));
+        }
+        ready(inner.connect_mcp(&name).ok_or_else(|| anyhow::anyhow!("no MCP server {name}")))
+    }
+
+    fn mcp_secret_set(&self, name: String, value: String) -> CoreResult<McpSecret> {
+        // The mock keychain keeps the name only; the value is dropped here.
+        drop(value);
+        if !super::valid_secret_name(&name) {
+            return ready(Err(CoreError { code: -32602, message: format!("invalid secret name {name:?}"), refusal: None }.into()));
+        }
+        let inner = &self.inner;
+        let (set, users) = {
+            let mut st = inner.state.lock();
+            st.mcp_secrets.insert(name.clone());
+            let users: Vec<(String, bool)> = st
+                .mcp
+                .iter()
+                .filter(|s| s.secrets.iter().any(|x| x.name == name))
+                .map(|s| (s.name.clone(), matches!(s.state, McpState::Error | McpState::Connected | McpState::Connecting)))
+                .collect();
+            (st.mcp_secrets.clone(), users)
+        };
+        // Like the core: connections that use it are dropped; failed or live ones connect again.
+        for (server, again) in users {
+            inner.update_mcp(&server, |s| s.secrets = fixtures_mcp::secrets(&s.transport, &set));
+            if again {
+                inner.connect_mcp(&server);
+            }
+        }
+        ready(Ok(McpSecret { name, set: true }))
+    }
+
+    fn mcp_secret_delete(&self, name: String) -> CoreResult<McpSecret> {
+        let inner = &self.inner;
+        let (set, users) = {
+            let mut st = inner.state.lock();
+            st.mcp_secrets.remove(&name);
+            let users: Vec<String> = st.mcp.iter().filter(|s| s.secrets.iter().any(|x| x.name == name)).map(|s| s.name.clone()).collect();
+            (st.mcp_secrets.clone(), users)
+        };
+        for server in users {
+            inner.update_mcp(&server, |s| s.secrets = fixtures_mcp::secrets(&s.transport, &set));
+        }
+        ready(Ok(McpSecret { name, set: false }))
+    }
+
+    fn mcp_secret_status(&self, names: Vec<String>) -> CoreResult<Vec<McpSecret>> {
+        let st = self.inner.state.lock();
+        ready(Ok(names.into_iter().map(|name| McpSecret { set: st.mcp_secrets.contains(&name), name }).collect()))
+    }
 
     fn plugins(&self) -> CoreResult<Vec<PluginInfo>> {
         ready(Ok(self.inner.state.lock().plugins.clone()))
@@ -2548,6 +2803,15 @@ impl CoreClient for MockCore {
         ready(Ok(self.inner.state.lock().skills.clone()))
     }
 
+    fn usage_summary(&self, session: Option<SessionId>) -> CoreResult<UsageSummary> {
+        if let Some(s) = &session {
+            if !self.inner.state.lock().sessions.iter().any(|x| &x.id == s) {
+                return ready(Err(anyhow::anyhow!("session {s} not found")));
+            }
+        }
+        ready(Ok(fixtures::usage_summary(session.as_deref())))
+    }
+
     fn skill_get(&self, name: String, _scope: Option<audit::SkillScope>) -> CoreResult<Vec<audit::ProposalFile>> {
         if !self.inner.state.lock().skills.iter().any(|s| s.name == name) {
             return ready(Err(anyhow::anyhow!("unknown skill {name}")));
@@ -2819,6 +3083,7 @@ impl CoreClient for MockCore {
                     audit::SuggestedCardState::Ready => Column::Ready,
                     audit::SuggestedCardState::Backlog => Column::Backlog,
                 })),
+                depends_on: None,
             };
             ids.push(inner.init_card(&session, draft));
         }
@@ -2836,6 +3101,7 @@ impl CoreClient for MockCore {
                 description_md: description,
                 acceptance_md: format!("- `.driver/plugins/{}/plugin.toml` validates\n- The plugin activates and its tools answer", s.name),
                 column: Some(Column::Backlog),
+                depends_on: None,
             };
             ids.push(inner.init_card(&session, draft));
         }

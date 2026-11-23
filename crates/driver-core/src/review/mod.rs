@@ -553,14 +553,8 @@ impl Git {
 
     /// Paths with uncommitted changes in the user's checkout (staged, unstaged,
     /// untracked; ignored files excluded).
-    pub fn dirty_paths(&self) -> CoreResult<Vec<String>> {
-        Ok(self
-            .repo
-            .status()
-            .map_err(map_git_error)?
-            .into_iter()
-            .map(|e| e.path)
-            .collect())
+    pub fn dirty_entries(&self) -> CoreResult<Vec<dg::StatusEntry>> {
+        self.repo.status().map_err(map_git_error)
     }
 
     /// Commit exactly `paths` of the checkout on its current branch, as the user.

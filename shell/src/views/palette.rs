@@ -80,6 +80,7 @@ pub enum IconKind {
     Manual,
     Import,
     Panel,
+    Usage,
     Power,
     Chat,
 }
@@ -112,6 +113,7 @@ impl IconKind {
             IconKind::Check => Icon::new(X::ListChecks),
             IconKind::Manual => Icon::new(X::FileText),
             IconKind::Import => Icon::new(X::Import),
+            IconKind::Usage => Icon::new(X::Gauge),
             IconKind::Panel => Icon::new(X::AppWindow),
             IconKind::Chat => Icon::new(X::MessageSquare),
         }
@@ -167,9 +169,11 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
                 e("Settings", Some("ctrl-,"), IconKind::Settings, Cmd::Go(Route::Settings)),
                 e("Working agreement", None, IconKind::Agreement, Cmd::Go(Route::Agreement)),
                 e("Plugins", Some("ctrl-5"), IconKind::Plugin, Cmd::Go(Route::Plugins)),
+                e("Connections (MCP servers)", None, IconKind::Plugin, Cmd::Go(Route::Connections)),
                 e("Skills", Some("ctrl-6"), IconKind::Skill, Cmd::Go(Route::Skills)),
                 e("Guidelines", None, IconKind::Guideline, Cmd::Go(Route::Guidelines)),
                 e("Checks", None, IconKind::Check, Cmd::Go(Route::Checks)),
+                e("Usage (where context tokens went)", None, IconKind::Usage, Cmd::Go(Route::Usage)),
                 e("Manual guide (manual.md)", None, IconKind::Manual, Cmd::Go(Route::Manual)),
             ],
         ));
@@ -256,6 +260,7 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
                 InboxKind::Leftover(l) => (format!("Leftover workspace {}", shorten_path(&l.path)), IconKind::Leftover),
                 InboxKind::Notice(n) => (n.title.clone(), IconKind::Notice),
                 InboxKind::PluginActivation(r) => (format!("Activate plugin {}?", r.name), IconKind::Plugin),
+                InboxKind::McpApproval(r) => (format!("Connect MCP server {}?", r.name), IconKind::Plugin),
                 InboxKind::Hint(h) => (format!("Audit hint: {}", h.title), IconKind::Hint),
                 InboxKind::Proposal(p) => (format!("Proposal: {}", p.title), IconKind::Proposal),
                 InboxKind::TokenGate(g) => (format!("Paused at token limit: {}", g.session_title), IconKind::Notice),

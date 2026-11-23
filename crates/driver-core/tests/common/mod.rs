@@ -40,6 +40,8 @@ pub fn isolate() {
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::set_var("GIT_CONFIG_GLOBAL", &empty);
         std::env::set_var("GIT_CEILING_DIRECTORIES", ceiling);
+        // MCP secrets in memory, never the real keychain.
+        std::env::set_var("DRIVER_SECRET_STORE", "memory");
         for v in [
             "DRIVER_SOCKET",
             "DRIVER_DATA_DIR",

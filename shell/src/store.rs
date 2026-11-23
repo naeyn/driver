@@ -61,6 +61,9 @@ pub struct Store {
     pub plugins: Vec<PluginInfo>,
     /// The personal plugin library, refetched with the plugins.
     pub library: Vec<LibraryPlugin>,
+    /// External MCP servers the open project sees (`mcp.list`, then `mcp.updated` /
+    /// `mcp.removed`). No secret values, only names and whether each is set.
+    pub mcp: Vec<McpServerInfo>,
     /// Import results waiting for the user's confirmation, by import session.
     pub init_outcomes: std::collections::HashMap<SessionId, audit::InitOutcome>,
     /// Bumped on every `InstructionsChanged`; views that cache skills, checks or guidelines
@@ -132,6 +135,7 @@ impl Store {
             connection,
             plugins: Vec::new(),
             library: Vec::new(),
+            mcp: Vec::new(),
             init_outcomes: Default::default(),
             instructions_rev: 0,
             init_status: Default::default(),
@@ -231,6 +235,7 @@ impl Store {
         self.quick = snap.quick;
         if changed {
             self.plugins.clear();
+            self.mcp.clear();
             self.init_outcomes.clear();
             self.btw.clear();
             self.btw_early.clear();
@@ -238,7 +243,30 @@ impl Store {
             cx.emit(StoreEvent::ProjectOpened);
         }
         self.refresh_plugins(cx);
+        self.refresh_mcp(cx);
         self.refresh_init(cx);
+    }
+
+    /// Refetches the project's external MCP servers.
+    pub fn refresh_mcp(&self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        let servers = self.core.mcp_servers();
+        cx.spawn(async move |this, cx| {
+            let servers = servers.await;
+            this.update(cx, |s, cx| {
+                match servers {
+                    Ok(list) => s.mcp = list,
+                    // A core without connections: none, no error.
+                    Err(e) if is_unsupported(&e) => {}
+                    Err(e) => s.report("Loading MCP servers", &e, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Refetches the init state, and the waiting outcome when there is one (an import that
@@ -348,6 +376,7 @@ impl Store {
             }
             CoreEvent::Resynced => {
                 self.refresh_plugins(cx);
+                self.refresh_mcp(cx);
                 self.refresh_init(cx);
                 cx.emit(StoreEvent::Resynced);
                 return false;
@@ -364,6 +393,8 @@ impl Store {
                 self.plugins.retain(|p| p.name != name);
                 self.refresh_library(cx);
             }
+            CoreEvent::McpUpserted(s) => upsert(&mut self.mcp, *s, |a, b| a.name == b.name),
+            CoreEvent::McpRemoved(name) => self.mcp.retain(|s| s.name != name),
             CoreEvent::PanelReload { plugin } => {
                 cx.emit(StoreEvent::PanelReload { plugin });
                 return false;
@@ -742,6 +773,9 @@ pub struct PendingMerge {
 
 /// After a merge went through: the cards marked "done with this merge" move to done.
 pub fn finish_merge<V: 'static>(store: &Entity<Store>, m: &PendingMerge, cx: &mut Context<V>) {
+    if let Some(text) = crate::model::board::unblocked_notice(&store.read(cx).cards, &m.done_cards) {
+        store.update(cx, |s, cx| s.notice(NoticeLevel::Info, text, cx));
+    }
     for id in &m.done_cards {
         let fut = store.read(cx).core().move_card(id.clone(), Column::Done, 0);
         call(store, cx, "Moving a card to done", fut, |_, _, _| {});

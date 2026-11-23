@@ -343,6 +343,38 @@ pub async fn resolve(app: &Arc<App>, params: InboxResolveParams) -> CoreResult<I
                 "rejected"
             }
         }
+        (InboxKind::McpApproval, a @ (InboxAction::Accept | InboxAction::Reject)) => {
+            let r = item
+                .mcp
+                .clone()
+                .ok_or_else(|| CoreError::invalid_state("no MCP server"))?;
+            if a == InboxAction::Accept {
+                // The definition the user saw (fingerprint), not a later one.
+                crate::connections::approve(
+                    app,
+                    driver_proto::McpApproveParams {
+                        project_id: p.id.clone(),
+                        name: r.name,
+                        fingerprint: Some(r.fingerprint),
+                    },
+                )?;
+                "approved"
+            } else {
+                let removed = crate::connections::remove(
+                    app,
+                    driver_proto::McpRef {
+                        project_id: p.id.clone(),
+                        name: r.name,
+                        scope: Some(driver_proto::McpScope::Project),
+                    },
+                );
+                match removed {
+                    Ok(_) => "rejected",
+                    Err(e) if e.code() == Some(driver_proto::ErrorCode::NotFound) => "rejected",
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         (InboxKind::TokenGate, InboxAction::Continue) => {
             let sid = item
                 .session_id

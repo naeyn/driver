@@ -1143,6 +1143,14 @@ impl SessionView {
                     ),
             )
             .child(
+                Button::new("session-usage")
+                    .small()
+                    .ghost()
+                    .icon(X::Gauge)
+                    .tooltip("Where this session's context went")
+                    .on_click(cx.listener(|this, _, window, cx| super::usage::UsageView::open(this.store.clone(), this.session_id.clone(), window, cx))),
+            )
+            .child(
                 Button::new("session-terminal")
                     .small()
                     .ghost()

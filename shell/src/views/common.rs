@@ -27,12 +27,16 @@ pub enum Route {
     Settings,
     Agreement,
     Plugins,
+    /// External MCP servers (Connections).
+    Connections,
     Skills,
     Guidelines,
     Checks,
     Manual,
     /// "Import from Claude Code history": preview, run, results.
     Import,
+    /// Where the agents' context tokens went (`usage.summary`).
+    Usage,
 }
 
 #[derive(Clone, Debug)]

@@ -70,6 +70,8 @@ pub struct ProjectCtx {
     pub tools: crate::gateway::ToolRegistry,
     /// The project's plugins and their servers.
     pub plugins: crate::plugins::Host,
+    /// The project's external MCP servers (connections).
+    pub mcp: crate::connections::Host,
 }
 
 impl ProjectCtx {
@@ -192,6 +194,7 @@ impl App {
         futures::future::join_all(all.iter().map(|s| crate::sessions::detach(self, s))).await;
         for p in self.open_projects() {
             p.plugins.stop_all(&p);
+            p.mcp.stop_all(&p);
         }
         self.stopped_tx.send_replace(true);
     }
@@ -299,6 +302,7 @@ impl App {
             op_lock: tokio::sync::Mutex::new(()),
             tools: crate::gateway::ToolRegistry::new(),
             plugins: crate::plugins::Host::new(),
+            mcp: crate::connections::Host::new(),
         });
         crate::gateway::builtins::register(&ctx.tools);
         self.registry.upsert(&id, &root, true)?;
@@ -317,6 +321,7 @@ impl App {
         }
         crate::cleanup::prune(self, &ctx).await;
         crate::plugins::open(self, &ctx).await;
+        crate::connections::open(self, &ctx);
         {
             // Hints and model-free proposals the log already supports (spec "Audit").
             let (app, p) = (self.clone(), ctx.clone());
@@ -335,6 +340,7 @@ impl App {
     pub async fn close_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<()> {
         let p = self.project(id)?;
         p.plugins.stop_all(&p);
+        p.mcp.stop_all(&p);
         let sessions = self.sessions_of(Some(id));
         futures::future::join_all(sessions.iter().map(|s| crate::sessions::detach(self, s))).await;
         self.sessions
