@@ -373,7 +373,7 @@ fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
         )),
     }
     if rec.tool_scope.is_quick() {
-        s.push_str("This is a quick chat: the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked.\n");
+        s.push_str("This is a quick chat: the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked. When an idea for further work comes up, you may write it down as cards (board.create; board.update and board.move to refine them; split a larger idea into several cards with depends_on between them), but never implement a card here: it waits on the board for a task session. Tell the user which cards you created.\n");
     }
     s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\nWorking agreement:\n");
     for line in &c.summary {
@@ -1558,8 +1558,9 @@ async fn end_process(live: Option<Live>, busy: bool) {
 /// implementer's captured work is queued for review (the session stays `idle` until
 /// the review decides), and a session without work finishes and loses its worktree and
 /// branch at once. If queueing fails the session stays `idle` with the error, and the
-/// worktree is kept. The last update has `stopping: false`.
-pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Session> {
+/// worktree is kept. The last update has `stopping: false`. `card_to`: where the
+/// session's cards go when it finishes without work for review (see [`card_destination`]).
+pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>, card_to: CardState) -> CoreResult<Session> {
     let rec = s.snapshot();
     if rec.state == SessionState::Finished || (rec.stopping && rec.state != SessionState::TakenOver)
     {
@@ -1580,12 +1581,18 @@ pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>) -> CoreResult<Session> 
     let (app, s) = (app.clone(), s.clone());
     tokio::spawn(async move {
         let _g = guard;
-        finish_stop(&app, &s, live, rec).await;
+        finish_stop(&app, &s, live, rec, card_to).await;
     });
     Ok(now)
 }
 
-async fn finish_stop(app: &Arc<App>, s: &Arc<SessionEntry>, live: Option<Live>, rec: Session) {
+async fn finish_stop(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    live: Option<Live>,
+    rec: Session,
+    card_to: CardState,
+) {
     const REASON: &str = "stopped by the user";
     end_process(live, rec.state.is_busy()).await;
     s.update(app, |r| {
@@ -1637,7 +1644,7 @@ async fn finish_stop(app: &Arc<App>, s: &Arc<SessionEntry>, live: Option<Live>, 
     app.auth.forget_bridge(&s.id);
     forget_session_kv(s);
     tracing::info!(session = %s.id, project = %s.project.id, "stopped; finished");
-    release_card(app, s);
+    release_card_to(app, s, card_to);
     crate::audit::session_finished(app, s);
 }
 
@@ -1651,10 +1658,28 @@ fn forget_session_kv(s: &SessionEntry) {
 /// session finished (stopped without leaving work for review), it goes back to
 /// `ready`. Cards in review, done or elsewhere are left alone.
 pub fn release_card(app: &App, s: &SessionEntry) {
+    release_card_to(app, s, CardState::Ready);
+}
+
+/// [`release_card`] to the column the user chose when stopping the session.
+fn release_card_to(app: &App, s: &SessionEntry, to: CardState) {
     let rec = s.snapshot();
     let ids = rec.card_id.iter().chain(rec.also_card_ids.iter());
     for cid in ids {
-        release_one(app, s, cid);
+        release_one(app, s, cid, to);
+    }
+}
+
+/// Where the user may send a session's cards when it ends without a merge
+/// (`session.stop {card_to}`, `review.discard {card_to}`): `ready` (default),
+/// `backlog`, or `done` for work settled without anything to merge.
+pub fn card_destination(to: Option<CardState>) -> CoreResult<CardState> {
+    match to.unwrap_or(CardState::Ready) {
+        to @ (CardState::Ready | CardState::Backlog | CardState::Done) => Ok(to),
+        other => Err(CoreError::invalid_params(format!(
+            "card_to must be ready, backlog or done, not {}",
+            other.as_str()
+        ))),
     }
 }
 
@@ -1662,19 +1687,24 @@ pub fn release_card(app: &App, s: &SessionEntry) {
 /// away from it; the included cards stay with the session).
 pub fn release_main_card(app: &App, s: &SessionEntry) {
     if let Some(cid) = s.snapshot().card_id {
-        release_one(app, s, &cid);
+        release_one(app, s, &cid, CardState::Ready);
     }
 }
 
-fn release_one(app: &App, s: &SessionEntry, cid: &CardId) {
+fn release_one(app: &App, s: &SessionEntry, cid: &CardId, to: CardState) {
     let p = &s.project;
     match p.board.get(cid) {
         Ok(c) if c.state == CardState::InProgress => {}
         _ => return,
     }
     if other_session_on(app, p, &s.id, cid).is_none() {
-        tracing::info!(card = %cid, session = %s.id, "card back to ready: no session is working on it");
-        app.move_card_quiet(p, Some(cid), CardState::Ready, "no session is working on the card");
+        let reason = if to == CardState::Ready {
+            "no session is working on the card"
+        } else {
+            "session stopped by the user"
+        };
+        tracing::info!(card = %cid, session = %s.id, to = to.as_str(), "card released: {reason}");
+        app.move_card_quiet(p, Some(cid), to, reason);
     }
 }
 

@@ -39,7 +39,11 @@ The session-flow improvements added `ProjectSettings.worktree_setup`,
 `ReviewApproveParams.stash_overlap`, `Changeset.untested` and `Card.follows`.
 Committed proposals added `ProjectSettings.commit_accepted_proposals`,
 `ProposalDecideResult.commit` / `commit_skipped` and the events `proposal_committed` and
-`branch_updated`. Side questions added the method `session.btw`, the notification
+`branch_updated`. `SessionStopParams` (`session.stop {card_to}`) and
+`ReviewDiscardParams.card_to` let the user send the card to ready, backlog or done.
+Quick chats gained `board.create`, `board.update` and `board.move` (never `focus` or
+`include`).
+Side questions added the method `session.btw`, the notification
 `btw.done` and the event `side_question`.
 Card relations added `Card.depends_on`, `CardCreateParams.depends_on` and
 `CardUpdateParams.depends_on`; the usage view added the method `usage.summary`.
@@ -314,8 +318,8 @@ Automatic transitions:
 | `session.start` on a card (not a Reviewer) | `in_progress` |
 | Changeset queued (an implementer's turn ended with changes) | `review` |
 | `review.approve` (merged) | `done` |
-| `review.discard` | `ready` |
-| The last open session of an `in_progress` card finished (stopped without work for review), or a non-implementing session (Advisor, Pair) failed and none is left | `ready` |
+| `review.discard` | `card_to` (default `ready`) |
+| The last open session of an `in_progress` card finished (stopped without work for review), or a non-implementing session (Advisor, Pair) failed and none is left | `ready` (a `session.stop {card_to}`: that column) |
 | `session.resume` of a session whose card is `ready` (not a Reviewer) | `in_progress` |
 | Reverse mode: the session's first `board.create`, or the core's fallback card (see Sessions) | `in_progress` (Reviewer: `ready`) |
 | `board.focus` (gateway): the new card / the previous card | `in_progress` / `ready` |
@@ -335,10 +339,17 @@ notifications. What an agent may do:
 
 - `board.create` makes a card with `author: agent`, in `ready` (default) or
   `backlog`; any other state is refused. Every card a session creates lists that
-  session in `Card.sessions` (first, so `sessions[0]` is its creator). `follows`
+  session in `Card.sessions` (first, so `sessions[0]` is its creator), except a
+  quick chat's (below). `follows`
   names an earlier card the new one follows up (a fix, or the rest of its work):
   it must exist, and is stored as `Card.follows` (header key `follows`).
 - Tools that take `card_id` also accept `id`.
+- A quick chat (`ToolScope::Quick`) has `board.create`, `board.update` and
+  `board.move`, to write down cards for ideas that come up, but never works on a
+  card: `board.focus` and `board.include` are not in its gateway, `board.create
+  {this_session: true}` is refused with -32602, and its cards are not linked to it
+  (`Card.sessions` stays empty; the `card_created` event names the chat). They wait
+  in `ready` or `backlog` for a task session.
 - `board.update` and `board.move` work only on `author: agent` cards that are not
   `done`. `board.move` goes to `ready` or `backlog` only, and refuses a card in
   `review`, the session's own card and a card another session works on.
@@ -395,7 +406,7 @@ agreement view lists them.
 | `session.get` | `{session_id}` → `Session` | |
 | `session.send` | `{session_id, text}` → `Session` | Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
 | `session.interrupt` | `{session_id}` → `Session` | Ends the running turn and cancels its pending permission requests. The process stays, so the state becomes `idle` (with `session_state_changed.reason` `interrupted`) when the backend confirms; watch `session.updated`. `interrupted` is only used when no process is left (core restart, `project.close`, a cut-off turn of a stopping core). |
-| `session.stop` | `{session_id}` → `Session` | Refused with -32602 for a quick chat (use `quick.new`). **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
+| `session.stop` | `{session_id, card_to?}` → `Session` | Refused with -32602 for a quick chat (use `quick.new`). **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. `card_to` (`ready` default, `backlog` or `done`; anything else -32602) is where the session's cards go when it finishes this way and no other session works on them: `done` for work settled without anything to merge, `backlog` for a parked idea. It is ignored when the stop queues work for review. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
 | `session.resume` | `{session_id, text?}` → `Session` | Restarts the backend through the backend's own resume. With `text`, that is the next message. Without it the work continues: the first prompt if it never reached the backend, else, after a cut-off turn (core restart, crash, `interrupted` or `failed` mid-turn), the core sends `Continue where you left off; your previous turn was cut off before it finished.` itself (`user_message` with `origin: core`). If nothing was cut off, it only makes sure a process runs and the session is `idle`. Refused with `BackendError` 1040 while Claude Code is not logged in (the same check as `session.start`). |
 | `session.take_over` | `{session_id}` → `HandoffBrief` | Refused with -32602 for a quick chat. **Replies at once.** The state becomes `taken_over` with `stopping: true`, and pending permission requests are cancelled. In the background the core interrupts the turn, ends the process (expected exit: `backend_exited` with `null` code and error), records the workspace tree for the hand-back (`taken_over` event), then publishes `session.updated` with `stopping: false`. **Let the user edit only after `stopping` is false**: edits made earlier would count as the agent's. Fails with 1020 when already taken over, stopping, or final. The brief is assembled without a model call from what is logged at that moment: task, touched files, last plan or todos or message, open permission requests, and `markdown`. |
 | `session.hand_back` | `{session_id, note?}` → `Session` | Waits for a take-over that is still stopping. Then the git diff of the user's changes since the take-over is sent as the next message (`origin: hand_back`). In an implementer's worktree the take-over first commits the agent's work so far (as `Agentic Driver`, message `<card title> (agent work, session <short id>)`); the hand-back commits the user's changes separately under the user's git identity with the message `Manual edits during take over`. |
@@ -415,14 +426,17 @@ questions about the code), where a card and a session are too much. A quick chat
 `session.send`/`resume`/`interrupt`/`transcript`/`set_options`, permission requests
 (Pair rules, the classifier option), questions (never answered automatically), usage
 and the event log work as for any session. It has no card, worktree, branch,
-changeset, review, checkout snapshots before edits or reverse mode; the board tools
-that create, change or focus cards are not in its gateway (`ToolScope::Quick`). It
+changeset, review, checkout snapshots before edits or reverse mode. Its gateway
+(`ToolScope::Quick`) has `board.create`, `board.update` and `board.move` to write
+cards for ideas that come up, but not `board.focus` or `board.include`: it never
+works on a card (see Board). It
 does not count against `session_cap` and does not make the checkout busy
 (`CheckoutBusy` 1022 ignores it). It is left out of `session.list`, the project
 snapshot's `sessions` and the session-count audit hint; its signals (corrections,
 denials, failures) are mined like any session's. Inbox items of a quick chat name it
 `Quick chat: <title>`. The title is the first line of the first message, cut at 60
-characters. The system prompt adds one line: answer briefly and do only what is asked.
+characters. The system prompt adds: answer briefly and do only what is asked, and
+write further work down as cards without implementing them.
 
 At most one **active** chat per project (`archived: false`). It is empty (no session)
 until its first message. Chats survive core restarts like any session: the active
@@ -572,8 +586,8 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
 | `board.list {state?, query?, actionable?}`, `board.get {card_id}` | all | all | read; `actionable`: unblocked `ready` cards only (see Board) |
-| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?}` | all | `work` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first |
-| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?}`, `board.move {card_id, state, index?}` | all | `work` | agent cards only (see Board) |
+| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?}` | all | `work`, `quick` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first |
+| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?}`, `board.move {card_id, state, index?}` | all | `work`, `quick` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
 | `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
 | `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |
@@ -994,7 +1008,7 @@ or grown ones.
 | `review.edit` | `{changeset_id, path, content, message?}` → `Changeset` | Whole-file replacement, committed in the worktree as the **user's** commit (the user's git identity). Bumps `revision`. Fails with 1020 if the session is busy. |
 | **`review.edit_lines`** | `{changeset_id, path, start_line, end_line, expected_old_lines, new_lines, message?}` → `Changeset` | Line range on the **new side** (`new_line` numbers of `review.diff`), 1-based, `end_line` inclusive. `end_line = start_line - 1` inserts before `start_line`; `start_line = count + 1` appends. `expected_old_lines.len()` must equal `end_line - start_line + 1` (else -32602). If the file no longer has those lines, it fails with **`StaleEdit` 1041** and changes nothing. Line endings and the final newline are kept. Committed as the user. Bumps `revision`. Maps onto driver-git `FileEdit::ReplaceLines { expected_old_lines: Some(..) }`. |
 | `review.approve` | `{changeset_id, merge_style?, message?, stash_overlap?}` → `Changeset` | Merges into the base branch in the user's checkout (squash by default; an empty or missing `message` means the queue entry's `merge_message`). Uncommitted work left in the worktree is committed first (`<card title> (agent work, session <short id>)`, or as the user while taken over). Then removes the worktree and branch, sets the session `finished` and the card `done`, and re-tests the rest of the queue (§5). Refuses with 1020 if the session is busy, with 1030 / 1032–1038 for git refusals (§7), and with 1033 on conflicts. With `stash_overlap: true`, the user's uncommitted edits that would refuse it with `DirtyOverlap` 1034 are stashed (only those paths), the merge runs, and the stash is popped; a failed merge restores them before the error. If popping fails (the merge changed the same lines, or added a file the user had untracked), the stash is kept and a `notice` inbox item says so and how to get the edits back. |
-| `review.discard` | `{changeset_id, reason?}` → `Changeset` | Keeps the commits under `refs/driver/discarded/<session>/<ts>` for 7 days (`discarded_ref`, `expires`). Removes the worktree and branch, sets the session `finished` and the card `ready`. |
+| `review.discard` | `{changeset_id, reason?, card_to?}` → `Changeset` | Keeps the commits under `refs/driver/discarded/<session>/<ts>` for 7 days (`discarded_ref`, `expires`). Removes the worktree and branch, sets the session `finished` and its cards to `card_to`: `ready` (default), `backlog` (parked) or `done` (settled without merging); anything else is refused with -32602. |
 | `review.request_update` | `{changeset_id, note?}` → `Session` | Resumes the changeset's session and asks it to rebase onto the moved base branch (`origin: update_request`). The resulting turn re-queues the changeset with a new revision. |
 | **`review.resolve_conflicts`** | `{changeset_id, note?}` → `Session` | User-only (like every non-`bridge.*` method; no gateway tool reaches it). For a changeset that no longer merges cleanly ("Resolve in session"). Re-tests it against `base_branch` first (`changeset.updated` when `mergeable`, `needs_update` or `conflicts` changed). If it merges cleanly now, the `needs_update` inbox item is resolved and the call fails with 1020 ("nothing to resolve"). Otherwise it resumes the session the way `session.resume` with a message does (the same refusals: `taken_over`, `finished`, stopping, not logged in; a session whose process is not running is started again with `--resume`) and sends a prepared message (`origin: update_request`): the base branch, the conflicting files (`conflicts`), and the steps — `git merge <base>` in its worktree, resolve every conflict keeping the intent of both sides, commit the merge, run the project's checks or tests if any, end the turn. `note` is appended as "Note from the user". The `needs_update` inbox item is resolved and the card moves to `in_progress`. The turn's end re-queues the changeset with a new revision (`needs_update: false` when the merge resolved it). 1020 also when the changeset has no session (a leftover branch), is merged or discarded, or its session is busy. The `needs_update` inbox item's `resume` action calls this. |
 

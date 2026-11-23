@@ -775,9 +775,15 @@ impl ReviewView {
             return;
         };
         let weak = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        // The user says where the card goes: back to Ready, Done (settled without merging) or
+        // Backlog (parked).
+        let card = cs.card_id.as_ref().and_then(|id| self.store.read(cx).card(id)).map(|c| c.title.clone());
+        let choice = std::rc::Rc::new(std::cell::Cell::new(Column::Ready));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let weak = weak.clone();
-            alert
+            let picked = choice.clone();
+            let ask = card.is_some();
+            let alert = alert
                 .title("Discard this changeset?")
                 .description(format!(
                     "{} (+{} −{}) is dropped from the review queue. The branch is kept as a hidden ref for 7 days.",
@@ -787,13 +793,14 @@ impl ReviewView {
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
+                    let card_to = ask.then(|| picked.get());
                     weak.update(cx, |this, cx| {
                         if this.deciding.is_some() {
                             return;
                         }
                         this.deciding = Some("Discarding…");
                         cx.notify();
-                        let fut = this.store.read(cx).core().discard(this.changeset_id.clone());
+                        let fut = this.store.read(cx).core().discard(this.changeset_id.clone(), card_to);
                         store::call_or(
                             &this.store,
                             cx,
@@ -811,7 +818,16 @@ impl ReviewView {
                     })
                     .ok();
                     true
-                })
+                });
+            match &card {
+                Some(title) => alert.child(card_destination_picker(
+                    "discard-card-to",
+                    format!("\"{title}\" goes to"),
+                    choice.clone(),
+                    cx,
+                )),
+                None => alert,
+            }
         });
     }
 

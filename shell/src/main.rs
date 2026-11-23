@@ -160,25 +160,6 @@ fn main() {
         terminal::init(cx);
         cx.set_global(opts.clone());
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
-        // Diagnostics: DRIVER_KEYLOG=<file> appends every resolved keystroke with its action and
-        // the key contexts it was dispatched in (which view had the keyboard).
-        if let Some(path) = std::env::var_os("DRIVER_KEYLOG") {
-            cx.observe_keystrokes(move |ev, window, cx| {
-                use std::io::Write;
-                let contexts: Vec<String> = ev.context_stack.iter().map(|c| format!("{c:?}")).collect();
-                let line = format!(
-                    "{} -> {} | focused: {} | contexts: {}\n",
-                    ev.keystroke.unparse(cx.platform_info().os),
-                    ev.action.as_ref().map(|a| a.name()).unwrap_or("-"),
-                    window.focused(cx).is_some(),
-                    contexts.join(" > "),
-                );
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    let _ = f.write_all(line.as_bytes());
-                }
-            })
-            .detach();
-        }
 
         // The real core's runs remember window placement and the last view; the mock never does.
         let prefs = ui_state::UiPrefs::load(!opts.mock, opts.data_dir.as_deref());

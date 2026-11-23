@@ -218,10 +218,10 @@ pub async fn dispatch(
             sessions::send(app, &s, &p.text, MessageOrigin::User).await
         },
         SessionInterrupt => |p: SessionRef| async move { sessions::interrupt(app, &app.session(&p.session_id)?).await },
-        SessionStop => |p: SessionRef| async move {
+        SessionStop => |p: SessionStopParams| async move {
             let s = app.session(&p.session_id)?;
             quick::refuse(&s.snapshot(), "stopped")?;
-            sessions::stop(app, &s).await
+            sessions::stop(app, &s, sessions::card_destination(p.card_to)?).await
         },
         SessionResume => |p: SessionResumeParams| async move {
             sessions::resume(app, &app.session(&p.session_id)?, p.text).await

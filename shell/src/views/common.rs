@@ -1,6 +1,12 @@
 //! Small presentational helpers shared by views.
 
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, kbd::Kbd, text::TextView, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, h_flex,
+    kbd::Kbd,
+    radio::{Radio, RadioGroup},
+    text::TextView,
+    v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -663,4 +669,34 @@ mod tests {
             "uncommitted changes in your checkout overlap the merge: calc.py"
         );
     }
+}
+
+/// Where a card goes when its session ends without a merge (the Stop and Discard dialogs):
+/// back to Ready, Done (settled without anything to merge) or Backlog (parked).
+pub const CARD_DESTINATIONS: [Column; 3] = [Column::Ready, Column::Done, Column::Backlog];
+
+/// The card-destination choice inside a Stop or Discard dialog; `choice` holds the pick
+/// (the dialog's builder runs on every frame, so the state lives outside it).
+pub fn card_destination_picker(
+    id: &'static str,
+    label: String,
+    choice: std::rc::Rc<std::cell::Cell<Column>>,
+    cx: &App,
+) -> impl IntoElement {
+    let selected = CARD_DESTINATIONS.iter().position(|c| *c == choice.get());
+    v_flex()
+        .gap_1()
+        .mt_2()
+        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(label))
+        .child(
+            RadioGroup::horizontal(id)
+                .children(CARD_DESTINATIONS.iter().map(|c| Radio::new(SharedString::from(format!("{id}-{}", c.label()))).label(c.label())))
+                .selected_index(selected)
+                .on_change(move |ix, window, _| {
+                    if let Some(c) = CARD_DESTINATIONS.get(*ix) {
+                        choice.set(*c);
+                        window.refresh();
+                    }
+                }),
+        )
 }

@@ -126,7 +126,7 @@ methods! {
     SessionInterrupt = "session.interrupt" (SessionRef) -> Session;
     /// End the session: kill the backend, mark it finished. A worktree with work in it
     /// stays until its changeset is merged or discarded.
-    SessionStop = "session.stop" (SessionRef) -> Session;
+    SessionStop = "session.stop" (SessionStopParams) -> Session;
     /// Restart the backend of a failed, interrupted or not-live session via the
     /// backend's resume, optionally sending `text`.
     SessionResume = "session.resume" (SessionResumeParams) -> Session;
@@ -665,6 +665,16 @@ pub struct SessionRef {
     pub session_id: SessionId,
 }
 
+/// `session.stop`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionStopParams {
+    pub session_id: SessionId,
+    /// Where the session's cards go when it finishes without work for review:
+    /// `ready` (default), `backlog` or `done`. Ignored when the stop queues work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_to: Option<CardState>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSendParams {
     pub session_id: SessionId,
@@ -952,6 +962,9 @@ pub struct ReviewDiscardParams {
     pub changeset_id: ChangesetId,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Where the changeset's cards go: `ready` (default), `backlog` or `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_to: Option<CardState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

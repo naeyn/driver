@@ -389,7 +389,7 @@ pub async fn resolve(app: &Arc<App>, params: InboxResolveParams) -> CoreResult<I
                 .clone()
                 .ok_or_else(|| CoreError::invalid_state("no session"))?;
             let s = app.session(&sid)?;
-            sessions::stop(app, &s).await?;
+            sessions::stop(app, &s, driver_proto::board::CardState::Ready).await?;
             "stopped"
         }
         (_, InboxAction::Keep) => KEEP,

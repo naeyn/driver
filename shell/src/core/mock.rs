@@ -1700,7 +1700,7 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn stop_session(&self, session: SessionId) -> CoreResult<()> {
+    fn stop_session(&self, session: SessionId, card_to: Option<Column>) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(s) = inner.session(&session) else {
             return ready(Err(anyhow::anyhow!("unknown session {session}")));
@@ -1728,6 +1728,12 @@ impl CoreClient for MockCore {
             s.pending_permission = None;
             s.state = if has_work { SessionState::Idle } else { SessionState::Finished };
         });
+        // Finished without work: its card leaves In progress for the column the user chose.
+        if let (false, Some(card)) = (has_work, &s.card_id) {
+            if inner.state.lock().cards.iter().any(|c| &c.id == card && c.column == Column::InProgress) {
+                drop(self.move_card(card.clone(), card_to.unwrap_or(Column::Ready), 0));
+            }
+        }
         ready(Ok(()))
     }
 
@@ -1915,13 +1921,13 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn discard(&self, changeset: ChangesetId) -> CoreResult<()> {
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(cs) = inner.remove_changeset(&changeset) else {
             return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));
         };
         if let Some(card) = &cs.card_id {
-            drop(self.move_card(card.clone(), Column::Ready, 0));
+            drop(self.move_card(card.clone(), card_to.unwrap_or(Column::Ready), 0));
         }
         if let Some(sid) = &cs.session_id {
             inner.update_session(sid, |s| s.state = SessionState::Finished);
@@ -2131,7 +2137,7 @@ impl CoreClient for MockCore {
                 return self.audit_start(AuditStart { hint_id: Some(h.id.clone()), ..AuditStart::general(run) }).map(|r| r.map(|_| ())).boxed();
             }
             (InboxKind::TokenGate(g), InboxAction::Continue) => return self.audit_continue(g.session_id.clone()),
-            (InboxKind::TokenGate(g), InboxAction::Stop) => return self.stop_session(g.session_id.clone()),
+            (InboxKind::TokenGate(g), InboxAction::Stop) => return self.stop_session(g.session_id.clone(), None),
             // Dismissing a question skips it: the agent is told the user declined to answer.
             (InboxKind::Question(q), InboxAction::Dismiss) => return self.answer_question(q.id.0.clone(), Vec::new(), true, None),
             // Accept approves exactly the definition the item shows; reject removes the request.
@@ -3575,7 +3581,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low), Some("opus".into()
         });
         let (item, title) = item.expect("a permission prompt");
         assert_eq!(title, "Quick chat: @bash git status");
-        assert_eq!(code(&smol::block_on(core.stop_session(id.clone())).unwrap_err()), Some(-32602));
+        assert_eq!(code(&smol::block_on(core.stop_session(id.clone(), None)).unwrap_err()), Some(-32602));
         assert_eq!(code(&smol::block_on(core.take_over(id.clone())).unwrap_err()), Some(-32602));
         smol::block_on(core.answer_permission(item, PermissionDecision::Allow, None)).unwrap();
         assert!(said(&core, &id).contains("exited 0"));

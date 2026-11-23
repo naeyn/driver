@@ -1311,10 +1311,11 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn stop_session(&self, session: SessionId) -> CoreResult<()> {
+    fn stop_session(&self, session: SessionId, card_to: Option<Column>) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
-            let s = inner.call::<m::SessionStop>(m::SessionRef { session_id: session.into() }).await?;
+            let params = m::SessionStopParams { session_id: session.into(), card_to: card_to.map(convert::column_to_proto) };
+            let s = inner.call::<m::SessionStop>(params).await?;
             inner.upsert_session(s);
             Ok(())
         }
@@ -1403,10 +1404,11 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn discard(&self, changeset: ChangesetId) -> CoreResult<()> {
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
-            let c = inner.call::<m::ReviewDiscard>(m::ReviewDiscardParams { changeset_id: changeset.into(), reason: None }).await?;
+            let params = m::ReviewDiscardParams { changeset_id: changeset.into(), reason: None, card_to: card_to.map(convert::column_to_proto) };
+            let c = inner.call::<m::ReviewDiscard>(params).await?;
             inner.upsert_changeset(&c);
             Ok(())
         }

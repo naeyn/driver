@@ -373,7 +373,7 @@ async fn quick_chat_lifecycle() {
     assert_eq!(st.len(), 2, "{st:?}");
     assert!(st[1].0 && st[1].1.contains("--effort high"), "{st:?}");
 
-    // Card tools are not there; stop / take over are refused.
+    // Stop / take over are refused.
     let e = core
         .call_err("session.stop", json!({"session_id": q1}))
         .await;
@@ -477,5 +477,69 @@ async fn quick_chat_interrupt_and_archive_while_running() {
     let back = quick_send(&core, &pid, "go on", json!({})).await;
     assert_eq!(back["id"], q.as_str());
     assert_eq!(back["state"], "idle");
+    assert_eq!(core.shutdown().await, 0);
+}
+
+/// A quick chat writes cards for ideas that come up (create, update, move) but never
+/// works on them: the cards wait in ready or backlog, are not linked to the chat, and
+/// `this_session`, `board.focus` and `board.include` are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_chat_writes_cards_but_never_takes_them() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    update_settings(&core, &pid, |st| st["default_backend"] = json!("fake")).await;
+
+    let chat = quick_send(
+        &core,
+        &pid,
+        "@driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Dark mode\",\"description\":\"from the chat\"}}\n\
+         @driver call {\"tool\":\"board.create\",\"arguments\":{\"title\":\"Mine now\",\"this_session\":true}}",
+        json!({}),
+    )
+    .await;
+    let q = s(&chat["id"]).to_string();
+    let cards = core.call("card.list", json!({"project_id": pid})).await["cards"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(cards.len(), 1, "this_session is refused before a card exists: {cards:?}");
+    let card = &cards[0];
+    let cid = s(&card["id"]).to_string();
+    assert_eq!(card["title"], "Dark mode");
+    assert_eq!(card["state"], "ready");
+    assert_eq!(card["author"], "agent");
+    assert_eq!(card["sessions"], json!([]), "not linked to the chat: {card}");
+    let created = core.events_of(&q, "card_created").await;
+    assert_eq!(created.len(), 1, "{created:?}");
+
+    quick_send(
+        &core,
+        &pid,
+        &format!(
+            "@driver call {{\"tool\":\"board.update\",\"arguments\":{{\"card_id\":\"{cid}\",\"acceptance\":\"a toggle\"}}}}\n\
+             @driver call {{\"tool\":\"board.move\",\"arguments\":{{\"card_id\":\"{cid}\",\"state\":\"backlog\"}}}}\n\
+             @driver call {{\"tool\":\"board.focus\",\"arguments\":{{\"card_id\":\"{cid}\"}}}}\n\
+             @driver call {{\"tool\":\"board.include\",\"arguments\":{{\"card_id\":\"{cid}\"}}}}"
+        ),
+        json!({}),
+    )
+    .await;
+    let card = core.card_get(&pid, &cid).await;
+    assert_eq!(card["state"], "backlog", "{card}");
+    assert_eq!(card["acceptance"], "a toggle", "{card}");
+    let chat = core.session(&q).await;
+    assert!(chat["card_id"].is_null(), "{chat}");
+    assert!(chat.get("also_card_ids").map_or(true, |a| a == &json!([])), "{chat}");
+
+    let text: Vec<String> = core
+        .events_of(&q, "assistant_text")
+        .await
+        .into_iter()
+        .filter_map(|d| d["text"].as_str().map(str::to_string))
+        .collect();
+    let all = text.join("\n");
+    assert!(all.contains("a quick chat does not work on cards"), "{all}");
+    assert!(all.contains("waits on the board for a task session"), "{all}");
     assert_eq!(core.shutdown().await, 0);
 }

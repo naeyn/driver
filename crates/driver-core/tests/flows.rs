@@ -1803,3 +1803,48 @@ async fn untested_marker_follows_the_last_message() {
     assert_eq!(cs["state"], "queued");
     assert_eq!(core.shutdown().await, 0);
 }
+
+/// `card_to` on `session.stop` and `review.discard`: the user says where the card goes
+/// when a session ends without a merge (settled without changes: done; parked: backlog).
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_discard_send_the_card_where_the_user_says() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+
+    // Stopped with nothing to review: done.
+    let cid = s(&core.card(&pid, "Nothing to change").await["id"]).to_string();
+    let sid = s(&core.start(&pid, Some(&cid), "just say hi").await["id"]).to_string();
+    core.wait_state(&sid, &["idle"]).await;
+    assert_eq!(core.card_get(&pid, &cid).await["state"], "in_progress");
+    let e = core
+        .call_err("session.stop", json!({"session_id": sid, "card_to": "review"}))
+        .await;
+    assert_eq!(e.code, -32602, "{}", e.message);
+    core.call("session.stop", json!({"session_id": sid, "card_to": "done"}))
+        .await;
+    assert_eq!(core.wait_stopped(&sid).await["state"], "finished");
+    core.wait_card(&pid, &cid, "done").await;
+
+    // Discarded: backlog.
+    let cid = s(&core.card(&pid, "Parked idea").await["id"]).to_string();
+    let sid = s(&core.start(&pid, Some(&cid), "@write idea.txt idea").await["id"]).to_string();
+    let cs = core
+        .wait_changeset(&pid, &sid, "queued", |c| c["state"] == "queued")
+        .await;
+    core.wait_state(&sid, &["idle"]).await;
+    let e = core
+        .call_err(
+            "review.discard",
+            json!({"changeset_id": cs["id"], "card_to": "in_progress"}),
+        )
+        .await;
+    assert_eq!(e.code, -32602, "{}", e.message);
+    core.call(
+        "review.discard",
+        json!({"changeset_id": cs["id"], "card_to": "backlog"}),
+    )
+    .await;
+    assert_eq!(core.card_get(&pid, &cid).await["state"], "backlog");
+    assert_eq!(core.shutdown().await, 0);
+}

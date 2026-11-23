@@ -3,8 +3,8 @@
 //! | tool | presets | scopes | changes |
 //! |---|---|---|---|
 //! | `board.list`, `board.get` | all | all | nothing |
-//! | `board.create` | all | work | adds an agent-authored card (never `done`) |
-//! | `board.update`, `board.move` | all | work | only agent-authored cards; never to/from `done` |
+//! | `board.create` | all | work, quick | adds an agent-authored card (never `done`); a quick chat's card waits for a task session |
+//! | `board.update`, `board.move` | all | work, quick | only agent-authored cards; never to/from `done` |
 //! | `board.focus` | advisor, pair, implementer | work | the session's current card |
 //! | `board.include` | advisor, pair, implementer | work | adds a card to the session's work; it moves with the current card |
 //! | `session.info` | all | all | nothing |
@@ -173,8 +173,8 @@ fn defs() -> Vec<ToolDef> {
     let card_ids = json!({"type": "array", "items": {"type": "string"}});
     let no_focus = Access::Presets(vec![Preset::Advisor, Preset::Pair, Preset::Implementer]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
-    // Board tools that create, change or focus cards: task sessions only (a quick chat
-    // has no card and makes none).
+    // Board tools that take cards on (focus, include): task sessions only. A quick chat
+    // may write cards for ideas that come up, but never works on them.
     let work = Scopes::Only(vec![ToolScope::Work]);
     let work_or_quick = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]);
     vec![
@@ -212,7 +212,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_create(&cx, parse(a)?) }),
         )
-        .scopes(work.clone()),
+        .scopes(work_or_quick.clone()),
         ToolDef::new(
             "board.update",
             "Edit the title, description, acceptance notes or dependencies of a card an agent created.\ndepends_on replaces the dependencies; add_depends_on and remove_depends_on change them. Cards the user wrote and done cards cannot be edited.",
@@ -230,7 +230,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_update(&cx, parse(a)?) }),
         )
-        .scopes(work.clone()),
+        .scopes(work_or_quick.clone()),
         ToolDef::new(
             "board.move",
             "Move a card an agent created to ready or backlog (index: position in the column, 0 = top).\nOnly the core moves cards to in_progress or review, and only a merge or the user sets done. To work on a card, use board.focus or board.include. Moving a card this session included takes it out of this session's work.",
@@ -240,7 +240,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_move(&cx, parse(a)?) }),
         )
-        .scopes(work.clone()),
+        .scopes(work_or_quick.clone()),
         ToolDef::new(
             "board.focus",
             "Make a card this session's current card (it goes to in_progress; the previous one back to ready).\nAn implementer session makes one changeset: switching is refused once its changes are queued for review.",
@@ -536,6 +536,13 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     let deps = p.board.check_depends_on(None, &a.depends_on)?;
     let _g = ADOPT.lock().unwrap();
     let rec = s.snapshot();
+    // A quick chat writes cards down for task sessions; it never works on them.
+    let quick = rec.tool_scope.is_quick();
+    if quick && a.this_session {
+        return Err(CoreError::invalid_params(
+            "a quick chat does not work on cards: create the card without this_session; a task session picks it up",
+        ));
+    }
     let adopt = rec.cards == Some(CardsMode::Create)
         && rec.card_id.is_none()
         && rec.changeset_id.is_none();
@@ -558,11 +565,12 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             Some(state),
             Author::Agent,
         )?;
-        // Linked to the session that created it (and to the card it follows up).
+        // Linked to the session that created it (not a quick chat: it never works on
+        // the card) and to the card it follows up.
         let id = c.id.clone();
         p.board
             .update(&id, |c| {
-                if !c.sessions.contains(&s.id) {
+                if !quick && !c.sessions.contains(&s.id) {
                     c.sessions.push(s.id.clone());
                 }
                 c.follows = a.follows.clone();
@@ -609,6 +617,10 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if include {
         msg.push(' ');
         msg.push_str(&take(app, p, s, &card.id)?);
+        return Ok(ToolOutput::text(msg));
+    }
+    if quick {
+        msg.push_str(" It waits on the board for a task session; do not start its work in this chat.");
         return Ok(ToolOutput::text(msg));
     }
     match &rec.card_id {

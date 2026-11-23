@@ -89,8 +89,9 @@ pub trait CoreClient: Send + Sync + 'static {
     fn send_message(&self, session: SessionId, text: String) -> CoreResult<()>;
     /// Stops the current turn; the session stays resumable.
     fn interrupt(&self, session: SessionId) -> CoreResult<()>;
-    /// Ends the session for good (backend process stopped).
-    fn stop_session(&self, session: SessionId) -> CoreResult<()>;
+    /// Ends the session for good (backend process stopped). `card_to`: where its card goes
+    /// when nothing is left for review (Ready, Backlog or Done; `None` = Ready).
+    fn stop_session(&self, session: SessionId, card_to: Option<Column>) -> CoreResult<()>;
     /// Resumes an idle, interrupted or failed session, optionally with a message.
     fn resume_session(&self, session: SessionId, text: Option<String>) -> CoreResult<()>;
     /// Interrupts the session and returns the handoff brief.
@@ -107,7 +108,8 @@ pub trait CoreClient: Send + Sync + 'static {
     /// the user's uncommitted edits in the way (a `dirty_overlap` refusal), merges and restores
     /// them.
     fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>, stash_overlap: bool) -> CoreResult<()>;
-    fn discard(&self, changeset: ChangesetId) -> CoreResult<()>;
+    /// `card_to`: where the changeset's card goes (Ready, Backlog or Done; `None` = Ready).
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()>;
     /// "Resolve in session" for a changeset that no longer merges cleanly: resumes its session
     /// (starting the process again if needed) with a prepared message naming the base branch
     /// and the conflicting files (`review.resolve_conflicts`). Returns the session.

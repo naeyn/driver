@@ -1060,8 +1060,9 @@ fn auto_resolve(app: &Arc<App>, p: &Arc<ProjectCtx>, cs: &Changeset) {
 }
 
 /// `review.discard`: keep the commits under a hidden ref for 7 days, remove worktree
-/// and branch, finish the session, card → ready.
+/// and branch, finish the session, card → `card_to` (default ready).
 pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<Changeset> {
+    let card_to = sessions::card_destination(params.card_to)?;
     let (p, cs) = find(app, &params.changeset_id)?;
     open_or_fail(&cs)?;
     let session = session_of(app, &cs);
@@ -1108,10 +1109,7 @@ pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<
     inbox::resolve_where(app, &p, "discarded", |i| {
         i.changeset_id.as_ref() == Some(&cid)
     });
-    move_cs_cards(app, &p, &cs,
-        CardState::Ready,
-        "changeset discarded",
-    );
+    move_cs_cards(app, &p, &cs, card_to, "changeset discarded");
     Ok(cs)
 }
 

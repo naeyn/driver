@@ -558,9 +558,18 @@ impl SessionView {
         } else {
             "The agent process is stopped and the session finishes. Nothing in your checkout is changed."
         };
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        // A card still in progress: the user says where it goes if the session finishes without
+        // work for review (back to Ready, Done when settled without changes, Backlog when parked).
+        let card = match (&s.changeset_id, &s.card_id) {
+            (None, Some(id)) => self.store.read(cx).card(id).filter(|c| c.column == Column::InProgress).map(|c| c.title.clone()),
+            _ => None,
+        };
+        let choice = std::rc::Rc::new(std::cell::Cell::new(Column::Ready));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let weak = weak.clone();
-            alert
+            let picked = choice.clone();
+            let ask = card.is_some();
+            let alert = alert
                 .title(format!("Stop \"{}\"?", s.title))
                 .description(what)
                 .ok_text("Stop session")
@@ -568,17 +577,27 @@ impl SessionView {
                 .show_cancel(true)
                 .centered()
                 .on_ok(move |_, _, cx| {
-                    weak.update(cx, |this, cx| this.stop(cx)).ok();
+                    let to = ask.then(|| picked.get());
+                    weak.update(cx, |this, cx| this.stop(to, cx)).ok();
                     true
-                })
+                });
+            match &card {
+                Some(title) => alert.child(card_destination_picker(
+                    "stop-card-to",
+                    format!("If nothing is left for review, \"{title}\" goes to"),
+                    choice.clone(),
+                    cx,
+                )),
+                None => alert,
+            }
         });
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    fn stop(&mut self, card_to: Option<Column>, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
         }
-        let fut = self.store.read(cx).core().stop_session(self.session_id.clone());
+        let fut = self.store.read(cx).core().stop_session(self.session_id.clone(), card_to);
         self.track("Stopping the agent…", "Stopping the session", fut, cx);
     }
 
@@ -594,7 +613,7 @@ impl SessionView {
             let fut = core.audit_continue(self.session_id.clone());
             self.track("Continuing…", "Continuing the session", fut, cx);
         } else {
-            let fut = core.stop_session(self.session_id.clone());
+            let fut = core.stop_session(self.session_id.clone(), None);
             self.track("Stopping…", "Stopping the session", fut, cx);
         }
     }

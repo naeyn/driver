@@ -245,7 +245,7 @@ impl ImportView {
 
     fn send_answer(&mut self, sid: SessionId, proceed: bool, cx: &mut Context<Self>) {
         let core = self.store.read(cx).core();
-        let (what, fut) = if proceed { ("Continuing the import", core.audit_continue(sid)) } else { ("Stopping the import", core.stop_session(sid)) };
+        let (what, fut) = if proceed { ("Continuing the import", core.audit_continue(sid)) } else { ("Stopping the import", core.stop_session(sid, None)) };
         self.answering = true;
         cx.notify();
         store::call_or(
