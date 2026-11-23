@@ -3,7 +3,7 @@
 //! documented" tests and audit briefs) and which paths each one covers (for
 //! correction hints).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use driver_proto::audit::{InstructionKind, InstructionRef, ProposalTarget};
@@ -308,12 +308,22 @@ impl InstructionSet {
 
 #[derive(Clone, Debug)]
 enum CoverRule {
-    Globs(GlobSet),
+    /// The globs, and why they cover a path (the `applies_to` they came from).
+    Globs(GlobSet, String),
+    /// Mentioned paths, each with where it is mentioned first.
     Paths {
-        files: BTreeSet<String>,
+        files: BTreeMap<String, String>,
         /// Directory prefixes, without trailing `/`.
-        dirs: BTreeSet<String>,
+        dirs: BTreeMap<String, String>,
     },
+}
+
+/// An instruction covering a path, and why: its `applies_to` globs, or the line that
+/// mentions the path (e.g. "`.driver/manual.md` line 55 mentions `research/`").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cover {
+    pub instruction: InstructionRef,
+    pub why: String,
 }
 
 /// Which instructions cover a path: `applies_to` globs when an instruction has them,
@@ -343,16 +353,19 @@ impl Coverage {
                 }
                 if n > 0 {
                     if let Ok(gs) = b.build() {
-                        entries.push((r, CoverRule::Globs(gs)));
+                        let src = d.files.first().map(|f| f.path.as_str()).unwrap_or(&d.name);
+                        let why = format!("`{src}` applies to `{}`", d.applies_to.join("`, `"));
+                        entries.push((r, CoverRule::Globs(gs, why)));
                         continue;
                     }
                 }
             }
-            let mut files = BTreeSet::new();
-            let mut dirs = BTreeSet::new();
+            let mut files = BTreeMap::new();
+            let mut dirs = BTreeMap::new();
             for f in &d.files {
                 for m in deadref::extract_mentions(&f.text, f.mode) {
-                    let Mention::Path { text, .. } = m else { continue };
+                    let Mention::Path { text, line, .. } = m else { continue };
+                    let why = format!("`{}` line {line} mentions `{text}`", f.path);
                     let Some(cp) = deadref::clean_path(&text) else { continue };
                     let mut cands = Vec::new();
                     if cp.explicit {
@@ -374,20 +387,20 @@ impl Coverage {
                         match repo {
                             Some(idx) => {
                                 if idx.has_file(&c) {
-                                    files.insert(c);
+                                    files.entry(c).or_insert_with(|| why.clone());
                                     break;
                                 }
                                 if idx.has_dir(&c) {
-                                    dirs.insert(c);
+                                    dirs.entry(c).or_insert_with(|| why.clone());
                                     break;
                                 }
                             }
                             None => {
                                 let last = c.rsplit('/').next().unwrap_or(&c);
                                 if cp.dir || !last.contains('.') {
-                                    dirs.insert(c);
+                                    dirs.entry(c).or_insert_with(|| why.clone());
                                 } else {
-                                    files.insert(c);
+                                    files.entry(c).or_insert_with(|| why.clone());
                                 }
                                 break;
                             }
@@ -404,20 +417,28 @@ impl Coverage {
 
     /// Instructions covering a repository-relative path (`/` or `\` separators).
     pub fn covering(&self, path: &str) -> Vec<InstructionRef> {
+        self.covering_why(path).into_iter().map(|c| c.instruction).collect()
+    }
+
+    /// [`Self::covering`], with why each instruction covers the path.
+    pub fn covering_why(&self, path: &str) -> Vec<Cover> {
         let p = path.replace('\\', "/");
         let p = p.trim_start_matches("./");
         self.entries
             .iter()
-            .filter(|(_, rule)| match rule {
-                CoverRule::Globs(g) => g.is_match(p),
-                CoverRule::Paths { files, dirs } => {
-                    files.contains(p)
-                        || dirs
-                            .iter()
-                            .any(|d| p.len() > d.len() && p.starts_with(d.as_str()) && p.as_bytes()[d.len()] == b'/')
-                }
+            .filter_map(|(r, rule)| {
+                let why = match rule {
+                    CoverRule::Globs(g, why) => g.is_match(p).then(|| why.clone()),
+                    CoverRule::Paths { files, dirs } => files.get(p).cloned().or_else(|| {
+                        dirs.iter()
+                            .find(|(d, _)| {
+                                p.len() > d.len() && p.starts_with(d.as_str()) && p.as_bytes()[d.len()] == b'/'
+                            })
+                            .map(|(_, why)| why.clone())
+                    }),
+                }?;
+                Some(Cover { instruction: r.clone(), why })
             })
-            .map(|(r, _)| r.clone())
             .collect()
     }
 

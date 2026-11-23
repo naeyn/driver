@@ -779,10 +779,17 @@ impl ReviewView {
         // Backlog (parked).
         let card = cs.card_id.as_ref().and_then(|id| self.store.read(cx).card(id)).map(|c| c.title.clone());
         let choice = std::rc::Rc::new(std::cell::Cell::new(Column::Ready));
-        window.open_alert_dialog(cx, move |alert, _, cx| {
+        // Optional: with a reason the discard counts as a correction the audit learns from.
+        let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Why? (optional; a reason lets the audit learn from it)"));
+        let first = std::cell::Cell::new(true);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if first.replace(false) {
+                reason.read(cx).focus_handle(cx).focus(window, cx);
+            }
             let weak = weak.clone();
             let picked = choice.clone();
             let ask = card.is_some();
+            let why = reason.clone();
             let alert = alert
                 .title("Discard this changeset?")
                 .description(format!(
@@ -792,15 +799,17 @@ impl ReviewView {
                 .ok_text("Discard")
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
+                .child(div().mt_2().child(Input::new(&reason)))
                 .on_ok(move |_, _, cx| {
                     let card_to = ask.then(|| picked.get());
+                    let reason = Some(why.read(cx).value().trim().to_string()).filter(|r| !r.is_empty());
                     weak.update(cx, |this, cx| {
                         if this.deciding.is_some() {
                             return;
                         }
                         this.deciding = Some("Discarding…");
                         cx.notify();
-                        let fut = this.store.read(cx).core().discard(this.changeset_id.clone(), card_to);
+                        let fut = this.store.read(cx).core().discard(this.changeset_id.clone(), card_to, reason);
                         store::call_or(
                             &this.store,
                             cx,

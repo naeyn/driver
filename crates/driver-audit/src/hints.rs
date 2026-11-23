@@ -3,7 +3,9 @@
 //!
 //! Triggers:
 //! * a **correction** on a path that a guideline, skill or check covers
-//!   ([`Coverage`]: `applies_to` globs, else the paths its text mentions);
+//!   ([`Coverage`]: `applies_to` globs, else the paths its text mentions). The manual
+//!   guide is left out: it is for people working by hand and never reaches an agent,
+//!   so a correction of an agent says nothing about it;
 //! * **dead references** in the instructions;
 //! * a **session count**: every `hint_every_sessions` finished sessions since the last
 //!   such hint or audit.
@@ -277,22 +279,33 @@ fn after_audit(s: &Signal, last_audit_seq: i64) -> bool {
 pub fn compute_hints(input: &HintInput<'_>, state: &AuditState) -> Vec<Hint> {
     let mut out = Vec::new();
 
-    // corrections on covered paths, grouped by the set of covering instructions
-    let mut groups: BTreeMap<Vec<InstructionRef>, Vec<&Signal>> = BTreeMap::new();
+    // corrections on covered paths, grouped by the set of covering instructions; each
+    // group keeps why its instructions cover the paths (the mentioning line)
+    type Group<'s> = (Vec<&'s Signal>, BTreeSet<String>);
+    let mut groups: BTreeMap<Vec<InstructionRef>, Group<'_>> = BTreeMap::new();
     for s in input.signals {
         if s.kind != SignalKind::Correction || !after_audit(s, state.last_audit_seq) {
             continue;
         }
         let mut refs: BTreeSet<InstructionRef> = BTreeSet::new();
+        let mut why: BTreeSet<String> = BTreeSet::new();
         for p in &s.paths {
-            refs.extend(input.coverage.covering(p));
+            for c in input.coverage.covering_why(p) {
+                if c.instruction.kind == InstructionKind::ManualGuide {
+                    continue;
+                }
+                refs.insert(c.instruction);
+                why.insert(c.why);
+            }
         }
         if refs.is_empty() {
             continue;
         }
-        groups.entry(refs.into_iter().collect()).or_default().push(s);
+        let g = groups.entry(refs.into_iter().collect()).or_default();
+        g.0.push(s);
+        g.1.extend(why);
     }
-    for (refs, sigs) in groups {
+    for (refs, (sigs, why)) in groups {
         let key: Vec<String> = refs
             .iter()
             .map(|r| format!("{}:{}", kind_label(r.kind), r.name))
@@ -311,19 +324,22 @@ pub fn compute_hints(input: &HintInput<'_>, state: &AuditState) -> Vec<Hint> {
         let paths: BTreeSet<&String> = sigs.iter().flat_map(|s| s.paths.iter()).collect();
         let path_list: Vec<&str> = paths.iter().take(5).map(|p| p.as_str()).collect();
         let who = describe_refs(&refs);
+        let (is, it) = if refs.len() == 1 { ("is", "it") } else { ("are", "they") };
         out.push(Hint {
             id,
             trigger: HintTrigger::Correction {
                 covered_by: refs.clone(),
             },
-            title: format!("Corrections where {who} applies"),
+            title: format!("Corrections on files {who} {is} about"),
             summary: format!(
-                "{} correction{} ({new} new evidence) on {}{}. Latest: {}. An audit could update {who}.",
+                "{} correction{} ({new} new evidence) on {}{}. Latest: {}. {who} {is} about these files ({}{}), so {it} may need updating; an audit can check.",
                 sigs.len(),
                 if sigs.len() == 1 { "" } else { "s" },
                 path_list.join(", "),
                 if paths.len() > 5 { ", …" } else { "" },
                 clip(sigs.last().map(|s| s.summary.as_str()).unwrap_or(""), 200),
+                why.iter().take(3).cloned().collect::<Vec<_>>().join("; "),
+                if why.len() > 3 { "; …" } else { "" },
             ),
             evidence,
             signal_ids: sigs.iter().map(|s| s.id.clone()).collect(),
@@ -523,6 +539,76 @@ mod tests {
 
     fn sessions(n: usize) -> Vec<SessionId> {
         (0..n).map(|i| SessionId::from(format!("s{i}").as_str())).collect()
+    }
+
+    /// The manual guide never reaches an agent, so corrections on files it mentions
+    /// raise no hint; a guideline that mentions them does, saying which line matched.
+    #[test]
+    fn correction_hint_skips_the_manual_guide_and_says_why() {
+        let set = InstructionSet {
+            docs: vec![
+                InstructionDoc {
+                    kind: InstructionKind::ManualGuide,
+                    name: "manual".into(),
+                    files: vec![DocFile {
+                        path: ".driver/manual.md".into(),
+                        base_dir: ".driver".into(),
+                        text: "# Layout\n\n- `research/`: experiments\n- `web/src/components/`: UI\n".into(),
+                        mode: TextMode::Prose,
+                    }],
+                    applies_to: vec![],
+                    description: None,
+                    rule: None,
+                    problems: vec![],
+                },
+                InstructionDoc {
+                    kind: InstructionKind::Guideline,
+                    name: "web".into(),
+                    files: vec![DocFile {
+                        path: ".driver/guidelines/web.md".into(),
+                        base_dir: ".driver/guidelines".into(),
+                        text: "Intro.\n\nComponents live in `web/src/components/`.".into(),
+                        mode: TextMode::Prose,
+                    }],
+                    applies_to: vec![],
+                    description: None,
+                    rule: None,
+                    problems: vec![],
+                },
+            ],
+            checks_toml: None,
+        };
+        let cov = Coverage::build(&set, None);
+        let settings = AuditSettings::default();
+        let signals = vec![
+            correction("c1", "research/a.py", 5),
+            correction("c2", "web/src/components/B.tsx", 6),
+        ];
+        let input = HintInput {
+            signals: &signals,
+            coverage: &cov,
+            finished_sessions: &sessions(2),
+            settings: &settings,
+            now: "2026-11-23T00:00:00Z".into(),
+        };
+        let hints = compute_hints(&input, &AuditState::default());
+        assert_eq!(hints.len(), 1, "{hints:#?}");
+        let h = &hints[0];
+        assert_eq!(h.signal_ids, ["c2"]);
+        match &h.trigger {
+            HintTrigger::Correction { covered_by } => {
+                assert_eq!(covered_by.len(), 1);
+                assert_eq!(covered_by[0].kind, InstructionKind::Guideline);
+            }
+            t => panic!("{t:?}"),
+        }
+        assert_eq!(h.title, "Corrections on files guideline web is about");
+        assert!(
+            h.summary.contains("`.driver/guidelines/web.md` line 3 mentions `web/src/components/`"),
+            "{}",
+            h.summary
+        );
+        assert!(h.summary.contains("may need updating"), "{}", h.summary);
     }
 
     #[test]

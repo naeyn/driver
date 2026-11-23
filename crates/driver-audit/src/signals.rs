@@ -254,6 +254,11 @@ pub fn corrections(view: &LogView<'_>, extras: &Extras) -> Vec<Signal> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if by_path.is_empty() {
+                    // A discard without a reason says nothing an audit could learn
+                    // from (the work may be settled, parked or done elsewhere).
+                    if kind == CorrectionKind::Discarded && summary_text.is_none() {
+                        continue;
+                    }
                     let paths = if kind == CorrectionKind::Discarded {
                         sid.as_ref()
                             .map(|s| session_edited_paths(view, s))
@@ -266,6 +271,7 @@ pub fn corrections(view: &LogView<'_>, extras: &Extras) -> Vec<Signal> {
                         Some(t) => format!("{verb}: {}", clip(t, 120)),
                         None => format!("{verb} (changeset {})", changeset_id.as_str()),
                     };
+                    let note = summary.clone();
                     let (paths, sessions) = finish(paths, sid.iter().cloned().collect());
                     out.push(Signal {
                         id: short_id(&["correction", &e.seq.to_string(), ""]),
@@ -277,7 +283,7 @@ pub fn corrections(view: &LogView<'_>, extras: &Extras) -> Vec<Signal> {
                             tool: None,
                             text,
                         },
-                        evidence: vec![event_ev(e, sid.as_ref(), verb)],
+                        evidence: vec![event_ev(e, sid.as_ref(), &note)],
                         sessions,
                         paths,
                     });
@@ -307,9 +313,10 @@ pub fn corrections(view: &LogView<'_>, extras: &Extras) -> Vec<Signal> {
                             e,
                             sid.as_ref(),
                             &format!(
-                                "review comment{} on {}",
+                                "review comment{} on {}: {}",
                                 if bodies.len() > 1 { "s" } else { "" },
-                                p.as_deref().unwrap_or("the change")
+                                p.as_deref().unwrap_or("the change"),
+                                clip(&text, 120)
                             ),
                         )],
                         sessions,
@@ -1258,6 +1265,37 @@ mod tests {
         );
     }
 
+    /// A discard is a correction only with a reason: without one the work may be
+    /// settled, parked or done elsewhere, and there is nothing to learn from.
+    #[test]
+    fn discard_counts_only_with_a_reason() {
+        let mut log = Log::new();
+        log.start("s1", "C:/w/s1");
+        log.tool("s1", "t1", "Edit", json!({"file_path": "C:/w/s1/research/a.py"}));
+        log.turn("s1", "completed", 1000);
+        changeset(&mut log, "s1", "cs-1");
+        log.push(
+            None,
+            json!({"type": "review_recorded", "changeset_id": "cs-1",
+                   "review": {"outcome": "discarded", "revision": 1, "at": "2026-11-01T00:00:00Z"}}),
+        );
+        log.start("s2", "C:/w/s2");
+        log.tool("s2", "t2", "Edit", json!({"file_path": "C:/w/s2/research/b.py"}));
+        log.turn("s2", "completed", 1000);
+        changeset(&mut log, "s2", "cs-2");
+        log.push(
+            None,
+            json!({"type": "review_recorded", "changeset_id": "cs-2",
+                   "review": {"outcome": "discarded", "revision": 1, "at": "2026-11-01T00:00:00Z",
+                              "summary": "Wrong approach: use the demo parser"}}),
+        );
+        let sigs = corrections(&view_of(&log), &Extras::default());
+        assert_eq!(sigs.len(), 1, "{sigs:#?}");
+        assert_eq!(sigs[0].sessions, [SessionId::from("s2")]);
+        assert_eq!(sigs[0].paths, ["research/b.py"]);
+        assert!(sigs[0].summary.contains("Wrong approach"), "{}", sigs[0].summary);
+    }
+
     #[test]
     fn corrections_from_reviews_permissions_and_interrupts() {
         let mut log = Log::new();
@@ -1366,7 +1404,8 @@ mod tests {
         log.push(
             None,
             json!({"type": "review_recorded", "changeset_id": "cs-9",
-                   "review": {"outcome": "discarded", "revision": 1, "at": "2026-11-01T00:00:00Z"}}),
+                   "review": {"outcome": "discarded", "revision": 1, "at": "2026-11-01T00:00:00Z",
+                              "summary": "Not like this"}}),
         );
         log.push(
             None,

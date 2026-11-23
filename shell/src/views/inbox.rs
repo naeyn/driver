@@ -1040,8 +1040,10 @@ impl InboxView {
         let trigger = match &h.trigger {
             audit::HintTrigger::Correction { covered_by } if covered_by.is_empty() => "You corrected an agent on something no instruction covers.".to_string(),
             audit::HintTrigger::Correction { covered_by } => format!(
-                "You corrected an agent on something an instruction already covers ({}), so that instruction may not be working.",
-                covered_by.iter().map(|r| format!("{} {}", pm::instruction_kind(r.kind), r.name)).collect::<Vec<_>>().join(", ")
+                "You corrected an agent's work on files that {} {} about, so {} may need updating. The summary below says which line matched.",
+                covered_by.iter().map(|r| format!("{} {}", pm::instruction_kind(r.kind), r.name)).collect::<Vec<_>>().join(", "),
+                if covered_by.len() == 1 { "is" } else { "are" },
+                if covered_by.len() == 1 { "it" } else { "they" },
             ),
             audit::HintTrigger::DeadReference => "An instruction names a path, command or script that no longer exists.".to_string(),
             audit::HintTrigger::SessionCount { sessions } => format!("{sessions} sessions since the last audit."),
@@ -1050,6 +1052,36 @@ impl InboxView {
         let meta = div().text_sm().text_color(muted).child(format!("Raised {}{new}", crate::model::catalog::short_stamp(&h.raised_at))).into_any_element();
         let root = self.store.read(cx).project.as_ref().map(|p| p.root.clone());
         let evidence = evidence_list("hint", &h.evidence, root, cx);
+        // the sessions (cards) the evidence comes from, by title
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<SessionId> = h
+            .evidence
+            .iter()
+            .filter_map(|e| match &e.source {
+                audit::EvidenceSource::Event { session_id: Some(s), .. } | audit::EvidenceSource::Session { session_id: s } => Some(s.to_string()),
+                _ => None,
+            })
+            .filter(|s| seen.insert(s.clone()))
+            .collect();
+        let sessions: Vec<(SessionId, String)> = {
+            let store = self.store.read(cx);
+            ids.into_iter().filter_map(|id| store.sessions.iter().find(|s| s.id == id).map(|s| (id, s.title.clone()))).collect()
+        };
+        let mut on = v_flex().gap_1();
+        for (i, (id, title)) in sessions.into_iter().enumerate() {
+            on = on.child(
+                div()
+                    .id(SharedString::from(format!("hint-session-{i}")))
+                    .text_sm()
+                    .truncate()
+                    .cursor_pointer()
+                    .text_color(theme.link)
+                    .hover(|s| s.underline())
+                    .child(title)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::Go(Route::Session(id.clone()))))),
+            );
+        }
+        let has_sessions = !seen.is_empty();
         let focused = self.detail_focus.is_focused(window);
         v_flex()
 
@@ -1063,6 +1095,7 @@ impl InboxView {
             .child(self.detail_header(Icon::new(X::Lightbulb), theme.blue, h.title.clone(), meta, cx))
             .child(v_flex().gap_1p5().child(section_label("TRIGGER", cx)).child(div().text_sm().child(trigger)))
             .when(!h.summary.is_empty(), |d| d.child(div().text_sm().whitespace_normal().child(h.summary.clone())))
+            .when(has_sessions, |d| d.child(v_flex().gap_1p5().child(section_label("SESSIONS", cx)).child(on)))
             .child(v_flex().gap_1p5().child(section_label(format!("EVIDENCE ({})", h.evidence.len()), cx)).child(evidence))
             .child(
                 v_flex()

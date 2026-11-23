@@ -1921,7 +1921,7 @@ impl CoreClient for MockCore {
         ready(Ok(()))
     }
 
-    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()> {
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>, _reason: Option<String>) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(cs) = inner.remove_changeset(&changeset) else {
             return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));

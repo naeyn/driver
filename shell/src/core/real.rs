@@ -1404,10 +1404,10 @@ impl CoreClient for RealCore {
         .boxed()
     }
 
-    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()> {
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>, reason: Option<String>) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
-            let params = m::ReviewDiscardParams { changeset_id: changeset.into(), reason: None, card_to: card_to.map(convert::column_to_proto) };
+            let params = m::ReviewDiscardParams { changeset_id: changeset.into(), reason, card_to: card_to.map(convert::column_to_proto) };
             let c = inner.call::<m::ReviewDiscard>(params).await?;
             inner.upsert_changeset(&c);
             Ok(())

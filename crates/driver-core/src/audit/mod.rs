@@ -414,6 +414,26 @@ fn raise_hint(app: &App, p: &ProjectCtx, h: &Hint) {
         &format!("Audit hint: {}", util::one_line(&h.title, 120)),
     );
     let mut d = h.summary.trim().to_string();
+    // name the sessions (cards) the evidence comes from, not just their ids
+    let mut seen = std::collections::BTreeSet::new();
+    let titles: Vec<String> = h
+        .evidence
+        .iter()
+        .filter_map(|e| match &e.source {
+            driver_proto::audit::EvidenceSource::Event { session_id: Some(s), .. }
+            | driver_proto::audit::EvidenceSource::Session { session_id: s } => Some(s),
+            _ => None,
+        })
+        .filter(|s| seen.insert((*s).clone()))
+        .filter_map(|s| app.session(s).ok().map(|e| util::one_line(&e.snapshot().title, 80)))
+        .filter(|t| !t.is_empty())
+        .take(5)
+        .collect();
+    if !titles.is_empty() {
+        d.push_str(&format!("
+
+In: {}", titles.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ")));
+    }
     if !h.evidence.is_empty() {
         d.push_str("\n\nEvidence:\n");
         for e in h.evidence.iter().take(INBOX_EVIDENCE) {

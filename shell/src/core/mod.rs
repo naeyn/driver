@@ -109,7 +109,8 @@ pub trait CoreClient: Send + Sync + 'static {
     /// them.
     fn approve_and_merge(&self, changeset: ChangesetId, style: MergeStyle, message: Option<String>, stash_overlap: bool) -> CoreResult<()>;
     /// `card_to`: where the changeset's card goes (Ready, Backlog or Done; `None` = Ready).
-    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>) -> CoreResult<()>;
+    /// `reason`: why, in the user's words; it makes the discard a correction the audit learns from.
+    fn discard(&self, changeset: ChangesetId, card_to: Option<Column>, reason: Option<String>) -> CoreResult<()>;
     /// "Resolve in session" for a changeset that no longer merges cleanly: resumes its session
     /// (starting the process again if needed) with a prepared message naming the base branch
     /// and the conflicting files (`review.resolve_conflicts`). Returns the session.
