@@ -260,17 +260,32 @@ pub const BTW_SYSTEM_HINT: &str = "The user is asking a quick side question abou
 /// `MCP_CONNECTION_NONBLOCKING=0` (wait for every MCP server before the first turn) is
 /// deliberately not set: it waits for the user's claude.ai connectors too, about 3 s on
 /// each resume, and no failed first call to the bridge has been seen without it.
+///
+/// Without an advisor model the advisor tool is switched off ([`ADVISOR_OFF_ENV`]).
 pub fn spawn_env(spec: &SessionSpec) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = advisor_off(spec.advisor_model.as_deref()).into_iter().collect();
     let Some(id) = spec.resume.as_deref() else {
-        return Vec::new();
+        return env;
     };
-    let mut env = Vec::new();
     let failed = transcript_path(&spec.workspace, id).is_some_and(|p| ends_in_failed_request(&p));
     if !failed {
         env.push(("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into()));
         env.push(("CLAUDE_CODE_RESUME_REASON".into(), "user_resume".into()));
     }
     env
+}
+
+/// Switches the CLI's advisor tool off for one process. Leaving out `--advisor` is not
+/// enough: the CLI then takes the model the user saved with `/advisor` (`advisorModel`
+/// in their settings), so "no advisor" in Driver would still consult one. `--settings
+/// {"advisorModel": ""}` does not help either: an empty name picks the CLI's default
+/// advisor. The process spawner removes an inherited value first, so Driver's choice
+/// always decides.
+pub const ADVISOR_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL";
+
+/// The environment entry that turns the advisor off when `advisor` names no model.
+pub fn advisor_off(advisor: Option<&str>) -> Option<(String, String)> {
+    advisor.filter(|a| !a.trim().is_empty()).is_none().then(|| (ADVISOR_OFF_ENV.to_string(), "1".to_string()))
 }
 
 /// `<config>/projects/<encoded workspace>/<id>.jsonl`, else the first project folder
@@ -460,7 +475,8 @@ mod tests {
     #[test]
     fn resume_sets_resume_env_and_waits_for_mcp() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(spawn_env(&spec(dir.path(), Preset::Pair, None)).is_empty());
+        let fresh = spawn_env(&spec(dir.path(), Preset::Pair, None));
+        assert!(fresh.iter().all(|(k, _)| !k.starts_with("CLAUDE_CODE_RESUME")), "{fresh:?}");
         // no transcript found: resume as interrupted
         let env = spawn_env(&spec(dir.path(), Preset::Pair, Some("no-such-session-0000")));
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -685,6 +701,23 @@ mod tests {
         let a = build(&sp).unwrap().args.join(" ");
         assert!(a.contains("--resume abc"));
         assert!(a.contains("--model haiku --effort xhigh"));
+    }
+
+    #[test]
+    fn no_advisor_switches_the_tool_off() {
+        // The CLI would otherwise use the model saved with `/advisor`.
+        let dir = tempfile::tempdir().unwrap();
+        let mut sp = spec(dir.path(), Preset::Pair, None);
+        let off = |env: &[(String, String)]| env.iter().any(|(k, v)| k == ADVISOR_OFF_ENV && v == "1");
+        assert!(off(&spawn_env(&sp)), "no advisor: off");
+        sp.advisor_model = Some(" ".into());
+        assert!(off(&spawn_env(&sp)), "blank advisor: off");
+        sp.advisor_model = Some("fable".into());
+        assert!(!off(&spawn_env(&sp)), "an advisor is picked: left on");
+        sp.resume = Some("no-such-session-0000".into());
+        sp.advisor_model = None;
+        let env = spawn_env(&sp);
+        assert!(off(&env) && env.iter().any(|(k, _)| k == "CLAUDE_CODE_RESUME_REASON"), "{env:?}");
     }
 
     #[test]

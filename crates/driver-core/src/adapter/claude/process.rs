@@ -53,7 +53,9 @@ pub async fn spawn(
         .stderr(std::process::Stdio::piped())
         // A nested Claude Code session must not think it runs inside another one.
         .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        // Driver decides about the advisor (see `args::spawn_env`), not an inherited value.
+        .env_remove(super::args::ADVISOR_OFF_ENV);
     for (k, v) in env {
         cmd.env(k, v);
     }

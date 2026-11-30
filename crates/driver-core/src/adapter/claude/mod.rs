@@ -305,7 +305,9 @@ impl BackendAdapter for ClaudeAdapter {
             .bin()
             .ok_or_else(|| CoreError::backend(not_found_message()))?;
         let argv = args::btw_args(&q.backend_session_id, q.model.as_deref());
-        let started = process::spawn(&bin, argv, &q.workspace, Vec::new()).await?;
+        // A side answer never consults the advisor.
+        let env = args::advisor_off(None).into_iter().collect();
+        let started = process::spawn(&bin, argv, &q.workspace, env).await?;
         crate::adapter::collect_side_answer(started, &q.question, q.timeout)
             .await
             .map_err(|e| {
@@ -338,7 +340,8 @@ impl BackendAdapter for ClaudeAdapter {
             .bin()
             .ok_or_else(|| CoreError::backend(not_found_message()))?;
         let argv = args::one_shot_args(q.model.as_deref(), &q.system_hint);
-        let started = process::spawn(&bin, argv, &q.workspace, Vec::new()).await?;
+        let env = args::advisor_off(None).into_iter().collect();
+        let started = process::spawn(&bin, argv, &q.workspace, env).await?;
         crate::adapter::collect_side_answer(started, &q.prompt, q.timeout)
             .await
             .map_err(|e| {
