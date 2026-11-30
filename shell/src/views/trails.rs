@@ -837,6 +837,8 @@ impl TrailsView {
                 _ => text.to_string(),
             }
         };
+        // Under words cut at their height cap: says the rest is a click away.
+        let more = || h_flex().pt_0p5().gap_1().text_xs().text_color(muted).child(Icon::new(X::ChevronDown).xsmall()).child("Show more");
         let sys = |icon: X, text: String, color: Hsla| {
             h_flex().gap_1p5().text_xs().text_color(color).child(Icon::new(icon).xsmall()).child(text).into_any_element()
         };
@@ -938,6 +940,7 @@ impl TrailsView {
                         .border_color(theme.border)
                         .child(h_flex().gap_1p5().text_xs().text_color(muted).child(dot(pal.user).size(px(6.))).child(origin.label()))
                         .child(div().min_w_0().when(!full, |d| d.max_h(px(220.))).overflow_hidden().text_sm().child(TextView::markdown(("trail-user", *ix), typed(*ix, text))))
+                        .when(!full && clipped(text, 43, 10), |d| d.child(more()))
                         .into_any_element(),
                     Kind::Thinking { text, sub } => h_flex()
                         .items_start()
@@ -946,15 +949,26 @@ impl TrailsView {
                         .italic()
                         .text_color(muted)
                         .child(Icon::new(X::Brain).xsmall().text_color(if *sub { pal.agent } else { pal.think }))
-                        .child(div().flex_1().min_w_0().when(!full, |d| d.max_h(px(160.))).overflow_hidden().child(TextView::markdown(("trail-think", *ix), typed(*ix, text))))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().min_w_0().when(!full, |d| d.max_h(px(160.))).overflow_hidden().child(TextView::markdown(("trail-think", *ix), typed(*ix, text))))
+                                .when(!full && clipped(text, 50, 9), |d| d.child(more())),
+                        )
                         .into_any_element(),
-                    Kind::Reply { text, sub } => div()
+                    Kind::Reply { text, sub } => v_flex()
                         .min_w_0()
-                        .when(!full, |d| d.max_h(px(320.)))
-                        .overflow_hidden()
-                        .text_sm()
-                        .when(*sub, |d| d.pl_3().border_l_2().border_color(pal.agent.opacity(0.5)).text_color(muted))
-                        .child(TextView::markdown(("trail-reply", *ix), typed(*ix, text)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(!full, |d| d.max_h(px(320.)))
+                                .overflow_hidden()
+                                .text_sm()
+                                .when(*sub, |d| d.pl_3().border_l_2().border_color(pal.agent.opacity(0.5)).text_color(muted))
+                                .child(TextView::markdown(("trail-reply", *ix), typed(*ix, text))),
+                        )
+                        .when(!full && clipped(text, 46, 15), |d| d.child(more()))
                         .into_any_element(),
                     Kind::TurnEnded { completed, output_tokens } => h_flex()
                         .gap_2()
@@ -1502,13 +1516,16 @@ impl Render for TrailsView {
             .iter()
             .map(|e| {
                 let el = self.render_entry(e, cx);
-                let Entry::Item(ix) = e else { return el };
+                // Rows never shrink: in this scrolling column a row that clips its overflow
+                // would otherwise be squeezed to fit, cutting text and overlapping rows.
+                let Entry::Item(ix) = e else { return div().flex_none().w_full().min_w_0().child(el).into_any_element() };
                 let ix = *ix;
                 let it = &self.log.read(cx).items[ix];
                 let seq = it.seq;
                 let words = matches!(it.kind, Kind::User { .. } | Kind::Thinking { .. } | Kind::Reply { .. });
                 div()
                     .id(("trail-item", ix))
+                    .flex_none()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
@@ -1949,6 +1966,20 @@ impl Timeline {
         window.paint_quad(fill(Bounds { origin: point(hx - px(0.75), px(y0)), size: size(px(1.5), px(h)) }, self.ink.opacity(0.8)));
         circle(window, point(hx, px(y0 + 4.)), 3.5, self.ink);
     }
+}
+
+/// Whether `text` likely runs past `lines` lines of about `per_line` characters (the height
+/// cap of a log entry). An estimate: wrapped lines are counted from their length, and a
+/// blank line counts as one.
+fn clipped(text: &str, per_line: usize, lines: usize) -> bool {
+    let mut n = 0;
+    for l in text.lines() {
+        n += l.chars().count().div_ceil(per_line).max(1);
+        if n > lines {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
