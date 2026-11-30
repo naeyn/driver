@@ -958,6 +958,7 @@ pub async fn start(app: &Arc<App>, params: AuditStartParams) -> CoreResult<Sessi
             advisor_model: None,
             prompt: Some(brief),
             review_changeset: None,
+            goal: None,
         },
         SessionStartExtra {
             cards: None,

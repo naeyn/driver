@@ -1,6 +1,7 @@
 //! Usage: where the agents' context tokens went (`usage.summary`), for the project (a sidebar
 //! route) or one session (a dialog from the session header). Shares by source, the tools by
 //! tokens, tools described but never called, the result budget and the backend's totals.
+//! The project view also shows the account's plan limits (`usage.limits`): a bar per window.
 
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
@@ -24,6 +25,10 @@ pub struct UsageView {
     session: Option<SessionId>,
     summary: Option<UsageSummary>,
     loading: bool,
+    /// The plan limits (project view only); loaded apart from the summary, since asking the
+    /// backend takes a few seconds.
+    limits: Option<UsageLimits>,
+    limits_loading: bool,
     /// Why the last load failed (also reported as a toast).
     error: Option<String>,
     focus: FocusHandle,
@@ -39,12 +44,24 @@ impl Focusable for UsageView {
 
 impl UsageView {
     pub fn new(store: Entity<Store>, session: Option<SessionId>, cx: &mut Context<Self>) -> Self {
-        Self { store, session, summary: None, loading: false, error: None, focus: cx.focus_handle() }
+        Self { store, session, summary: None, loading: false, limits: None, limits_loading: false, error: None, focus: cx.focus_handle() }
     }
 
-    /// The view is shown: compute the summary (again). The core reads the event log on each call.
+    /// The view is shown: compute the summary (again). The core reads the event log on each
+    /// call; plan limits come from the core's cache when fresh.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.store.read(cx).project.is_none() || self.loading {
+        self.reload(false, cx);
+    }
+
+    /// The Refresh button: the summary, and the plan limits asked from the backend again.
+    fn reload(&mut self, ask_backend: bool, cx: &mut Context<Self>) {
+        if self.store.read(cx).project.is_none() {
+            return;
+        }
+        if self.session.is_none() {
+            self.load_limits(ask_backend, cx);
+        }
+        if self.loading {
             return;
         }
         self.loading = true;
@@ -67,6 +84,37 @@ impl UsageView {
                 cx.notify();
             },
         );
+    }
+
+    /// Plan limits, quietly: a core without `usage.limits` or a backend that cannot answer
+    /// leaves the section with its reason instead of raising a toast.
+    fn load_limits(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if self.limits_loading {
+            return;
+        }
+        self.limits_loading = true;
+        cx.notify();
+        let fut = self.store.read(cx).core().usage_limits(refresh);
+        cx.spawn(async move |this, cx| {
+            let r = fut.await;
+            this.update(cx, |this, cx| {
+                this.limits_loading = false;
+                this.limits = Some(match r {
+                    Ok(l) => l,
+                    Err(e) => UsageLimits {
+                        backend: driver_proto::BackendId::claude_code(),
+                        available: false,
+                        reason: Some(e.to_string()),
+                        plan: None,
+                        limits: Vec::new(),
+                        fetched_at: String::new(),
+                    },
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// One session's usage in a dialog (the session header's Usage button).
@@ -132,6 +180,44 @@ pub fn budget_line(b: &UsageBudget) -> String {
     }
 }
 
+/// When a limit resets, from `now` (seconds since the epoch): "resets in 2 h 10 min",
+/// "resets in 4 d", "reset 3 min ago". `None` without a readable time.
+pub fn resets_text(resets_at: Option<&str>, now: i64) -> Option<String> {
+    let t = crate::core::convert::parse_rfc3339(resets_at?)?;
+    let left = t - now;
+    if left <= 0 {
+        return Some(format!("reset {}", if left > -60 { "just now".into() } else { format!("{} min ago", (-left) / 60) }));
+    }
+    let m = (left + 59) / 60;
+    Some(match m {
+        0..=59 => format!("resets in {m} min"),
+        60..=2879 if m % 60 == 0 => format!("resets in {} h", m / 60),
+        60..=2879 => format!("resets in {} h {} min", m / 60, m % 60),
+        _ => format!("resets in {} d", (m + 720) / 1440),
+    })
+}
+
+/// How full a limit is: 0 fine, 1 getting close (70 % or the backend warns), 2 nearly out
+/// (90 %, or the backend says it is exceeded or critical).
+pub fn limit_level(l: &PlanLimit) -> u8 {
+    let said = l.severity.as_deref().unwrap_or("");
+    if l.percent >= 90.0 || matches!(said, "critical" | "exceeded" | "error" | "rejected") {
+        2
+    } else if l.percent >= 70.0 || matches!(said, "warning" | "allowed_warning") {
+        1
+    } else {
+        0
+    }
+}
+
+/// The section's note: "Max plan · Claude Code".
+pub fn plan_note(u: &UsageLimits) -> Option<String> {
+    let plan = u.plan.as_deref().filter(|p| !p.is_empty())?;
+    let mut chars = plan.chars();
+    let first = chars.next()?.to_uppercase();
+    Some(format!("{first}{} plan", chars.as_str()))
+}
+
 fn fmt_bytes(n: u64) -> String {
     match n {
         n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
@@ -161,6 +247,49 @@ impl UsageView {
             .min_w(px(96.))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).child(value))
+    }
+
+    /// One bar per plan limit, or why there are none.
+    fn render_limits(&self, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme();
+        let muted = t.muted_foreground;
+        let ask = Button::new("usage-limits-refresh")
+            .xsmall()
+            .ghost()
+            .icon(IconName::Redo)
+            .tooltip("Ask the backend again")
+            .loading(self.limits_loading)
+            .on_click(cx.listener(|this, _, _, cx| this.load_limits(true, cx)));
+        let note = self.limits.as_ref().and_then(plan_note);
+        let head = h_flex().gap_2().child(section_label("Plan limits", cx)).children(note.map(|n| div().text_xs().text_color(muted).child(n))).child(ask);
+        let body = match &self.limits {
+            None => div().text_sm().text_color(muted).child("Asking the backend…").into_any_element(),
+            Some(u) if !u.available || u.limits.is_empty() => {
+                div().text_sm().text_color(muted).child(u.reason.clone().unwrap_or_else(|| "The backend reported no plan limits.".into())).into_any_element()
+            }
+            Some(u) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                let mut rows = v_flex().gap_1p5();
+                for l in &u.limits {
+                    let color = match limit_level(l) {
+                        2 => t.danger,
+                        1 => warn_text(cx),
+                        _ => t.primary,
+                    };
+                    rows = rows.child(
+                        h_flex()
+                            .gap_3()
+                            .text_sm()
+                            .child(div().w(px(220.)).flex_none().truncate().child(l.label.clone()))
+                            .child(div().flex_1().h(px(8.)).rounded_full().bg(t.secondary).child(div().h_full().rounded_full().bg(color).w(relative((l.percent / 100.0).clamp(0.0, 1.0) as f32))))
+                            .child(div().w(px(44.)).flex_none().text_right().font_family(t.mono_font_family.clone()).child(format!("{:.0}%", l.percent)))
+                            .child(div().w(px(150.)).flex_none().text_xs().text_color(muted).child(resets_text(l.resets_at.as_deref(), now).unwrap_or_default())),
+                    );
+                }
+                rows.into_any_element()
+            }
+        };
+        v_flex().gap_1p5().child(head).child(body)
     }
 
     fn render_totals(s: &UsageSummary, cx: &App) -> Div {
@@ -305,7 +434,7 @@ impl Render for UsageView {
             .icon(IconName::Redo)
             .label("Refresh")
             .loading(self.loading)
-            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.reload(true, cx)));
 
         let body = match &self.summary {
             _ if !has_project => empty_state(X::Gauge, "No project open", "Open a project to see where its sessions' context went.", cx).into_any_element(),
@@ -331,6 +460,8 @@ impl Render for UsageView {
                 .child(div().id("usage-dialog-body").max_h(px(560.)).overflow_y_scroll().pr_2().child(body));
         }
         let subtitle = self.summary.as_ref().filter(|s| s.sessions > 0).map(|s| SharedString::from(format!("{} · ${:.2}", plural(s.sessions as usize, "session", "sessions"), s.totals.cost_usd)));
+        // Plan limits belong to the account, but are shown with a project like the rest.
+        let body = if has_project { v_flex().gap_5().child(self.render_limits(cx)).child(body).into_any_element() } else { body };
         v_flex()
             .id("usage-view")
             .track_focus(&self.focus)
@@ -362,6 +493,29 @@ mod tests {
         assert_eq!(budget_line(&b), "Budget: results over 25k tokens go to a file; nothing spilled.");
         let b = UsageBudget { max_tool_result_tokens: 0, spilled: 2, bytes_kept_out: 3 << 20 };
         assert_eq!(budget_line(&b), "Budget: results are never spilled (limit 0); 2 results spilled, keeping 3.0 MB out of context.");
+    }
+
+    #[test]
+    fn plan_limit_texts() {
+        let now = crate::core::convert::parse_rfc3339("2026-01-15T12:00:00Z").unwrap();
+        let at = |ts: &str| resets_text(Some(ts), now);
+        assert_eq!(at("2026-01-15T12:30:00Z").as_deref(), Some("resets in 30 min"));
+        assert_eq!(at("2026-01-15T14:00:00Z").as_deref(), Some("resets in 2 h"));
+        assert_eq!(at("2026-01-15T17:50:00.303392+00:00").as_deref(), Some("resets in 5 h 50 min"));
+        assert_eq!(at("2026-01-19T12:00:00Z").as_deref(), Some("resets in 4 d"));
+        assert_eq!(at("2026-01-15T11:50:00Z").as_deref(), Some("reset 10 min ago"));
+        assert_eq!(resets_text(None, now), None);
+        assert_eq!(at("soon"), None);
+
+        let u = fixtures::usage_limits();
+        assert_eq!(plan_note(&u).as_deref(), Some("Max plan"));
+        let odd = UsageLimits { plan: Some("éclair".into()), ..u.clone() };
+        assert_eq!(plan_note(&odd).as_deref(), Some("Éclair plan"));
+        let levels: Vec<u8> = u.limits.iter().map(limit_level).collect();
+        assert_eq!(levels, [0, 0, 1]);
+        let warned = PlanLimit { severity: Some("warning".into()), percent: 10.0, ..Default::default() };
+        assert_eq!(limit_level(&warned), 1);
+        assert!(u.limits.iter().all(|l| resets_text(l.resets_at.as_deref(), now).is_some()));
     }
 
     #[test]

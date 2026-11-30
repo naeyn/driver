@@ -100,6 +100,8 @@ pub struct App {
     shutdown_tx: watch::Sender<bool>,
     /// Set when [`App::shutdown`] has stopped every backend.
     stopped_tx: watch::Sender<bool>,
+    /// `usage.limits` answers by backend (see [`crate::usage::limits`]).
+    pub plan_limits: crate::usage::PlanCache,
 }
 
 const KV_AGREEMENT_JSON: &str = "agreement.json";
@@ -135,6 +137,7 @@ impl App {
             sessions: Mutex::new(HashMap::new()),
             shutdown_tx,
             stopped_tx,
+            plan_limits: Default::default(),
         })
     }
 
@@ -149,6 +152,7 @@ impl App {
                 let _ = self.registry.set_open(&e.id, false);
             }
         }
+        crate::awake::start(self);
         // Hourly retention pruning.
         let app = Arc::downgrade(self);
         let mut stop = self.shutdown_rx();
@@ -217,6 +221,10 @@ impl App {
             .find(|a| &a.id() == id)
             .cloned()
             .ok_or_else(|| CoreError::invalid_params(format!("unknown backend {id}")))
+    }
+
+    pub fn adapters(&self) -> &[Arc<dyn BackendAdapter>] {
+        &self.adapters
     }
 
     pub fn backends(&self) -> Vec<BackendInfo> {

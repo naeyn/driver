@@ -33,8 +33,8 @@ use crate::mcp::{
 use crate::permission::{Behavior, PermissionRequest};
 use crate::project::{MergeStyle, Project, ProjectSettings};
 use crate::question::QuestionRequest;
-use crate::review::{Changeset, QueueEntry, ReviewComment};
-use crate::session::{BackendInfo, Effort, HandoffBrief, Session, Usage, WorkspaceKind};
+use crate::review::{Changeset, QueueEntry, ReviewComment, ReviewGuideState};
+use crate::session::{BackendInfo, Effort, HandoffBrief, LimitAction, Session, Usage, WorkspaceKind};
 
 /// Ties a method name to its params and result types.
 pub trait Method {
@@ -236,6 +236,11 @@ methods! {
     ReviewGet = "review.get" (ChangesetRef) -> Changeset;
     /// Diff of the changeset against its merge base.
     ReviewDiff = "review.diff" (ChangesetRef) -> Diff;
+    /// The changeset's stored review guide, whether it is stale, being written or failed.
+    ReviewGuideGet = "review.guide" (ChangesetRef) -> ReviewGuideState;
+    /// Start writing (or rewriting) the review guide. Replies at once with `writing: true`;
+    /// `review.guide_done` follows.
+    ReviewWriteGuide = "review.write_guide" (ChangesetRef) -> ReviewGuideState;
     /// Request changes: the comments go to the same session as its next message.
     ReviewComments = "review.comment" (ReviewCommentParams) -> Changeset;
     /// Replace a file's content in the changeset; recorded as the user's own commit.
@@ -337,10 +342,26 @@ methods! {
     /// conversation read-only (it never changes the session or its transcript) and
     /// answers with `btw.done`. Works while the session is idle or mid-turn.
     SessionBtw = "session.btw" (SessionBtwParams) -> SessionBtwResult;
+    /// What happens at the reset of the usage limit that stopped the session's last
+    /// turn (`session.usage_limit`): `resume` arms a timer that resumes the session at
+    /// `fire_at`, `snooze` one that only says it can continue, `off` disarms it.
+    /// `invalid_state` when no usage limit stopped the session.
+    SessionLimitAction = "session.limit_action" (SessionLimitActionParams) -> Session;
+    /// "Edit from here": put an implementer worktree's files back to the state before
+    /// user message `seq` (the previous turn's checkpoint, or the base commit for the
+    /// first message) and, where the backend can, resume the conversation at that turn.
+    /// Returns the message text as a draft. `invalid_state` for shared checkouts (Pair,
+    /// Advisor), a busy or finished session, background tasks, a settled changeset or
+    /// a missing checkpoint.
+    SessionEditFrom = "session.edit_from" (SessionEditFromParams) -> SessionEditFromResult;
     /// Where context tokens went, per project or per session: shares by source, tool
     /// rows, tools described but never called, the result budget, backend totals.
     /// Computed from the event log on request.
     UsageSummaryGet = "usage.summary" (UsageSummaryParams) -> UsageSummary;
+    /// The account's plan limits as the backend reports them (share used of the current
+    /// session window and of the week, and when each resets). Answered from a cache a few
+    /// minutes old at most unless `refresh`; asking the backend takes a few seconds.
+    UsageLimitsGet = "usage.limits" (UsageLimitsParams) -> UsageLimits;
     /// External MCP servers (user only). Global and project servers as seen from the
     /// project, with state, tools and cost.
     McpList = "mcp.list" (ProjectRef) -> McpListResult;
@@ -642,6 +663,10 @@ pub struct SessionStartParams {
     /// of the user's uncommitted changes.
     #[serde(default)]
     pub review_changeset: Option<ChangesetId>,
+    /// A goal for the backend to keep working toward (Claude Code: `/goal <goal>`, sent
+    /// after the first turn). The shell offers the card's acceptance notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1548,6 +1573,33 @@ pub struct SessionBtwParams {
     pub question: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionLimitActionParams {
+    pub session_id: SessionId,
+    pub action: LimitAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionEditFromParams {
+    pub session_id: SessionId,
+    /// `seq` of the session's `user_message` event.
+    pub seq: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionEditFromResult {
+    pub session: Session,
+    /// The message's text, for the composer.
+    pub draft: String,
+    /// The checkpoint restored; `None`: the base commit.
+    #[serde(default)]
+    pub turn: Option<u32>,
+    pub conversation_rewound: bool,
+    /// Why the conversation was not rewound, when it was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionBtwResult {
     /// Matches `btw.done`.
@@ -1635,4 +1687,47 @@ pub struct UsageSummary {
     pub budget: UsageBudget,
     /// Sum of `turn_ended` usage in scope (backend numbers, not estimates).
     pub totals: Usage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsParams {
+    /// `None`: Claude Code when it is installed, else the first backend that reports limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendId>,
+    /// Ask the backend now instead of answering from the cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
+}
+
+/// One plan limit: a window of usage that resets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanLimit {
+    /// The backend's name for it: `session` (the rolling five hours), `weekly_all`,
+    /// `weekly_scoped` (one model), or another.
+    pub kind: String,
+    /// For people: "Current session", "This week", "This week, <model>".
+    pub label: String,
+    /// Share used, 0 to 100.
+    pub percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<crate::Timestamp>,
+    /// The backend's word for it (`normal`, `warning`, …), when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimits {
+    pub backend: BackendId,
+    /// The backend reported limits. `false` with `reason`: logged in with an API key, a
+    /// provider without plan limits, an older version, or the request failed.
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The plan's name as the backend gives it (e.g. `pro`, `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub limits: Vec<PlanLimit>,
+    /// When the backend was asked.
+    pub fetched_at: crate::Timestamp,
 }

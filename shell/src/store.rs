@@ -37,6 +37,8 @@ pub enum StoreEvent {
     InstructionsChanged,
     /// An import session's results are ready for confirmation.
     InitOutcome,
+    /// A changeset's review guide was written or failed: its review refetches the guide.
+    ReviewGuideDone { changeset_id: ChangesetId, error: Option<String> },
 }
 
 pub struct Store {
@@ -416,6 +418,10 @@ impl Store {
                 cx.emit(StoreEvent::InitOutcome);
             }
             CoreEvent::InitStatus(status) => self.init_status = status,
+            CoreEvent::ReviewGuideDone { changeset_id, error } => {
+                cx.emit(StoreEvent::ReviewGuideDone { changeset_id, error });
+                return false;
+            }
             CoreEvent::BtwDone(a) => {
                 match self.btw.values_mut().find(|c| c.btw_id.as_deref() == Some(a.btw_id.as_str())) {
                     Some(card) => card.answer = Some(a),
@@ -616,6 +622,11 @@ impl Store {
         self.inbox.len()
     }
 
+    /// The window title: what the project's sessions (and quick chat) need from you.
+    pub fn window_title(&self) -> String {
+        window_title(self.sessions.iter().chain(self.quick.active.as_ref()))
+    }
+
     pub fn permission_count(&self) -> usize {
         self.inbox.iter().filter(|i| matches!(i.kind, InboxKind::Permission(_))).count()
     }
@@ -794,6 +805,32 @@ pub fn needs_update(cs: &Changeset) -> bool {
     matches!(cs.mergeable, Mergeable::NeedsUpdate | Mergeable::Conflicts)
 }
 
+/// The window's title while nothing needs you or works.
+pub const APP_TITLE: &str = "Agentic Driver";
+
+/// "Needs approval" (a permission waits), "Needs input" (a question or plan waits),
+/// "Working (N)" (N sessions run), each followed by the app's name; otherwise the app's name.
+fn window_title<'a>(sessions: impl Iterator<Item = &'a Session>) -> String {
+    let (mut approval, mut input, mut working) = (false, false, 0);
+    for s in sessions {
+        match s.state {
+            SessionState::WaitingPermission => approval = true,
+            SessionState::WaitingAnswer => input = true,
+            SessionState::Starting | SessionState::Running => working += 1,
+            _ => {}
+        }
+    }
+    if approval {
+        format!("Needs approval · {APP_TITLE}")
+    } else if input {
+        format!("Needs input · {APP_TITLE}")
+    } else if working > 0 {
+        format!("Working ({working}) · {APP_TITLE}")
+    } else {
+        APP_TITLE.to_string()
+    }
+}
+
 /// [`Store::is_resolving`] over the store's parts.
 fn resolving_in(resolving: &std::collections::HashSet<ChangesetId>, sessions: &[Session], cs: &Changeset) -> bool {
     resolving.contains(&cs.id)
@@ -808,8 +845,26 @@ pub fn fire<V: 'static, T: 'static>(store: &Entity<Store>, cx: &mut Context<V>, 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit exports its own `test` attribute.
-    use super::{apply_checks, apply_proposal, checks_current, needs_update, resolving_in};
+    use super::{apply_checks, apply_proposal, checks_current, needs_update, resolving_in, window_title};
     use crate::core::*;
+
+    #[test]
+    fn window_title_names_what_needs_you_first() {
+        let mut sessions = fixtures::sessions();
+        let set = |sessions: &mut Vec<Session>, states: &[SessionState]| {
+            for (s, st) in sessions.iter_mut().zip(states.iter().copied().chain(std::iter::repeat(SessionState::Idle))) {
+                s.state = st;
+            }
+        };
+        set(&mut sessions, &[]);
+        assert_eq!(window_title(sessions.iter()), "Agentic Driver");
+        set(&mut sessions, &[SessionState::Running, SessionState::Starting, SessionState::InReview]);
+        assert_eq!(window_title(sessions.iter()), "Working (2) · Agentic Driver");
+        set(&mut sessions, &[SessionState::Running, SessionState::WaitingAnswer]);
+        assert_eq!(window_title(sessions.iter()), "Needs input · Agentic Driver");
+        set(&mut sessions, &[SessionState::WaitingAnswer, SessionState::WaitingPermission]);
+        assert_eq!(window_title(sessions.iter()), "Needs approval · Agentic Driver");
+    }
 
     #[test]
     fn checks_updates_follow_the_revision() {

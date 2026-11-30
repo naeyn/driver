@@ -470,6 +470,9 @@ pub fn message(app: &Arc<App>, p: &Arc<ProjectCtx>, params: PanelMessageParams) 
         )));
     }
     let sid = session_of(app, p, params.session_id.as_ref())?;
+    // The user sends the draft as their own message: it must not hide characters or run a
+    // slash command, expand `$` or mention a file by itself.
+    let text = &crate::untrusted::neutralize(text);
     app.record(
         p,
         sid.as_ref(),

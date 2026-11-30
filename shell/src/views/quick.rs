@@ -498,6 +498,8 @@ impl QuickChatView {
             (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => {
                 div().pl(px(20.)).child(tool_md(("q-tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx)).into_any_element()
             }
+            // Quick chats show everything: no folded groups.
+            (NodeKind::Tool { .. }, Part::Group { .. }) => div().into_any_element(),
             (NodeKind::TurnEnd { usage }, _) => h_flex()
                 .gap_1p5()
                 .text_xs()

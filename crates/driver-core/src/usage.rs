@@ -17,16 +17,18 @@
 //! its sessions. Panel calls and reads come from the user's panels, not an agent's
 //! context, and are left out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use driver_audit::skills::{list_skills, standing_tokens, SKILLS_DIR};
 use driver_proto::event::{Event, EventData};
 use driver_proto::gateway::ToolOp;
 use driver_proto::methods::{
-    UsageBudget, UsageShare, UsageShareKind, UsageSummary, UsageSummaryParams, UsageToolRow,
+    UsageBudget, UsageLimits, UsageLimitsParams, UsageShare, UsageShareKind, UsageSummary,
+    UsageSummaryParams, UsageToolRow,
 };
-use driver_proto::{SessionId, Usage};
+use driver_proto::{BackendId, SessionId, Usage};
 
 use crate::app::{App, ProjectCtx};
 use crate::error::{CoreError, CoreResult};
@@ -217,6 +219,70 @@ fn skill_tokens(p: &ProjectCtx) -> u64 {
 }
 
 /// `usage.summary`.
+/// How long a `usage.limits` answer is served from the cache.
+pub const PLAN_LIMITS_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a failed or empty answer is (so a logged-out CLI is not started on every ask).
+pub const PLAN_LIMITS_FAILED_TTL: Duration = Duration::from_secs(60);
+
+/// Answers of `usage.limits` by backend, with when they were asked. One ask at a time:
+/// callers wait for a running one and get its answer.
+pub type PlanCache = tokio::sync::Mutex<HashMap<BackendId, (Instant, UsageLimits)>>;
+
+/// `usage.limits`: the account's plan limits from the backend (by default Claude Code),
+/// from the cache when fresh. A backend that cannot answer gives `available: false` and
+/// the reason, not an error; an unknown backend is an error.
+pub async fn limits(app: &Arc<App>, params: UsageLimitsParams) -> CoreResult<UsageLimits> {
+    let adapter = match &params.backend {
+        Some(id) => Some(app.adapter(id)?),
+        None => {
+            let reporting = || app.adapters().iter().filter(|a| a.reports_plan_limits() && a.info().available);
+            reporting()
+                .find(|a| a.id() == BackendId::claude_code())
+                .or_else(|| reporting().next())
+                .cloned()
+        }
+    };
+    let Some(adapter) = adapter.filter(|a| a.reports_plan_limits()) else {
+        return Ok(UsageLimits {
+            backend: params.backend.unwrap_or_else(BackendId::claude_code),
+            available: false,
+            reason: Some("No installed backend reports plan limits.".into()),
+            plan: None,
+            limits: Vec::new(),
+            fetched_at: crate::util::now(),
+        });
+    };
+    let id = adapter.id();
+    let mut cache = app.plan_limits.lock().await;
+    if !params.refresh {
+        if let Some((at, u)) = cache.get(&id) {
+            let ttl = if u.available { PLAN_LIMITS_TTL } else { PLAN_LIMITS_FAILED_TTL };
+            if at.elapsed() < ttl {
+                return Ok(u.clone());
+            }
+        }
+    }
+    let u = match adapter.plan_limits().await {
+        Ok(mut u) => {
+            u.backend = id.clone();
+            u
+        }
+        Err(e) => {
+            tracing::info!(backend = %id, "plan limits: {e}");
+            UsageLimits {
+                backend: id.clone(),
+                available: false,
+                reason: Some(e.to_string()),
+                plan: None,
+                limits: Vec::new(),
+                fetched_at: crate::util::now(),
+            }
+        }
+    };
+    cache.insert(id, (Instant::now(), u.clone()));
+    Ok(u)
+}
+
 pub async fn summary(app: &Arc<App>, params: UsageSummaryParams) -> CoreResult<UsageSummary> {
     let p = app.project(&params.project_id)?;
     crate::review::blocking(move || {

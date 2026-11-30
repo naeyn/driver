@@ -124,6 +124,17 @@ impl Store {
         Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
     }
 
+    /// How many events of `kind` the session has with `seq <= up_to`.
+    pub fn count_kind(&self, session: &SessionId, kind: &str, up_to: i64) -> CoreResult<u32> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = ? AND seq <= ?",
+            rusqlite::params![session.as_str(), kind, up_to],
+            |r| r.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
     /// Events with `seq > after_seq`, oldest first.
     pub fn query(
         &self,

@@ -14,7 +14,9 @@
 //! The review flow itself (turn end → changeset, comments, approve, discard, re-test)
 //! is in [`flow`].
 
+pub mod checkpoint;
 pub mod flow;
+pub mod guide;
 pub mod propagate;
 
 use std::path::{Path, PathBuf};
@@ -492,7 +494,39 @@ impl Git {
             .prune_snapshots(max_age)
             .map_err(map_git_error)?
             .len();
-        Ok(a + b)
+        // Checkpoints live as long as their session's worktree or branch; only those
+        // left behind by a crash are pruned here.
+        let c = self
+            .repo
+            .prune_orphan_checkpoints()
+            .map_err(map_git_error)?
+            .len();
+        Ok(a + b + c)
+    }
+
+    /// Checkpoint the session worktree as it is on disk after `turn` (never touches its
+    /// index or branch). `resume_at` is where the conversation can be resumed.
+    pub fn checkpoint(&self, sid: &str, turn: u32, resume_at: Option<&str>) -> CoreResult<dg::Checkpoint> {
+        self.repo.checkpoint(sid, turn, resume_at).map_err(map_git_error)
+    }
+
+    /// The checkpoint of `turn`, if one was taken.
+    pub fn get_checkpoint(&self, sid: &str, turn: u32) -> CoreResult<Option<dg::Checkpoint>> {
+        match self.repo.get_checkpoint(sid, turn) {
+            Ok(c) => Ok(Some(c)),
+            Err(dg::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(map_git_error(e)),
+        }
+    }
+
+    /// Make the session worktree's files match `rev`; index and branch stay. Returns
+    /// how many files were written and removed.
+    pub fn restore_worktree_to(&self, sid: &str, rev: &str) -> CoreResult<(usize, usize)> {
+        let (w, r) = self
+            .repo
+            .restore_worktree_to(sid, rev)
+            .map_err(map_git_error)?;
+        Ok((w.len(), r.len()))
     }
 
     pub fn scan_leftovers(&self, target: &str, worktrees_root: &Path) -> CoreResult<LeftoverScan> {

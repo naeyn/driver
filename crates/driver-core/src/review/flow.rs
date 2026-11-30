@@ -616,6 +616,9 @@ fn comments_message(
     if !comments.is_empty() {
         m.push('\n');
     }
+    // Quoted lines are the agent's own file content: framed as data.
+    let quotes = crate::untrusted::Frame::new("your changed files, quoted");
+    let mut quoted = false;
     for c in comments {
         match comment_line(diff, c) {
             Some((line, old, text)) => {
@@ -628,7 +631,8 @@ fn comments_message(
                 if let Some(t) = text {
                     // The blank line ends the quote, so markdown does not run the comment
                     // into it.
-                    m.push_str(&format!("  > {}\n\n", util::one_line(&t, 200)));
+                    m.push_str(&format!("  > {}\n\n", quotes.wrap_inline(&util::one_line(&t, 200))));
+                    quoted = true;
                 }
             }
             None => m.push_str(&format!("- {} (whole file)\n", c.path)),
@@ -636,6 +640,11 @@ fn comments_message(
         for l in c.body.trim().lines() {
             m.push_str(&format!("  {l}\n"));
         }
+    }
+    if quoted {
+        m.push('\n');
+        m.push_str(&quotes.note());
+        m.push('\n');
     }
     m.push_str("\nAddress these comments in your worktree, then end your turn. Your changes go back to the review queue automatically.");
     m
@@ -913,6 +922,7 @@ pub async fn approve(app: &Arc<App>, params: ReviewApproveParams) -> CoreResult<
     if let Some(s) = &session {
         sessions::halt(app, s, SessionState::Finished, "changeset merged").await;
         let _ = p.store.kv_delete(&format!("takeover:{}", s.id));
+        crate::settle::for_session(app, s, "merged").await;
     }
     let git = p.git.clone();
     let sid = cs_sid(&cs);
@@ -1072,6 +1082,9 @@ pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<
     if let Some(s) = &session {
         sessions::halt(app, s, SessionState::Finished, "changeset discarded").await;
         let _ = p.store.kv_delete(&format!("takeover:{}", s.id));
+        if card_to == CardState::Done {
+            crate::settle::for_session(app, s, "card done").await;
+        }
     }
     let git = p.git.clone();
     let sid = cs_sid(&cs);

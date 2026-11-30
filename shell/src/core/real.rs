@@ -432,6 +432,12 @@ impl Inner {
                     }));
                 }
             }
+            "review.guide_done" => {
+                let Some(n) = parse::<p::notifications::ReviewGuideDoneParams>(method, params) else { return };
+                if self.mirror.lock().ours(&n.project_id) {
+                    self.emit(CoreEvent::ReviewGuideDone { changeset_id: n.changeset_id.0, error: n.error });
+                }
+            }
             "session.draft" => {
                 let Some(n) = parse::<p::notifications::SessionDraftParams>(method, params) else { return };
                 if self.mirror.lock().ours(&n.project_id) {
@@ -1161,6 +1167,7 @@ impl CoreClient for RealCore {
                 advisor_model: Some(request.advisor_model.unwrap_or_default()),
                 prompt: request.extra_prompt.filter(|p| !p.trim().is_empty()),
                 review_changeset: None,
+                goal: request.goal.filter(|g| !g.trim().is_empty()),
             };
             let reverse = request.create_cards && params.card_id.is_none();
             let s = if reverse || request.permission_classifier.is_some() {
@@ -1245,6 +1252,28 @@ impl CoreClient for RealCore {
         async move {
             let r = inner.call::<m::SessionBtw>(m::SessionBtwParams { session_id: session.into(), question }).await?;
             Ok(r.btw_id)
+        }
+        .boxed()
+    }
+
+    fn set_limit_action(&self, session: SessionId, action: LimitAction) -> CoreResult<()> {
+        let inner = self.inner.clone();
+        async move {
+            let s = inner
+                .call::<m::SessionLimitAction>(m::SessionLimitActionParams { session_id: session.into(), action })
+                .await?;
+            inner.upsert_session(s);
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn edit_from(&self, session: SessionId, seq: i64) -> CoreResult<EditFrom> {
+        let inner = self.inner.clone();
+        async move {
+            let r = inner.call::<m::SessionEditFrom>(m::SessionEditFromParams { session_id: session.into(), seq }).await?;
+            inner.upsert_session(r.session);
+            Ok(EditFrom { draft: r.draft, conversation_rewound: r.conversation_rewound, note: r.note })
         }
         .boxed()
     }
@@ -1352,6 +1381,14 @@ impl CoreClient for RealCore {
     fn changeset_diff(&self, changeset: ChangesetId) -> CoreResult<ChangesetDiff> {
         let fut = self.inner.call::<m::ReviewDiff>(m::ChangesetRef { changeset_id: changeset.into() });
         async move { Ok(ChangesetDiff { files: crate::model::diff::from_proto(&fut.await?) }) }.boxed()
+    }
+
+    fn review_guide(&self, changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        self.inner.call::<m::ReviewGuideGet>(m::ChangesetRef { changeset_id: changeset.into() }).boxed()
+    }
+
+    fn write_review_guide(&self, changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        self.inner.call::<m::ReviewWriteGuide>(m::ChangesetRef { changeset_id: changeset.into() }).boxed()
     }
 
     fn request_changes(&self, changeset: ChangesetId, comments: Vec<ReviewComment>, summary: Option<String>) -> CoreResult<()> {
@@ -1691,6 +1728,11 @@ impl CoreClient for RealCore {
     fn usage_summary(&self, session: Option<SessionId>) -> CoreResult<UsageSummary> {
         let inner = self.inner.clone();
         async move { Ok(inner.call::<m::UsageSummaryGet>(m::UsageSummaryParams { project_id: inner.project_id()?, session_id: session.map(Into::into) }).await?) }.boxed()
+    }
+
+    fn usage_limits(&self, refresh: bool) -> CoreResult<UsageLimits> {
+        let inner = self.inner.clone();
+        async move { Ok(inner.call::<m::UsageLimitsGet>(m::UsageLimitsParams { backend: None, refresh }).await?) }.boxed()
     }
 
     fn skill_get(&self, name: String, scope: Option<audit::SkillScope>) -> CoreResult<Vec<audit::ProposalFile>> {

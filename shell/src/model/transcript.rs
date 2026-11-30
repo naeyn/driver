@@ -1,8 +1,10 @@
 //! Session transcript model: folds `TranscriptEvent`s into a tree (subagent activity nests under
 //! the tool call that started it) and flattens it into rows for a virtual list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
 
 use crate::core::{TranscriptEvent, Usage};
 
@@ -30,6 +32,40 @@ pub enum Part {
     Main,
     /// The result of a tool call with nested activity, shown after its children.
     ToolResult,
+    /// A run of `count` top-level nodes the [`Visibility`] hides, starting at the row's node:
+    /// one summary line ("Ran cargo test ×3, edited 4 files"). `open`: the user expanded it,
+    /// and its nodes follow as rows.
+    Group { count: usize, open: bool },
+}
+
+/// How much of the agent's work the transcript shows. Calls still running (a permission or
+/// a question waits on them), failed calls and notices always show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// Every tool call and thinking block.
+    #[default]
+    All,
+    /// Tool calls that succeeded fold into summary lines.
+    HideSuccessful,
+    /// Tool calls and thinking fold into summary lines.
+    HideTools,
+    /// Only your messages, the agent's answer at the end of each turn, and what needs you:
+    /// tool calls, thinking and the agent's notes between calls fold into summary lines.
+    Focus,
+}
+
+impl Visibility {
+    pub const ALL: [Visibility; 4] = [Visibility::All, Visibility::HideSuccessful, Visibility::HideTools, Visibility::Focus];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Visibility::All => "Show all",
+            Visibility::HideSuccessful => "Hide successful tool calls",
+            Visibility::HideTools => "Hide all tool calls",
+            Visibility::Focus => "Focus",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +98,9 @@ pub struct Transcript {
     seqs: Vec<(i64, usize)>,
     /// Background tasks by id, with their label, for the line when they finish.
     background: HashMap<String, String>,
+    visibility: Visibility,
+    /// Folded groups the user expanded, by their first node.
+    expanded: HashSet<usize>,
 }
 
 impl Transcript {
@@ -118,16 +157,29 @@ impl Transcript {
         (i > 0).then(|| self.seqs[i - 1].1)
     }
 
-    /// Opens every ancestor of `node` so it has a row; returns the row changes and its row.
+    /// The project seq an event of `node` was folded at first (user messages: the seq to edit
+    /// from).
+    pub fn seq_of(&self, node: usize) -> Option<i64> {
+        self.seqs.iter().find(|&&(_, n)| n == node).map(|&(s, _)| s)
+    }
+
+    /// Opens every ancestor of `node` (and the folded group it is in) so it has a row;
+    /// returns the row changes and its row.
     pub fn reveal(&mut self, node: usize) -> (RowUpdate, Option<usize>) {
         let mut touched = Vec::new();
+        let mut root = node;
         let mut p = self.nodes.get(node).and_then(|n| n.parent);
         while let Some(ix) = p {
             if !self.is_open(ix) {
                 self.open.insert(ix, true);
                 touched.push(ix);
             }
+            root = ix;
             p = self.nodes[ix].parent;
+        }
+        if let Some(first) = self.nodes.get(root).and_then(|_| self.group_start(root)) {
+            self.expanded.insert(first);
+            touched.push(first);
         }
         let up = self.refresh(touched);
         let row = self.rows.iter().position(|r| r.node == node && r.part == Part::Main);
@@ -175,6 +227,144 @@ impl Transcript {
         let open = !self.is_open(node);
         self.open.insert(node, open);
         self.refresh(vec![node])
+    }
+
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    /// Shows the transcript at another [`Visibility`]; expanded groups fold again.
+    pub fn set_visibility(&mut self, v: Visibility) -> RowUpdate {
+        self.visibility = v;
+        self.expanded.clear();
+        self.refresh(Vec::new())
+    }
+
+    /// Expands or folds the group starting at `first` (a [`Part::Group`] row's node).
+    pub fn toggle_group(&mut self, first: usize) -> RowUpdate {
+        if !self.expanded.remove(&first) {
+            self.expanded.insert(first);
+        }
+        self.refresh(vec![first])
+    }
+
+    /// The top-level nodes of the group starting at `first`.
+    pub fn group_members(&self, first: usize, count: usize) -> Vec<usize> {
+        match self.roots.binary_search(&first) {
+            Ok(i) => self.roots[i..(i + count).min(self.roots.len())].to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// One line for a folded group: "Ran cargo test ×3, edited 4 files, thought".
+    pub fn group_summary(&self, first: usize, count: usize) -> String {
+        let mut commands: Vec<(String, usize)> = Vec::new();
+        let mut edited: Vec<String> = Vec::new();
+        let mut read: Vec<String> = Vec::new();
+        let (mut searches, mut agents, mut notes, mut thought) = (0, 0, 0, false);
+        let mut other: Vec<(String, usize)> = Vec::new();
+        let bump = |list: &mut Vec<(String, usize)>, key: String| match list.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n += 1,
+            None => list.push((key, 1)),
+        };
+        for ix in self.group_members(first, count) {
+            match &self.nodes[ix].kind {
+                NodeKind::Tool { name, input, .. } => {
+                    let what = tool_summary_line(name, input);
+                    match name.as_str() {
+                        "Bash" | "PowerShell" => bump(&mut commands, clip_to(&what, 48)),
+                        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                            if !edited.contains(&what) {
+                                edited.push(what);
+                            }
+                        }
+                        "Read" => {
+                            if !read.contains(&what) {
+                                read.push(what);
+                            }
+                        }
+                        "Grep" | "Glob" => searches += 1,
+                        "Task" | "Agent" => agents += 1,
+                        _ => bump(&mut other, short_tool_name(name)),
+                    }
+                }
+                NodeKind::Thinking { .. } => thought = true,
+                NodeKind::Assistant { .. } => notes += 1,
+                _ => {}
+            }
+        }
+        let times = |n: usize| if n > 1 { format!(" ×{n}") } else { String::new() };
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+        let mut parts: Vec<String> = Vec::new();
+        if commands.len() <= 2 {
+            parts.extend(commands.iter().map(|(c, n)| format!("ran {c}{}", times(*n))));
+        } else {
+            parts.push(format!("ran {} commands", commands.iter().map(|(_, n)| n).sum::<usize>()));
+        }
+        if !edited.is_empty() {
+            parts.push(format!("edited {}", plural(edited.len(), "file", "files")));
+        }
+        if !read.is_empty() {
+            parts.push(format!("read {}", plural(read.len(), "file", "files")));
+        }
+        if searches > 0 {
+            parts.push(if searches == 1 { "searched once".into() } else { format!("searched {searches} times") });
+        }
+        if agents > 0 {
+            parts.push(format!("ran {}", plural(agents, "subagent", "subagents")));
+        }
+        parts.extend(other.iter().map(|(name, n)| format!("{name}{}", times(*n))));
+        if notes > 0 {
+            parts.push(plural(notes, "note", "notes"));
+        }
+        if thought {
+            parts.push("thought".into());
+        }
+        let line = parts.join(", ");
+        let mut chars = line.chars();
+        match chars.next() {
+            Some(c) => c.to_uppercase().chain(chars).collect(),
+            None => line,
+        }
+    }
+
+    /// Whether the [`Visibility`] folds top-level node `ix` into a group.
+    fn folds(&self, ix: usize) -> bool {
+        let kind = &self.nodes[ix].kind;
+        match (self.visibility, kind) {
+            (Visibility::All, _) => false,
+            (_, NodeKind::Tool { result: None, .. } | NodeKind::Tool { is_error: true, .. }) => false,
+            (_, NodeKind::Tool { .. }) => true,
+            (Visibility::HideTools | Visibility::Focus, NodeKind::Thinking { .. }) => true,
+            (Visibility::Focus, NodeKind::Assistant { .. }) => !self.is_last_word(ix),
+            _ => false,
+        }
+    }
+
+    /// An agent message with no tool call or other message after it in its turn: the answer.
+    fn is_last_word(&self, ix: usize) -> bool {
+        let Ok(at) = self.roots.binary_search(&ix) else { return true };
+        for &r in &self.roots[at + 1..] {
+            match &self.nodes[r].kind {
+                NodeKind::Tool { .. } | NodeKind::Assistant { .. } => return false,
+                NodeKind::User { .. } | NodeKind::TurnEnd { .. } => return true,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// The first node of the folded group top-level node `root` is in.
+    fn group_start(&self, root: usize) -> Option<usize> {
+        if !self.folds(root) {
+            return None;
+        }
+        let at = self.roots.binary_search(&root).ok()?;
+        let mut first = at;
+        while first > 0 && self.folds(self.roots[first - 1]) {
+            first -= 1;
+        }
+        Some(self.roots[first])
     }
 
     /// Opens or closes every tool call and thinking block.
@@ -290,10 +480,29 @@ impl Transcript {
 
     fn flatten(&self) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.nodes.len());
+        let mut group: Vec<usize> = Vec::new();
         for &r in &self.roots {
+            if self.folds(r) {
+                group.push(r);
+                continue;
+            }
+            self.flush_group(&mut group, &mut rows);
             self.flatten_into(r, 0, &mut rows);
         }
+        self.flush_group(&mut group, &mut rows);
         rows
+    }
+
+    fn flush_group(&self, group: &mut Vec<usize>, rows: &mut Vec<Row>) {
+        let Some(&first) = group.first() else { return };
+        let open = self.expanded.contains(&first);
+        rows.push(Row { node: first, depth: 0, part: Part::Group { count: group.len(), open } });
+        if open {
+            for &ix in group.iter() {
+                self.flatten_into(ix, 0, rows);
+            }
+        }
+        group.clear();
     }
 
     fn flatten_into(&self, ix: usize, depth: usize, rows: &mut Vec<Row>) {
@@ -315,6 +524,20 @@ impl Transcript {
 /// Compact one-line summary of a tool input, e.g. the command or file path.
 pub fn tool_summary(name: &str, input: &str) -> String {
     clip_summary(&tool_summary_line(name, input))
+}
+
+/// At most `max` characters of `s`, with an ellipsis when cut.
+fn clip_to(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+/// `mcp__driver__board_get` → `board_get`: the part of a tool name a summary needs.
+fn short_tool_name(name: &str) -> String {
+    name.rsplit("__").next().unwrap_or(name).to_string()
 }
 
 /// At most 120 characters of a summary line.
@@ -388,6 +611,8 @@ mod seq_tests {
         ]);
         assert_eq!(t.node_at_seq(9), None);
         assert_eq!(t.node_at_seq(10), Some(0));
+        assert_eq!(t.seq_of(0), Some(10), "a user message's seq, for Edit from here");
+        assert_eq!(t.seq_of(1), Some(11), "a block keeps its first seq");
         assert_eq!(t.node_at_seq(12), Some(1), "deltas stay on their block");
         assert_eq!(t.node_at_seq(14), Some(3));
         assert_eq!(t.node_at_seq(99), Some(3), "a later seq of another kind maps to the last node");
@@ -500,6 +725,138 @@ mod tests {
         let u = t.total_usage();
         assert!((u.cost_usd - 0.58).abs() < 1e-9);
         assert_eq!(usage_line(&Usage { input_tokens: 48_211, output_tokens: 3_904, cache_read_tokens: 0, cost_usd: 0.31, duration_ms: 74_000 }), "48.2k in · 3.9k out · $0.31 · 1m 14s");
+    }
+
+    fn call(id: &str, name: &str, input: &str) -> TranscriptEvent {
+        TranscriptEvent::ToolCallStarted { call_id: id.into(), parent: None, name: name.into(), input: input.into() }
+    }
+
+    fn done(id: &str, is_error: bool) -> TranscriptEvent {
+        TranscriptEvent::ToolCallFinished { call_id: id.into(), result: "out".into(), is_error }
+    }
+
+    fn user(text: &str) -> TranscriptEvent {
+        TranscriptEvent::UserMessage { id: text.into(), text: text.into() }
+    }
+
+    fn turn_end() -> TranscriptEvent {
+        TranscriptEvent::TurnEnded { usage: Usage::default() }
+    }
+
+    fn parts(t: &Transcript) -> Vec<String> {
+        t.rows()
+            .iter()
+            .map(|r| match (r.part, &t.node(r.node).kind) {
+                (Part::Group { count, open }, _) => format!("group{count}{}:{}", if open { "+" } else { "" }, t.group_summary(r.node, count)),
+                (_, NodeKind::User { text }) => format!("user:{text}"),
+                (_, NodeKind::Assistant { text }) => format!("text:{text}"),
+                (_, NodeKind::Thinking { .. }) => "thinking".into(),
+                (_, NodeKind::Tool { name, .. }) => format!("tool:{name}"),
+                (_, NodeKind::TurnEnd { .. }) => "end".into(),
+                (_, NodeKind::System { text }) => format!("system:{text}"),
+            })
+            .collect()
+    }
+
+    fn work() -> Vec<TranscriptEvent> {
+        let test = r#"{"command": "cargo test"}"#;
+        vec![
+            user("fix it"),
+            TranscriptEvent::Thinking { id: "th".into(), parent: None, delta: "hmm".into() },
+            ev_text("a1", None, "Looking."),
+            call("c1", "Bash", test),
+            done("c1", false),
+            call("c2", "Edit", r#"{"file_path": "a.rs"}"#),
+            done("c2", false),
+            call("c3", "Edit", r#"{"file_path": "b.rs"}"#),
+            done("c3", false),
+            call("c4", "Edit", r#"{"file_path": "a.rs"}"#),
+            done("c4", false),
+            call("c5", "Bash", test),
+            done("c5", false),
+            call("c6", "Bash", test),
+            done("c6", true),
+            call("c7", "Bash", test),
+            done("c7", false),
+            ev_text("a2", None, "Fixed."),
+            turn_end(),
+        ]
+    }
+
+    #[test]
+    fn visibility_folds_runs_into_summaries() {
+        let mut t = Transcript::new(work());
+        assert_eq!(t.rows().len(), 12, "all shows everything");
+
+        t.set_visibility(Visibility::HideSuccessful);
+        assert_eq!(
+            parts(&t),
+            vec![
+                "user:fix it",
+                "thinking",
+                "text:Looking.",
+                "group5:Ran cargo test ×2, edited 2 files",
+                "tool:Bash",
+                "group1:Ran cargo test",
+                "text:Fixed.",
+                "end",
+            ],
+            "the failed call stays"
+        );
+
+        t.set_visibility(Visibility::HideTools);
+        assert_eq!(parts(&t)[1], "group1:Thought");
+
+        t.set_visibility(Visibility::Focus);
+        assert_eq!(
+            parts(&t),
+            vec![
+                "user:fix it",
+                "group7:Ran cargo test ×2, edited 2 files, 1 note, thought",
+                "tool:Bash",
+                "group1:Ran cargo test",
+                "text:Fixed.",
+                "end",
+            ],
+            "the answer at the end of the turn stays; the note between calls folds"
+        );
+    }
+
+    #[test]
+    fn running_calls_show_and_groups_expand() {
+        let mut t = Transcript::new([user("go"), call("c1", "Read", r#"{"file_path": "x"}"#), done("c1", false), call("c2", "Bash", r#"{"command": "ls"}"#)]);
+        t.set_visibility(Visibility::HideTools);
+        assert_eq!(parts(&t), vec!["user:go", "group1:Read 1 file", "tool:Bash"], "a running call (maybe waiting on you) shows");
+        let up = t.apply([done("c2", false)]);
+        assert_eq!(parts(&t), vec!["user:go", "group2:Ran ls, read 1 file"]);
+        assert!(up.splice.is_some());
+
+        let up = t.toggle_group(1);
+        assert_eq!(parts(&t), vec!["user:go", "group2+:Ran ls, read 1 file", "tool:Read", "tool:Bash"]);
+        assert_eq!(up.splice, Some((1..2, 3)));
+        t.toggle_group(1);
+        assert_eq!(t.rows().len(), 2);
+
+        // An evidence link into a folded call expands its group.
+        let (_, row) = t.reveal(2);
+        assert_eq!(row, Some(3));
+        assert!(t.set_visibility(Visibility::All).splice.is_some());
+        assert_eq!(t.rows().len(), 3);
+    }
+
+    #[test]
+    fn many_commands_are_counted() {
+        let mut t = Transcript::new((0..4).flat_map(|i| [call(&format!("c{i}"), "Bash", &format!(r#"{{"command": "step {i}"}}"#)), done(&format!("c{i}"), false)]));
+        t.set_visibility(Visibility::HideSuccessful);
+        assert_eq!(parts(&t), vec!["group4:Ran 4 commands"]);
+        let mut t = Transcript::new([call("m", "mcp__driver__board_get", "{}"), done("m", false), call("n", "mcp__driver__board_get", "{}"), done("n", false)]);
+        t.set_visibility(Visibility::HideSuccessful);
+        assert_eq!(parts(&t), vec!["group2:Board_get ×2"]);
+    }
+
+    #[test]
+    fn visibility_is_stored_by_name() {
+        assert_eq!(serde_json::to_string(&Visibility::HideSuccessful).unwrap(), "\"hide_successful\"");
     }
 
     #[test]

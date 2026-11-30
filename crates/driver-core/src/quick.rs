@@ -99,6 +99,7 @@ pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
                 advisor_model: q.advisor_model.clone().filter(|a| !a.trim().is_empty()),
                 prompt: Some(q.text),
                 review_changeset: None,
+                goal: None,
             },
             SessionStartExtra {
                 cards: None,

@@ -81,6 +81,8 @@ pub struct Workspace {
     focus: FocusHandle,
     started: Instant,
     first_frame_seen: bool,
+    /// The window title last set (see [`Store::window_title`]).
+    title: String,
     /// Whether the first frame showing an open project has been scheduled (startup probe).
     content_frame_seen: bool,
     /// Reopen the most recent project once the recent list arrives (normal start).
@@ -218,7 +220,12 @@ impl Workspace {
                     store.update(cx, |s, cx| s.open_project(r.path, cx));
                 }
             }
-            let _ = window;
+            // The window title says whether the sessions need you (taskbar, Alt+Tab).
+            let title = store.read(cx).window_title();
+            if title != this.title {
+                window.set_window_title(&title);
+                this.title = title;
+            }
         }));
         subs.push(cx.subscribe_in(&sidebar, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&board, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
@@ -285,6 +292,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             started,
             first_frame_seen: false,
+            title: crate::store::APP_TITLE.to_string(),
             content_frame_seen: false,
             auto_open: !opts.first_start,
             initial_route,
@@ -337,7 +345,8 @@ impl Workspace {
             | StoreEvent::PanelReload { .. }
             | StoreEvent::PanelToolResult(_)
             | StoreEvent::InstructionsChanged
-            | StoreEvent::InitOutcome => {}
+            | StoreEvent::InitOutcome
+            | StoreEvent::ReviewGuideDone { .. } => {}
         }
     }
 

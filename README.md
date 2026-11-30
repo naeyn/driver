@@ -136,9 +136,15 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
    picked there too, and can be changed later in the session header: a change applies from
    the next message, and an idle agent restarts with it, keeping the conversation.
 
+   When the card has acceptance notes, the form offers "Keep working until the acceptance
+   notes are met": after the first turn Driver gives them to Claude Code as its goal
+   (`/goal`), and the agent goes on until they hold. The goal shows under the session
+   header with Claude Code's status, and stays when you stop the session. `/goal` typed in
+   the composer updates the row the same way; `/goal clear` removes it.
+
    When an Advisor, Reviewer or Pair session finishes and no other session is working on the
    card, the card goes back to Ready.
-4. Watch the session, or leave it. Permission requests show inline and in the Inbox:
+4. Watch the session, or leave it. The window title (taskbar, Alt+Tab) says what the sessions need: "Needs approval", "Needs input", "Working (2)". The eye button in the session header sets how much of the work the transcript shows: Show all, Hide successful tool calls, Hide all tool calls (and thinking), or Focus (your messages and the agent's answer at the end of each turn). Folded runs become one line such as "Ran cargo test ×3, edited 4 files"; click it to open them. Calls still running (a permission or question waits on them) and failed calls always show. The choice is remembered for all sessions. Permission requests show inline and in the Inbox:
    - A allows once.
    - Shift+A allows for the rest of the session.
    - D denies; whatever is in the message field goes to the agent with the answer.
@@ -153,12 +159,23 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
    core stops, is withdrawn, and the agent is told so.
 5. When an Implementer's turn ends, its changes land in the Review queue as a changeset, and the card moves to Review. The agent's work is committed as "<card title> (agent work, session <short id>)".
 6. Read the diff file by file (Alt+Up/Down) and hunk by hunk (Alt+J/K).
+
+    "Write guide" in a review has the agent write a guided tour through the change: stops in reading order, each with a summary, what needs your judgement (risk, contract, tradeoff, product, accessibility), the lines it is about and notes on single lines, then open questions; mechanical changes come last. Click a stop's file or note to jump there in the diff; the stop's lines are marked in the gutter. When the changeset changes the guide says it is out of date and offers "Rewrite guide". Add `review_guide_instructions` to `.driver/project.toml` to tell it what your reviewers care about.
+
 7. To fix a line yourself, edit it in place; it is recorded as your commit.
 8. Comment on a hunk (Alt+C) and Request changes (Ctrl+Enter). The same session picks the comments up, and the next revision replaces the diff. Each comment reaches the agent as `path:line`, with the quoted line.
 9. Approve & merge (Ctrl+Shift+Enter) squashes the changeset onto the target branch. The card goes to Done, and the worktree, branch and agent process are removed. The squash commit message is filled in with the card title and a summary of its description; you can edit it before merging.
 10. Discard (Ctrl+Shift+Backspace) throws a changeset away, and the card goes back to Ready. Its commits stay reachable under `refs/driver/discarded`.
+
+    To tear down what an Implementer started (containers, dev servers) when its work is settled, set `settle_command` in `.driver/project.toml`, e.g. `settle_command = "docker compose down"`. It runs in the worktree when the changeset merges or the card goes to Done (by Stop or Discard), before the worktree is removed, one at a time across all projects, and is recorded on the session as a task (`worktree-settle`). `stop_on_settle = true` also stops processes Driver started (an agent's dev server, for example) that still run from the worktree; programs you opened yourself, such as an editor on the worktree, are left alone. A failing hook is recorded and changes nothing else.
 11. To work by hand in an Implementer's or Pair's workspace, Take over (Ctrl+Shift+O). It opens a terminal there. Advisor and Reviewer sessions have no Take over. Hand back (Ctrl+Shift+H) tells the agent what you changed. In an Implementer's worktree, your edits are committed separately from the agent's work, under your own git identity, as "Manual edits during take over". A Pair works in your checkout, where nothing is committed for you.
 12. If a turn was cut off, for example because the core stopped in the middle of it, the session shows Interrupted. Resume continues the work: without a note, the core tells the agent to continue where it left off.
+
+    When Claude Code's usage limit stops a turn, the session shows when the limit resets, with "Resume at reset" and "Snooze until reset". Resume sends a short continue message about 90 seconds after the reset; Snooze sends nothing and puts a notice in the Inbox then. Either survives a restart of Driver. Nothing is sent when you have written to the session in the meantime, or when it is stopped, finished, working, or waiting for a permission or an answer. Settings has a per-project default ("Usage limit": only offer it, resume, or snooze).
+
+    To see how close you are to a limit, open Usage in the sidebar: "Plan limits" shows a bar per window (the current session, the week, a model's week) with the share used and when it resets. Driver asks the installed Claude Code for these numbers (it makes no model call) and keeps the answer for five minutes; the small refresh button next to the heading asks again. With an API key or another provider there are no plan limits, and the section says so.
+
+    Driver keeps a checkpoint of an Implementer's worktree after every turn. "Edit from here" on one of your messages (while the agent is idle) puts the files back to how they were before that message, rewinds the agent's conversation to the same point, and puts the message into the composer to change and send again. On the first message only the files go back. Pair and Advisor sessions work in your checkout and have no checkpoints.
 13. Two sessions on the same file can both queue. After one merges, the other shows "needs update" with the conflicting files. "Resolve in session" (Ctrl+Shift+R; in the review, the review queue row, the inbox notice and the dialog of a refused merge) sends it back to its session with a prepared message: the target branch, the conflicting files, and the steps (merge the target branch, resolve keeping both sides' intent, run the checks, end the turn). It restarts the session's process if needed and opens the session; the changeset shows "Resolving…" until the new revision lands in review. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
 
 ### Quick chat
@@ -190,11 +207,12 @@ card, worktree, branch, changeset or review.
 
 ### Settings
 
-Settings (Ctrl+,) has the defaults for Start session (backend, model, effort, preset) and three
+Settings (Ctrl+,) has the defaults for Start session (backend, model, effort, preset) and these
 per-project switches:
 
 - **Keep .driver/ out of this repo's commits (local exclude).** `.driver\` holds the board and project settings. It is meant to be committed with your code, so the board travels with the repository. With this switch on, it is listed in `.git\info\exclude` instead, which applies only on this machine.
 - **Also start your global Claude Code MCP servers** (on by default). Sessions then have the MCP servers from your user-level Claude Code config. Turned off, sessions start with `--strict-mcp-config`, which means faster starts and less context used, but no global MCP servers.
+- **Keep the computer awake** (on by default). Windows does not go to sleep while one of the project's sessions runs, has background tasks, or waits to resume at a usage-limit reset, nor for two minutes after. The screen can still turn off.
 - **Let Claude Code's classifier decide instead of asking** (off by default). Pair and Implementer sessions then run Claude Code in auto mode: a tool call that no rule allows or denies is judged by Claude Code's classifier instead of showing up in the Inbox. Deny rules still apply and review is unchanged; edits still follow the working agreement (an Implementer's edits in its worktree are allowed, a Pair's are asked). Start session has a checkbox to change it for one session, and the session header shows "Classifier" while it is on. A call the classifier refuses shows in the transcript as "Blocked by Claude Code's classifier: …". Advisor, Reviewer, audit and init sessions never use it. It needs a Claude Code version with auto mode; an older one fails the start with a message that says so.
 
 ### Agent tools, plugins and panels
@@ -221,6 +239,14 @@ per-project switches:
 - **Panels.** A plugin can ship `ui://` HTML panels. The core serves them to the shell with
   a content security policy built from what you approved. A panel can call its plugin's
   tools and draft a message for you, but never sends anything to an agent on its own.
+- **Text nobody vouched for is framed.** When an agent reads text that another agent or
+  program wrote (the body of a card an agent created, the card titles listed in a
+  prompt-first session, an imported Claude Code transcript, a file line quoted in your
+  review comments), it gets it between tags with a random id and a note that it is data,
+  not instructions. Invisible characters (zero-width, bidi controls, Unicode tag
+  characters) are removed, and a word joiner (U+2060) goes before a `/` or `@` at the
+  start of a line, outside fenced code blocks. A panel's draft gets the same clean-up before it reaches the message
+  field.
 
 The details are in [docs/plugins.md](docs/plugins.md) and the RPC sections of
 [docs/RPC.md](docs/RPC.md).

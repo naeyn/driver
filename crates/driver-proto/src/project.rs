@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::agreement::Preset;
 use crate::audit::AuditSettings;
 use crate::ids::{BackendId, ProjectId};
-use crate::session::Effort;
+use crate::session::{Effort, LimitAction};
 
 /// An open (or known) project.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +100,35 @@ pub struct ProjectSettings {
     /// changes; then bring idle worktree sessions on that branch up to date. Default `true`.
     #[serde(default = "default_true")]
     pub commit_accepted_proposals: bool,
+    /// What the core does when a usage limit stops a session's turn: `off` (only offer
+    /// it), `resume` (resume the session at the reset), `snooze` (quiet until the reset,
+    /// then say so). Default `off`.
+    #[serde(default, skip_serializing_if = "is_default_limit_action")]
+    pub usage_limit_action: LimitAction,
+    /// Keep the computer from going to sleep while one of the project's sessions works or
+    /// has a resume armed for the reset of a usage limit (Windows only; released about two
+    /// minutes after the last one stops). Default `true`.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
+    /// Extra instructions for the review guide (`review.write_guide`), added to the core's
+    /// own, e.g. what this project's reviewers care about. `None`: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_guide_instructions: Option<String>,
+    /// Shell command run in an Implementer's worktree when its work is settled (its
+    /// changeset merged, or its card sent to done), before the worktree is removed, e.g.
+    /// `docker compose down`. Same shells as [`Self::worktree_setup`]; at most five
+    /// minutes; one at a time across the core. A failure is recorded, nothing else.
+    /// `None`: nothing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_command: Option<String>,
+    /// When the work is settled (see [`Self::settle_command`]), also stop the processes
+    /// still running from the worktree (dev servers, watchers). Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_on_settle: bool,
+}
+
+fn is_default_limit_action(a: &LimitAction) -> bool {
+    *a == LimitAction::Off
 }
 
 /// Default of [`ProjectSettings::worktree_setup_timeout_secs`].
@@ -143,6 +172,11 @@ impl Default for ProjectSettings {
             worktree_setup_timeout_secs: None,
             auto_resolve_conflicts: true,
             commit_accepted_proposals: true,
+            usage_limit_action: LimitAction::Off,
+            keep_awake: true,
+            review_guide_instructions: None,
+            settle_command: None,
+            stop_on_settle: false,
         }
     }
 }

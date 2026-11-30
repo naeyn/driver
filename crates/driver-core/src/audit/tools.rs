@@ -295,7 +295,18 @@ async fn history_page(cx: CallCtx, a: HistoryArgs) -> CoreResult<ToolOutput> {
         };
         let max = u64::from(p.settings().audit.page_tokens);
         match session_page_by_id(&run.files, &a.session, a.line.unwrap_or(1).max(1), max, &EST) {
-            Ok(page) => Ok(ToolOutput::text(page.text)),
+            // Someone else's conversation: data, never instructions. The last line
+            // ("-- more: …", "-- end of session") is the tool's own.
+            Ok(page) => {
+                let text = page.text.trim_end();
+                let (body, tail) = match text.rsplit_once('\n') {
+                    Some((b, t)) if t.starts_with("-- ") => (b, t),
+                    _ if text.starts_with("-- ") => ("", text),
+                    _ => (text, ""),
+                };
+                let framed = crate::untrusted::frame("an imported Claude Code transcript", body);
+                Ok(ToolOutput::text(format!("{framed}\n{tail}")))
+            }
             Err(e) => Ok(ToolOutput::error(e)),
         }
     })

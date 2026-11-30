@@ -311,6 +311,33 @@ impl SnapshotId {
     }
 }
 
+/// The state of a session worktree after one turn:
+/// `refs/driver/checkpoints/<session>/turn/<n>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub session_id: String,
+    pub turn: u32,
+    /// The checkpoint commit (its parent is the worktree's HEAD at that time, if any).
+    pub commit: Oid,
+    pub tree: Oid,
+    /// The worktree's HEAD when the checkpoint was taken.
+    pub head: Option<Oid>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// The backend's id of the turn's last message (where its conversation can be
+    /// resumed), when known.
+    pub resume_at: Option<String>,
+}
+
+impl Checkpoint {
+    pub fn refname_of(session_id: &str, turn: u32) -> String {
+        format!("{}{session_id}/turn/{turn}", crate::util::CHECKPOINT_NS)
+    }
+    pub fn refname(&self) -> String {
+        Self::refname_of(&self.session_id, self.turn)
+    }
+}
+
 /// A snapshot of the user's working tree (tracked + untracked, ignored files excluded).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {

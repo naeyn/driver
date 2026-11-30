@@ -50,6 +50,8 @@ pub fn project(root: &Path) -> ProjectInfo {
             worktree_setup: None,
             auto_resolve_conflicts: true,
             commit_accepted_proposals: true,
+            usage_limit_action: LimitAction::Off,
+            keep_awake: true,
         },
         has_commits: true,
     }
@@ -135,6 +137,8 @@ fn session(id: &str, card: Option<&str>, title: &str, preset: Preset, state: Ses
         token_gate: None,
         permission_classifier: false,
         archived: false,
+        usage_limit: None,
+        goal: None,
     }
 }
 
@@ -775,6 +779,47 @@ pub fn big_diff() -> String {
         writeln!(out, "-{{\"legacy\":true,\"n\":{i}}}").unwrap();
     }
     out
+}
+
+/// `usage.limits` for the mock: a Max plan, the session window 64 % used (resets in 2 h),
+/// the week 23 %, one model's week 81 %.
+pub fn usage_limits() -> UsageLimits {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let limit = |kind: &str, label: &str, percent: f64, secs: i64, severity: &str| PlanLimit {
+        kind: kind.into(),
+        label: label.into(),
+        percent,
+        resets_at: Some(rfc3339(now + secs)),
+        severity: Some(severity.into()),
+    };
+    UsageLimits {
+        backend: driver_proto::BackendId::claude_code(),
+        available: true,
+        reason: None,
+        plan: Some("max".into()),
+        limits: vec![
+            limit("session", "Current session", 64.0, 2 * 3600 + 600, "normal"),
+            limit("weekly_all", "This week, all models", 23.0, 4 * 86_400, "normal"),
+            limit("weekly_scoped", "This week, Opus", 81.0, 4 * 86_400, "warning"),
+        ],
+        fetched_at: rfc3339(now),
+    }
+}
+
+/// Seconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ`.
+fn rfc3339(secs: i64) -> String {
+    // Civil from days (Howard Hinnant).
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// `usage.summary` for the mock: a project over four sessions, or one session (a quarter of it).

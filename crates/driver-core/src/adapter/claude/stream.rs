@@ -46,6 +46,11 @@ pub enum Item {
     /// the last `result` (no cost: the CLI reports cost only on `result`). Lets the core
     /// record a partial usage when the turn is cut off.
     TurnUsage(Usage),
+    /// `uuid` of a main-conversation assistant message (`--resume-session-at` target).
+    ResumePoint(String),
+    /// Output of a local slash command (`local_command_run` on a synthetic assistant
+    /// message), e.g. `goal` with `Goal set: ...`.
+    CommandOutput { command: String, text: String },
 }
 
 /// Stateful line parser for one CLI process.
@@ -142,6 +147,24 @@ impl StreamParser {
                 let mut out: Vec<Item> = self.assistant(&v).into_iter().map(rec).collect();
                 if let Some(u) = self.track_usage(&v) {
                     out.push(Item::TurnUsage(u));
+                }
+                if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                    if let Some(id) = s(&v, "uuid").filter(|id| !id.is_empty()) {
+                        out.push(Item::ResumePoint(id));
+                    }
+                }
+                if let Some(command) = v.pointer("/local_command_run/command").and_then(Value::as_str) {
+                    let text: String = v
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .collect();
+                    out.push(Item::CommandOutput {
+                        command: command.to_string(),
+                        text,
+                    });
                 }
                 out
             }
@@ -718,6 +741,21 @@ mod tests {
     }
 
     #[test]
+    fn resume_points_come_from_the_main_conversation_only() {
+        let (_, items) = parse_all("subagent.jsonl");
+        let points: Vec<&str> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::ResumePoint(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        // 4 main-conversation assistant messages; the subagent's 3 are skipped.
+        assert_eq!(points.len(), 4);
+        assert_eq!(points.last(), Some(&"7c7a6234-2d14-4aa0-a248-88fe30527b15"));
+    }
+
+    #[test]
     fn multiturn_costs_are_deltas() {
         let (p, items) = parse_all("multiturn.jsonl");
         let t = turns(&items);
@@ -756,6 +794,27 @@ mod tests {
             Some("80dcfec4-3378-4b0a-a63a-de12a2fa5a22")
         );
         assert!(p.model.as_deref().unwrap_or("").contains("haiku"));
+    }
+
+    #[test]
+    fn local_command_output_is_passed_on() {
+        let mut p = StreamParser::new();
+        let line = json!({"type": "assistant", "message": {"id": "m1", "model": "<synthetic>",
+            "role": "assistant", "content": [{"type": "text", "text": "Goal set: tests pass"}],
+            "usage": {"input_tokens": 0, "output_tokens": 0}},
+            "parent_tool_use_id": null, "uuid": "u1",
+            "local_command_source": "<local-command-stdout>Goal set: tests pass</local-command-stdout>",
+            "local_command_run": {"command": "goal", "args": "tests pass"}})
+        .to_string();
+        let out: Vec<(String, String)> = p
+            .parse_line(&line)
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::CommandOutput { command, text } => Some((command, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out, vec![("goal".to_string(), "Goal set: tests pass".to_string())]);
     }
 
     #[test]

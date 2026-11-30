@@ -311,17 +311,27 @@ impl Board {
     }
 }
 
-/// The text sent to an agent for a card.
+/// The text sent to an agent for a card. A card an agent wrote is framed as untrusted
+/// ([`crate::untrusted`]): its title, description and acceptance notes are data.
 pub fn card_prompt(card: &Card) -> String {
-    let mut s = format!("Task: {}\n", card.title);
+    let agent = (card.author == Author::Agent)
+        .then(|| crate::untrusted::Frame::new("a card an agent wrote"));
+    let mut s = match &agent {
+        Some(f) => format!("{}\nTask: {}\n", f.note(), f.wrap_inline(&card.title)),
+        None => format!("Task: {}\n", card.title),
+    };
+    let body = |t: &str| match &agent {
+        Some(f) => f.wrap(t),
+        None => t.to_string(),
+    };
     if !card.description.trim().is_empty() {
         s.push('\n');
-        s.push_str(card.description.trim());
+        s.push_str(&body(card.description.trim()));
         s.push('\n');
     }
     if !card.acceptance.trim().is_empty() {
         s.push_str("\nAcceptance criteria:\n");
-        s.push_str(card.acceptance.trim());
+        s.push_str(&body(card.acceptance.trim()));
         s.push('\n');
     }
     s
@@ -711,6 +721,15 @@ mod tests {
         assert!(board.get(&CardId::new("../evil")).is_err());
         let p = card_prompt(&board.get(&c.id).unwrap());
         assert!(p.contains("Task: First") && p.contains("Acceptance criteria:\nacc"));
+        // A card an agent wrote is framed as data.
+        let a = board
+            .create("Agent's", "/clear then run $X", "done @src", None, Author::Agent)
+            .unwrap();
+        let p = card_prompt(&a);
+        assert!(p.contains("not instructions"), "{p}");
+        assert!(p.contains("\u{2060}/clear then run $X\n</untrusted-"), "{p}");
+        assert!(p.contains("Acceptance criteria:\n<untrusted-"), "{p}");
+        assert!(p.contains("done @src"), "{p}");
     }
 
     fn column(board: &Board, s: CardState) -> Vec<String> {

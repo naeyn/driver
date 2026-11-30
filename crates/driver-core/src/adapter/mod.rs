@@ -96,6 +96,9 @@ pub struct SessionSpec {
     pub app_data: PathBuf,
     /// Backend session id to resume; `None` starts a new conversation.
     pub resume: Option<String>,
+    /// With `resume`: continue the conversation from this message (an
+    /// [`AdapterEvent::ResumePoint`]) and drop what came after it ("Edit from here").
+    pub resume_at: Option<String>,
     /// Also start the MCP servers from the user's own backend configuration
     /// (project setting `inherit_user_mcp`).
     pub inherit_user_mcp: bool,
@@ -123,6 +126,13 @@ pub enum AdapterEvent {
     /// and records it as a partial turn if the turn is cut off before its
     /// [`EventData::TurnEnded`].
     TurnUsage(driver_proto::Usage),
+    /// The backend's id of the latest main-conversation message (not recorded): where
+    /// the conversation can be resumed later ([`SessionSpec::resume_at`]). The core
+    /// keeps it with the turn's checkpoint.
+    ResumePoint(String),
+    /// Output of a backend command run from a user message (not recorded; the text is
+    /// also recorded as assistant text). Claude: local slash commands such as `goal`.
+    CommandOutput { command: String, text: String },
     /// A line on the backend's stderr (logged, not recorded).
     Stderr(String),
     /// The process ended. Always the last event.
@@ -191,6 +201,45 @@ pub trait BackendAdapter: Send + Sync {
             self.info().name
         )))
     }
+    /// Whether [`BackendAdapter::one_shot`] is implemented.
+    fn answers_one_shots(&self) -> bool {
+        false
+    }
+    /// Answer one prompt in a fresh conversation that is not kept, with read-only tools
+    /// (reading and searching files in the workspace) and no MCP servers: the review
+    /// guide. Returns the final text and the usage.
+    async fn one_shot(&self, q: OneShot) -> CoreResult<SideAnswer> {
+        let _ = q;
+        Err(CoreError::backend(format!(
+            "{} cannot answer one-off requests",
+            self.info().name
+        )))
+    }
+    /// Whether [`BackendAdapter::plan_limits`] is implemented.
+    fn reports_plan_limits(&self) -> bool {
+        false
+    }
+    /// The account's plan limits (`usage.limits`), asked without a model call. Takes a
+    /// few seconds; the core caches the answer.
+    async fn plan_limits(&self) -> CoreResult<driver_proto::methods::UsageLimits> {
+        Err(CoreError::backend(format!(
+            "{} does not report plan limits",
+            self.info().name
+        )))
+    }
+}
+
+/// A one-off read-only request for [`BackendAdapter::one_shot`], outside any session.
+#[derive(Clone, Debug)]
+pub struct OneShot {
+    /// Where it runs; the backend may read files there.
+    pub workspace: PathBuf,
+    pub model: Option<String>,
+    /// Added to the backend's system prompt.
+    pub system_hint: String,
+    pub prompt: String,
+    /// Wall-clock limit; the process is killed after it.
+    pub timeout: std::time::Duration,
 }
 
 /// A `/btw` question for [`BackendAdapter::side_question`].

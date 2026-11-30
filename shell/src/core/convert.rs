@@ -34,6 +34,8 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         worktree_setup: s.worktree_setup.clone(),
         auto_resolve_conflicts: s.auto_resolve_conflicts,
         commit_accepted_proposals: s.commit_accepted_proposals,
+        usage_limit_action: s.usage_limit_action,
+        keep_awake: s.keep_awake,
     }
 }
 
@@ -56,6 +58,8 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.worktree_setup = s.worktree_setup.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     out.auto_resolve_conflicts = s.auto_resolve_conflicts;
     out.commit_accepted_proposals = s.commit_accepted_proposals;
+    out.usage_limit_action = s.usage_limit_action;
+    out.keep_awake = s.keep_awake;
     out
 }
 
@@ -201,6 +205,8 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         token_gate: s.token_gate,
         permission_classifier: s.permission_classifier,
         archived: s.archived,
+        usage_limit: s.usage_limit.clone(),
+        goal: s.goal.clone(),
     }
 }
 
@@ -432,6 +438,10 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
             sys(format!("Proposal {proposal_id} committed on {branch} ({})", plural_files(files.len())))
         }
         EventData::BranchUpdated { target, reason, .. } => sys(format!("Merged {target} into this session's branch ({reason})")),
+        EventData::LimitReset { outcome, detail, .. } => sys(limit_reset_line(outcome, detail.as_deref())),
+        EventData::EditFrom { turn, files_written, files_removed, conversation_rewound, note, .. } => {
+            sys(edit_from_line(*turn, *files_written, *files_removed, *conversation_rewound, note.as_deref()))
+        }
         // Context accounting; summed into the session's tool-cost figures, not a transcript line.
         EventData::InstructionsRendered { .. }
         | EventData::ToolUsage { .. }
@@ -443,6 +453,50 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         // A `/btw` answer is shown in its own card, never in the transcript.
         | EventData::SideQuestion { .. } => vec![],
     }
+}
+
+/// The usage-limit banner's text: when the limit resets and what happens then.
+pub fn usage_limit_text(stop: &p::session::UsageLimitStop) -> String {
+    let window = match stop.limit_type.as_deref() {
+        Some("five_hour") => "The 5-hour limit",
+        Some("seven_day") | Some("seven_day_opus") | Some("seven_day_sonnet") => "The weekly limit",
+        _ => "The limit",
+    };
+    let when = time_ago(&stop.resets_at);
+    let then = match stop.action {
+        p::session::LimitAction::Resume => " Agentic Driver resumes the session then.",
+        p::session::LimitAction::Snooze => " The session stays quiet until then; you are told when it can continue.",
+        p::session::LimitAction::Off => " Resume it at the reset, or snooze until then.",
+    };
+    let when = if when.starts_with("in ") { format!("resets {when}") } else { format!("reset {when}") };
+    format!("{window} {when} ({} UTC).{then}", short_time(&stop.resets_at))
+}
+
+/// The transcript line of a fired usage-limit timer.
+pub fn limit_reset_line(outcome: &str, detail: Option<&str>) -> String {
+    match outcome {
+        "resumed" => "Usage limit reset: resumed the session.".into(),
+        "ready" => "Usage limit reset: the session can continue.".into(),
+        "skipped" => format!("Usage limit reset: not resumed ({}).", detail.unwrap_or("the session changed")),
+        _ => format!("Usage limit reset: resuming failed: {}", detail.unwrap_or("unknown error")),
+    }
+}
+
+/// "Edit from here: files back to turn 2 (3 written, 1 removed); the conversation resumes there."
+pub fn edit_from_line(turn: Option<u32>, written: u32, removed: u32, rewound: bool, note: Option<&str>) -> String {
+    let at = match turn {
+        Some(n) => format!("turn {n}"),
+        None => "the base commit".into(),
+    };
+    let tail = if rewound {
+        "; the conversation resumes there.".to_string()
+    } else {
+        match note {
+            Some(n) => format!(". {n}"),
+            None => ".".into(),
+        }
+    };
+    format!("Edit from here: files back to {at} ({written} written, {removed} removed){tail}")
 }
 
 /// "Asked you: Which colour? (+1 more)" / "Plan presented for your approval."
@@ -879,6 +933,28 @@ pub fn decision(project_id: p::ids::ProjectId, proposal_id: String, d: ProposalD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_limit_banner_says_when_and_what_happens() {
+        let mut stop = p::session::UsageLimitStop {
+            resets_at: "2020-01-01T14:00:00Z".into(),
+            turn: 2,
+            action: p::session::LimitAction::Resume,
+            fire_at: "2020-01-01T14:01:30Z".into(),
+            limit_type: Some("five_hour".into()),
+        };
+        let t = usage_limit_text(&stop);
+        assert!(t.starts_with("The 5-hour limit reset "), "{t}");
+        assert!(t.contains("(2020-01-01 14:00 UTC)"), "{t}");
+        assert!(t.ends_with("resumes the session then."), "{t}");
+        stop.action = p::session::LimitAction::Off;
+        stop.limit_type = None;
+        stop.resets_at = "2999-01-01T00:00:00Z".into();
+        let t = usage_limit_text(&stop);
+        assert!(t.starts_with("The limit resets in "), "{t}");
+        assert!(t.contains("snooze"), "{t}");
+        assert_eq!(limit_reset_line("skipped", Some("the session is taken over")), "Usage limit reset: not resumed (the session is taken over).");
+    }
 
     #[test]
     fn decisions_map_onto_verdicts() {

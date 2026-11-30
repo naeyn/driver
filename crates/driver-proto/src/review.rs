@@ -238,3 +238,115 @@ pub struct GitRefusal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
+
+// ---------------------------------------------------------------------- review guide
+
+/// What a stop of a review guide asks the reviewer to weigh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attention {
+    /// Could break something: data loss, security, concurrency, error handling.
+    Risk,
+    /// Changes an interface others depend on: API, protocol, file format, config.
+    Contract,
+    /// A design choice with a cost the reviewer should agree to.
+    Tradeoff,
+    /// Changes what users see or how the product behaves.
+    Product,
+    /// Affects keyboard use, screen readers, contrast or other accessibility.
+    Accessibility,
+    /// Nothing in particular.
+    #[default]
+    None,
+}
+
+impl Attention {
+    pub const ALL: [Attention; 6] = [
+        Attention::Risk,
+        Attention::Contract,
+        Attention::Tradeoff,
+        Attention::Product,
+        Attention::Accessibility,
+        Attention::None,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Attention::Risk => "risk",
+            Attention::Contract => "contract",
+            Attention::Tradeoff => "tradeoff",
+            Attention::Product => "product",
+            Attention::Accessibility => "accessibility",
+            Attention::None => "none",
+        }
+    }
+}
+
+/// A note on one line of an excerpt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideLineNote {
+    /// Line number in the new version of the file (the old version for a deleted file).
+    pub line: u32,
+    pub note: String,
+}
+
+/// Lines of one changed file a stop points at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideExcerpt {
+    /// A path of the changeset's diff (`FileDiff::path`).
+    pub path: String,
+    /// First and last line, inclusive, in the new version of the file (the old version
+    /// for a deleted file).
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<GuideLineNote>,
+}
+
+/// One stop of a review guide's tour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuideStop {
+    pub title: String,
+    /// What changed here and why it matters (markdown).
+    pub summary: String,
+    #[serde(default)]
+    pub attention: Attention,
+    /// Renames, formatting, generated code and other changes that need no thought; they
+    /// come last.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mechanical: bool,
+    #[serde(default)]
+    pub excerpts: Vec<GuideExcerpt>,
+}
+
+/// A read-only tour through a changeset, written by the backend on demand
+/// (`review.write_guide`): stops in reading order, mechanical changes last, and the
+/// questions the reviewer should still ask.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewGuide {
+    pub changeset_id: ChangesetId,
+    /// The changeset's `revision` and `head_commit` the guide was written for.
+    pub revision: u32,
+    pub head_commit: String,
+    pub created_at: Timestamp,
+    pub stops: Vec<GuideStop>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+/// `review.guide`: the stored guide of a changeset and its state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewGuideState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<ReviewGuide>,
+    /// The changeset changed since the guide was written (another revision or head).
+    #[serde(default)]
+    pub stale: bool,
+    /// A guide is being written now; `review.guide_done` follows.
+    #[serde(default)]
+    pub writing: bool,
+    /// Why the last attempt failed; cleared by the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

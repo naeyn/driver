@@ -584,6 +584,38 @@ impl ReviewModel {
         Some(edit)
     }
 
+    /// The file at `path` (its new or old path).
+    pub fn file_of_path(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|f| f.new_path.as_deref() == Some(path) || f.old_path.as_deref() == Some(path))
+    }
+
+    /// Row of `line` of the file at `path` (a new-side line number; the old side for a deleted
+    /// file): that line's row, else the first shown line after it, else the file's header (also
+    /// for a collapsed file). `None` for a path not in the diff.
+    pub fn row_of_line(&self, path: &str, line: u32) -> Option<usize> {
+        let file = self.file_of_path(path)?;
+        let header = self.file_row(file)?;
+        let deleted = self.files[file].new_path.is_none();
+        let mut after = None;
+        for (ix, r) in self.rows.iter().enumerate().skip(header + 1) {
+            match *r {
+                Row::File { .. } => break,
+                Row::Line { file: f, hunk, line: li } if f == file => {
+                    let l = &self.files[file].hunks[hunk].lines[li];
+                    let Some(n) = (if deleted { l.old_no } else { l.new_no }) else { continue };
+                    if n == line {
+                        return Some(ix);
+                    }
+                    if n > line && after.is_none() {
+                        after = Some(ix);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(after.unwrap_or(header))
+    }
+
     pub fn totals(&self) -> (u32, u32) {
         self.files.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions))
     }
@@ -690,6 +722,22 @@ mod tests {
         let text = fixtures::SMALL_DIFF;
         let expected: String = text.lines().map(|l| if l.is_empty() { " \n".to_string() } else { format!("{l}\n") }).collect();
         assert_eq!(to_unified(&parse_unified(text)), expected);
+    }
+
+    #[test]
+    fn lines_are_found_by_path_and_number() {
+        let mut m = ReviewModel::new(fixtures::SMALL_DIFF);
+        let path = "crates/driver-git/src/merge.rs";
+        let row = m.row_of_line(path, 42).unwrap();
+        let Some(Row::Line { file: 0, hunk, line }) = m.row(row) else { panic!("{:?}", m.row(row)) };
+        assert_eq!(m.files[0].hunks[hunk].lines[line].new_no, Some(42));
+        // A line between hunks lands on the next shown line; one past the end on the header.
+        let between = m.row_of_line(path, 30).unwrap();
+        assert!(between > m.file_row(0).unwrap() && between <= row, "{between} {row}");
+        assert_eq!(m.row_of_line(path, 100_000), m.file_row(0));
+        assert_eq!(m.row_of_line("nope.rs", 1), None);
+        m.toggle_file(0);
+        assert_eq!(m.row_of_line(path, 42), m.file_row(0));
     }
 
     #[test]

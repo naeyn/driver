@@ -77,6 +77,10 @@ pub fn build(spec: &SessionSpec) -> CoreResult<Invocation> {
         Some(id) => {
             args.push("--resume".into());
             args.push(id.clone());
+            if let Some(at) = spec.resume_at.as_deref().filter(|a| !a.is_empty()) {
+                args.push("--resume-session-at".into());
+                args.push(at.to_string());
+            }
         }
         None => {
             args.push("--session-id".into());
@@ -363,6 +367,37 @@ pub fn btw_args(backend_session_id: &str, model: Option<&str>) -> Vec<String> {
     args
 }
 
+/// Command line for a one-off read-only request (the review guide): a fresh
+/// conversation that is not saved (`--no-session-persistence`), the side question's
+/// read-only tools, no MCP servers, and `system_hint` added to the system prompt. The
+/// prompt is sent on stdin as one stream-json user message.
+pub fn one_shot_args(model: Option<&str>, system_hint: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--tools",
+        BTW_TOOLS,
+        "--strict-mcp-config",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(m) = model.filter(|m| !m.is_empty()) {
+        args.push("--model".into());
+        args.push(m.to_string());
+    }
+    if !system_hint.is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(system_hint.into());
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +424,7 @@ mod tests {
             session_dir: dir.join("s"),
             app_data: PathBuf::from("C:/data/agentic-driver"),
             resume: resume.map(str::to_string),
+            resume_at: None,
             inherit_user_mcp: true,
             permission_classifier: false,
             project_root: dir.to_path_buf(),
@@ -681,7 +717,13 @@ mod tests {
         let a = inv.args.join(" ");
         assert!(a.contains("--resume abc"));
         assert!(!a.contains("--session-id"));
+        assert!(!a.contains("--resume-session-at"));
         assert!(a.contains("--permission-mode default"));
+        // "Edit from here": resume at a message.
+        let mut sp = spec(d.path(), Preset::Pair, Some("abc"));
+        sp.resume_at = Some("4a6f-uuid".into());
+        let a = build(&sp).unwrap().args.join(" ");
+        assert!(a.contains("--resume abc --resume-session-at 4a6f-uuid"));
         let s: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(inv.settings.unwrap()).unwrap()).unwrap();
         assert!(s["permissions"]["ask"]
@@ -689,6 +731,19 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "Edit"));
+    }
+
+    #[test]
+    fn one_shots_are_read_only_fresh_and_unsaved() {
+        let a = one_shot_args(Some("haiku"), "hint");
+        let has = |s: &str| a.iter().any(|x| x == s);
+        assert!(has("--no-session-persistence") && has("--strict-mcp-config"));
+        assert!(!has("--resume") && !has("--fork-session"));
+        let at = |s: &str| a.iter().position(|x| x == s).unwrap();
+        assert_eq!(a[at("--tools") + 1], BTW_TOOLS);
+        assert_eq!(a[at("--model") + 1], "haiku");
+        assert_eq!(a[at("--append-system-prompt") + 1], "hint");
+        assert!(!one_shot_args(None, "").iter().any(|x| x == "--model" || x == "--append-system-prompt"));
     }
 
     #[test]

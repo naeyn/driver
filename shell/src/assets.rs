@@ -92,6 +92,9 @@ gpui_kit::assets::icon_assets!(
         SquareKanban,
         SquarePlus,
         MessageCircleQuestionMark,
+        Eye,
+        EyeOff,
+        Layers,
     ]
 );
 

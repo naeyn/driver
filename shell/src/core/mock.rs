@@ -97,6 +97,9 @@ struct State {
     /// Last event seq handed out (project-wide, like the core's event log).
     seq: i64,
     diffs: HashMap<ChangesetId, String>,
+    /// Review guides written by `review.write_guide`, and why the last one failed.
+    guides: HashMap<ChangesetId, ReviewGuide>,
+    guide_errors: HashMap<ChangesetId, String>,
     agreement: WorkingAgreement,
     /// Bumped to cancel a session's running script (interrupt, take over).
     generation: HashMap<SessionId, u64>,
@@ -177,6 +180,20 @@ impl Inner {
     fn emit(&self, event: CoreEvent) {
         let mut subs = self.subscribers.lock();
         subs.retain(|tx| tx.try_send(event.clone()).is_ok());
+    }
+
+    fn guide_state(&self, changeset: &str) -> anyhow::Result<ReviewGuideState> {
+        let st = self.state.lock();
+        let Some(cs) = st.changesets.iter().find(|c| c.id == changeset) else {
+            anyhow::bail!("unknown changeset {changeset}");
+        };
+        let guide = st.guides.get(changeset).cloned();
+        Ok(ReviewGuideState {
+            stale: guide.as_ref().is_some_and(|g| g.revision != cs.revision),
+            guide,
+            writing: false,
+            error: st.guide_errors.get(changeset).cloned(),
+        })
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -615,6 +632,8 @@ impl Inner {
             token_gate: Some(audit::TokenGateStatus { used_tokens: 0, limit_tokens: limit, pause: false }),
             permission_classifier: false,
             archived: false,
+            usage_limit: None,
+            goal: None,
         };
         self.state.lock().sessions.push(session.clone());
         self.emit(CoreEvent::SessionUpserted(session.clone()));
@@ -1460,6 +1479,13 @@ impl CoreClient for MockCore {
             token_gate: None,
             permission_classifier,
             archived: false,
+            usage_limit: None,
+            // Like the core: sent after the first turn, then reported back as set.
+            goal: request.goal.as_deref().map(|g| g.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|g| !g.is_empty()).map(|condition| SessionGoal {
+                condition,
+                status: Some("not yet evaluated".into()),
+                ..SessionGoal::default()
+            }),
         };
         inner.state.lock().sessions.push(session.clone());
         inner.emit(CoreEvent::SessionUpserted(session));
@@ -1560,6 +1586,48 @@ impl CoreClient for MockCore {
     }
 
     /// A canned answer after a moment; `@fail <why>` answers with an error.
+    fn set_limit_action(&self, session: SessionId, action: LimitAction) -> CoreResult<()> {
+        let inner = &self.inner;
+        let Some(s) = inner.session(&session) else {
+            return ready(Err(anyhow::anyhow!("unknown session {session}")));
+        };
+        if s.usage_limit.is_none() {
+            return ready(Err(CoreError { code: 1020, message: "no usage limit stopped this session".into(), refusal: None }.into()));
+        }
+        inner.update_session(&session, |s| {
+            if let Some(u) = s.usage_limit.as_mut() {
+                u.action = action;
+            }
+        });
+        ready(Ok(()))
+    }
+
+    /// Gives the message back for the composer and notes it in the transcript like the core
+    /// (the mock has no files to restore).
+    fn edit_from(&self, session: SessionId, seq: i64) -> CoreResult<EditFrom> {
+        let inner = &self.inner;
+        let Some(s) = inner.session(&session) else {
+            return ready(Err(anyhow::anyhow!("unknown session {session}")));
+        };
+        if !s.can_edit_from() {
+            return ready(Err(CoreError { code: 1020, message: "Edit from here needs an idle implementer in its own worktree".into(), refusal: None }.into()));
+        }
+        let (text, turn) = {
+            let st = inner.state.lock();
+            let events = st.transcripts.get(&session).map(Vec::as_slice).unwrap_or(&[]);
+            let Some(ix) = events.iter().position(|(s, e)| *s == seq && matches!(e, TranscriptEvent::UserMessage { .. })) else {
+                return ready(Err(CoreError { code: 1004, message: format!("no user message {seq} in this session"), refusal: None }.into()));
+            };
+            let TranscriptEvent::UserMessage { text, .. } = events[ix].1.clone() else { unreachable!() };
+            let turns = events[..ix].iter().filter(|(_, e)| matches!(e, TranscriptEvent::TurnEnded { .. })).count() as u32;
+            (text, (turns > 0).then_some(turns))
+        };
+        let note = turn.is_none().then(|| "This was the first message: the files are back at the session's base commit; the conversation is unchanged.".to_string());
+        let line = super::convert::edit_from_line(turn, 0, 0, turn.is_some(), note.as_deref());
+        inner.push_transcript(&session, TranscriptEvent::System { text: line });
+        ready(Ok(EditFrom { draft: text, conversation_rewound: turn.is_some(), note }))
+    }
+
     fn session_btw(&self, session: SessionId, question: String) -> CoreResult<String> {
         let inner = self.inner.clone();
         let Some(s) = inner.session(&session) else {
@@ -1659,6 +1727,8 @@ impl CoreClient for MockCore {
             token_gate: None,
             permission_classifier: false,
             archived: false,
+            usage_limit: None,
+            goal: None,
         };
         inner.state.lock().sessions.push(session.clone());
         inner.emit(CoreEvent::SessionUpserted(session.clone()));
@@ -1815,6 +1885,79 @@ impl CoreClient for MockCore {
             Some(d) => ready(Ok(ChangesetDiff { files: crate::model::diff::parse_unified(d) })),
             None => ready(Err(anyhow::anyhow!("unknown changeset {changeset}"))),
         }
+    }
+
+    fn review_guide(&self, changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        ready(self.inner.guide_state(&changeset))
+    }
+
+    /// One stop per file of the diff (a note on the first changed line), the last file as a
+    /// mechanical change when there are several, and one open question. A changeset whose
+    /// title contains "guide-fail" fails.
+    fn write_review_guide(&self, changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        let inner = self.inner.clone();
+        let Some(cs) = inner.state.lock().changesets.iter().find(|c| c.id == changeset).cloned() else {
+            return ready(Err(anyhow::anyhow!("unknown changeset {changeset}")));
+        };
+        let files = crate::model::diff::parse_unified(inner.state.lock().diffs.get(&changeset).map(String::as_str).unwrap_or(""));
+        let id = changeset.clone();
+        let finish = move || {
+            if inner.options.live {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            let n = files.len();
+            let stops = files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let lines: Vec<u32> = f.hunks.iter().flat_map(|h| h.lines.iter().filter_map(|l| l.new_no)).collect();
+                    let first = f.hunks.iter().flat_map(|h| &h.lines).find(|l| l.kind == crate::model::diff::LineKind::Added).and_then(|l| l.new_no);
+                    let (start, end) = (lines.iter().copied().min().unwrap_or(1), lines.iter().copied().max().unwrap_or(1));
+                    let mechanical = n > 1 && i == n - 1;
+                    GuideStop {
+                        title: if mechanical { format!("Follow-up in {}", f.path()) } else { format!("What changed in {}", f.path()) },
+                        summary: format!("Read `{}` first: the rest builds on it.", f.path()),
+                        attention: if i == 0 { Attention::Risk } else if mechanical { Attention::None } else { Attention::Contract },
+                        mechanical,
+                        excerpts: vec![GuideExcerpt {
+                            path: f.path().to_string(),
+                            start_line: start,
+                            end_line: end,
+                            notes: first.map(|l| GuideLineNote { line: l, note: "The change starts here.".into() }).into_iter().collect(),
+                        }],
+                    }
+                })
+                .collect();
+            let error = cs.title.contains("guide-fail").then(|| "the guide could not be read: the answer contains no JSON object".to_string());
+            if error.is_none() {
+                let guide = ReviewGuide {
+                    changeset_id: id.clone().into(),
+                    revision: cs.revision,
+                    head_commit: String::new(),
+                    created_at: "2026-11-30T12:00:00Z".into(),
+                    stops,
+                    questions: vec!["Is the empty case tested?".into()],
+                    cost_usd: 0.012,
+                };
+                inner.state.lock().guides.insert(id.clone(), guide);
+            }
+            inner.state.lock().guide_errors.retain(|c, _| *c != id);
+            if let Some(e) = &error {
+                inner.state.lock().guide_errors.insert(id.clone(), e.clone());
+            }
+            inner.emit(CoreEvent::ReviewGuideDone { changeset_id: id, error });
+        };
+        let mut st = self.inner.guide_state(&changeset);
+        if let Ok(s) = &mut st {
+            s.writing = true;
+            s.error = None;
+        }
+        if self.inner.options.live {
+            thread::spawn(finish);
+        } else {
+            finish();
+        }
+        ready(st)
     }
 
     fn request_changes(&self, changeset: ChangesetId, comments: Vec<ReviewComment>, summary: Option<String>) -> CoreResult<()> {
@@ -2818,6 +2961,10 @@ impl CoreClient for MockCore {
         ready(Ok(fixtures::usage_summary(session.as_deref())))
     }
 
+    fn usage_limits(&self, _refresh: bool) -> CoreResult<UsageLimits> {
+        ready(Ok(fixtures::usage_limits()))
+    }
+
     fn skill_get(&self, name: String, _scope: Option<audit::SkillScope>) -> CoreResult<Vec<audit::ProposalFile>> {
         if !self.inner.state.lock().skills.iter().any(|s| s.name == name) {
             return ready(Err(anyhow::anyhow!("unknown skill {name}")));
@@ -3341,6 +3488,82 @@ mod tests {
     }
 
     #[test]
+    fn limit_action_needs_a_usage_limit_stop() {
+        let core = core();
+        open(&core);
+        assert!(smol::block_on(core.set_limit_action("s-3".into(), LimitAction::Resume)).is_err());
+        core.inner.update_session("s-3", |s| {
+            s.usage_limit = Some(UsageLimitStop {
+                resets_at: "2026-11-30T14:00:00Z".into(),
+                turn: 2,
+                action: LimitAction::Off,
+                fire_at: "2026-11-30T14:01:30Z".into(),
+                limit_type: Some("five_hour".into()),
+            })
+        });
+        smol::block_on(core.set_limit_action("s-3".into(), LimitAction::Snooze)).unwrap();
+        let st = core.inner.state.lock();
+        let s3 = st.sessions.iter().find(|s| s.id == "s-3").unwrap();
+        assert_eq!(s3.usage_limit.as_ref().unwrap().action, LimitAction::Snooze);
+    }
+
+    #[test]
+    fn review_guides_are_written_from_the_diff_and_go_stale() {
+        let core = core();
+        let snap = open(&core);
+        let events = core.subscribe();
+        let cs = snap.changesets.iter().find(|c| core.inner.state.lock().diffs.get(&c.id).is_some_and(|d| d.matches("diff --git").count() > 1)).unwrap().clone();
+        let before = smol::block_on(core.review_guide(cs.id.clone())).unwrap();
+        assert!(before.guide.is_none() && !before.stale);
+        let r = smol::block_on(core.write_review_guide(cs.id.clone())).unwrap();
+        assert!(r.writing && r.error.is_none());
+        let done = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
+            CoreEvent::ReviewGuideDone { changeset_id, error } => Some((changeset_id, error)),
+            _ => None,
+        });
+        assert_eq!(done, Some((cs.id.clone(), None)));
+        let g = smol::block_on(core.review_guide(cs.id.clone())).unwrap();
+        let guide = g.guide.unwrap();
+        assert!(!g.stale && guide.stops.len() > 1);
+        assert!(guide.stops.last().unwrap().mechanical && !guide.stops[0].mechanical, "mechanical changes last");
+        let files = crate::model::diff::parse_unified(&core.inner.state.lock().diffs[&cs.id]);
+        let m = crate::model::diff::ReviewModel::from_files(files);
+        for s in &guide.stops {
+            for e in &s.excerpts {
+                assert!(m.row_of_line(&e.path, e.start_line).is_some(), "{} is in the diff", e.path);
+            }
+        }
+        core.inner.state.lock().changesets.iter_mut().find(|c| c.id == cs.id).unwrap().revision += 1;
+        assert!(smol::block_on(core.review_guide(cs.id)).unwrap().stale);
+    }
+
+    #[test]
+    fn edit_from_gives_the_message_back_for_idle_implementers_only() {
+        let core = core();
+        let snap = open(&core);
+        let advisor = snap.sessions.iter().find(|s| s.preset == Preset::Advisor).unwrap();
+        assert!(!advisor.can_edit_from());
+        let page = smol::block_on(core.transcript(advisor.id.clone(), None)).unwrap();
+        let (seq, _) = page.events.iter().find(|(_, e)| matches!(e, TranscriptEvent::UserMessage { .. })).unwrap();
+        assert!(smol::block_on(core.edit_from(advisor.id.clone(), *seq)).is_err());
+
+        let imp = snap.sessions.iter().find(|s| s.preset == Preset::Implementer && s.branch.is_some()).unwrap().id.clone();
+        core.inner.update_session(&imp, |s| s.state = SessionState::Idle);
+        let page = smol::block_on(core.transcript(imp.clone(), None)).unwrap();
+        let users: Vec<_> = page.events.iter().filter_map(|(seq, e)| match e {
+            TranscriptEvent::UserMessage { text, .. } => Some((*seq, text.clone())),
+            _ => None,
+        }).collect();
+        let (seq, text) = users[0].clone();
+        let r = smol::block_on(core.edit_from(imp.clone(), seq)).unwrap();
+        assert_eq!(r.draft, text);
+        assert!(!r.conversation_rewound && r.note.is_some(), "the first message only puts the files back");
+        assert!(smol::block_on(core.edit_from(imp.clone(), -5)).is_err(), "not a user message");
+        core.inner.update_session(&imp, |s| s.state = SessionState::Running);
+        assert!(smol::block_on(core.edit_from(imp, seq)).is_err(), "refused while the agent works");
+    }
+
+    #[test]
     fn move_card_keeps_ranks_dense() {
         let core = core();
         open(&core);
@@ -3607,9 +3830,11 @@ second line".into(), Some("haiku".into()), Some(Effort::Low), Some("opus".into()
             extra_prompt: None,
             create_cards: false,
             permission_classifier: None,
+            goal: Some("- tests pass\n- docs updated".into()),
         };
         let id = smol::block_on(core.start_session(req)).unwrap();
         let s = core.inner.session(&id).unwrap();
+        assert_eq!(s.goal.as_ref().map(|g| g.condition.as_str()), Some("- tests pass - docs updated"));
         assert_eq!(s.effort, Some(Effort::High));
         assert_eq!(s.advisor_model.as_deref(), Some("opus"));
         smol::block_on(core.set_session_options(id.clone(), Some(Some("haiku".into())), Some(None), Some(Some("fable".into())))).unwrap();

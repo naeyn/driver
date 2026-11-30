@@ -219,6 +219,130 @@ pub struct Session {
     /// (`quick.new`, `quick.open`). Archived chats can be reopened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// The last turn was stopped by the backend's usage limit (status `rejected`, or a
+    /// 429 error naming a reset time). Says what happens at the reset; cleared by the
+    /// next message, a stop, or when the core acted on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitStop>,
+    /// The backend's goal for this session (Claude Code `/goal`): a condition it keeps
+    /// working toward. Read from the backend's own goal messages; kept across a stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<SessionGoal>,
+}
+
+/// A session's goal (`Session.goal`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGoal {
+    /// The condition, as the backend repeats it.
+    pub condition: String,
+    /// The backend's status note, e.g. `not yet evaluated` or `3 turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Turns spent on it, when the status note says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    /// Not with the backend yet: the core sends `/goal <condition>` after the next
+    /// completed turn (the first turn of a new session, or of a session resumed after a
+    /// stop).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+}
+
+/// What a goal message of the backend says (Claude Code: the output of `/goal`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalReport {
+    /// A goal is set or active.
+    Goal(SessionGoal),
+    /// The goal was cleared, or there is none.
+    Cleared,
+}
+
+impl GoalReport {
+    /// Reads `Goal set: <c>`, `Goal active: <c> (<status>)` and `Goal cleared...` /
+    /// `No goal set...`. `None` for anything else.
+    pub fn parse(text: &str) -> Option<GoalReport> {
+        let t = text.trim();
+        if let Some(c) = t.strip_prefix("Goal set:") {
+            let condition = c.trim().to_string();
+            return (!condition.is_empty()).then(|| {
+                GoalReport::Goal(SessionGoal {
+                    condition,
+                    ..SessionGoal::default()
+                })
+            });
+        }
+        if let Some(rest) = t.strip_prefix("Goal active:") {
+            let rest = rest.trim();
+            let (condition, status) = match rest.rfind(" (") {
+                Some(i) if rest.ends_with(')') => {
+                    (rest[..i].trim(), Some(rest[i + 2..rest.len() - 1].trim().to_string()))
+                }
+                _ => (rest, None),
+            };
+            if condition.is_empty() {
+                return None;
+            }
+            let turns = status.as_deref().and_then(|s| {
+                let (n, unit) = s.split_once(' ')?;
+                unit.starts_with("turn").then(|| n.parse().ok()).flatten()
+            });
+            return Some(GoalReport::Goal(SessionGoal {
+                condition: condition.to_string(),
+                status,
+                turns,
+                pending: false,
+            }));
+        }
+        if t.starts_with("Goal cleared") || t.starts_with("No goal set") {
+            return Some(GoalReport::Cleared);
+        }
+        None
+    }
+}
+
+/// What the core does when a usage limit stopped a session's turn (project setting
+/// `usage_limit_action`, `session.limit_action`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitAction {
+    /// Nothing: the session shows the stop and offers the other two.
+    #[default]
+    Off,
+    /// At the reset (plus a small margin) the core resumes the session with a short
+    /// continue note.
+    Resume,
+    /// The session stays quiet until the reset; then the core says that it can
+    /// continue (`session.limit_reset`, a `limit_reset` event) without sending anything.
+    Snooze,
+}
+
+impl LimitAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitAction::Off => "off",
+            LimitAction::Resume => "resume",
+            LimitAction::Snooze => "snooze",
+        }
+    }
+}
+
+/// A turn stopped by the usage limit, and the timer armed for its reset. Kept in the
+/// session record, so an armed timer survives a core restart. One timer per
+/// (session, `turn`, `resets_at`): arming the same one again changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimitStop {
+    /// When the backend said the limit resets.
+    pub resets_at: Timestamp,
+    /// The session's turn count (completed plus cut-off turns) when the limit stopped it.
+    pub turn: u32,
+    /// What happens at `fire_at`; `off`: only offered.
+    #[serde(default)]
+    pub action: LimitAction,
+    /// When the core acts: `resets_at` plus a small margin.
+    pub fire_at: Timestamp,
+    /// Which window, e.g. `five_hour`, when the backend said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_type: Option<String>,
 }
 
 /// Reasoning effort level (Claude Code: `--effort`). Higher levels think longer and
@@ -366,4 +490,31 @@ pub struct BackendInfo {
     /// in): what the user should do. Absent when it is ready or the core cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_messages_are_read() {
+        let goal = |c: &str, status: Option<&str>, turns: Option<u32>| {
+            Some(GoalReport::Goal(SessionGoal {
+                condition: c.into(),
+                status: status.map(Into::into),
+                turns,
+                pending: false,
+            }))
+        };
+        assert_eq!(GoalReport::parse("Goal set: tests pass"), goal("tests pass", None, None));
+        assert_eq!(
+            GoalReport::parse("Goal active: The file (a.txt) exists (not yet evaluated)"),
+            goal("The file (a.txt) exists", Some("not yet evaluated"), None)
+        );
+        assert_eq!(GoalReport::parse("Goal active: x (3 turns)"), goal("x", Some("3 turns"), Some(3)));
+        assert_eq!(GoalReport::parse("Goal cleared: x"), Some(GoalReport::Cleared));
+        assert_eq!(GoalReport::parse("No goal set. Usage: `/goal <condition>`"), Some(GoalReport::Cleared));
+        assert_eq!(GoalReport::parse("Goal set:"), None);
+        assert_eq!(GoalReport::parse("ok"), None);
+    }
 }

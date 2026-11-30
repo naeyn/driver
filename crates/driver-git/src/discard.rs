@@ -66,6 +66,8 @@ impl Repo {
             .args(["config", "--remove-section"])
             .arg(format!("branch.{}", util::session_branch(session_id)))
             .output();
+        // The discard ref keeps the work; the per-turn checkpoints are not needed any more.
+        self.delete_checkpoints(session_id)?;
         Ok(DiscardedChangeset {
             session_id: session_id.to_string(),
             discarded_at: ts,

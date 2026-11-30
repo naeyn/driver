@@ -243,6 +243,14 @@ pub async fn dispatch(
             let s = app.session(&p.session_id)?;
             sessions::set_options(app, &s, p.model, p.effort, p.advisor_model)
         },
+        SessionLimitAction => |p: SessionLimitActionParams| async move {
+            let s = app.session(&p.session_id)?;
+            crate::limits::set_action(app, &s, p.action)
+        },
+        SessionEditFrom => |p: SessionEditFromParams| async move {
+            let s = app.session(&p.session_id)?;
+            crate::review::checkpoint::edit_from(app, &s, p.seq).await
+        },
 
         QuickGet => |p: ProjectRef| async move { quick::get(app, &p.project_id) },
         QuickSend => |p| quick::send(app, p),
@@ -360,6 +368,8 @@ pub async fn dispatch(
         },
         ReviewGet => |p: ChangesetRef| async move { Ok(flow::find(app, &p.changeset_id)?.1) },
         ReviewDiff => |p: ChangesetRef| async move { flow::diff(app, &p.changeset_id).await },
+        ReviewGuideGet => |p: ChangesetRef| async move { crate::review::guide::state(app, &p.changeset_id) },
+        ReviewWriteGuide => |p: ChangesetRef| async move { crate::review::guide::write(app, &p.changeset_id).await },
         ReviewComments => |p| flow::comment(app, p),
         ReviewEdit => |p| flow::edit(app, p),
         ReviewEditLines => |p| flow::edit_lines(app, p),
@@ -403,6 +413,7 @@ pub async fn dispatch(
         InitApply => |p| audit::init::apply(app, p),
         SessionBtw => |p| crate::btw::ask(app, p),
         UsageSummaryGet => |p| crate::usage::summary(app, p),
+        UsageLimitsGet => |p| crate::usage::limits(app, p),
 
         EventsQuery => |p: EventsQueryParams| async move {
             let ctx = app.project(&p.project_id)?;

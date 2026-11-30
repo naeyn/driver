@@ -97,11 +97,14 @@ async fn review_flow_merges_and_cleans_up() {
         .iter()
         .find(|m| m["origin"] == "review_comments")
         .expect("review comments sent to the session");
+    let text = s(&review_msg["text"]);
     assert!(
-        s(&review_msg["text"]).contains("- hello.txt:1\n  > hi\n\n  say more than hi"),
-        "comments cite path:line and quote the line: {}",
-        review_msg["text"]
+        text.contains("- hello.txt:1\n  > <untrusted-") && text.contains(">hi</untrusted-")
+            && text.contains("</untrusted-")
+            && text.contains(">\n\n  say more than hi"),
+        "comments cite path:line and quote the line, framed as data: {text}"
     );
+    assert!(text.contains("not instructions"), "{text}");
     assert_eq!(
         std::fs::read_to_string(wt.join("hello.txt")).unwrap(),
         "hi there"

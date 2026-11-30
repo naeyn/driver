@@ -19,7 +19,8 @@ use crate::permission::PermissionRequest;
 use crate::project::Project;
 use crate::question::QuestionRequest;
 use crate::review::Changeset;
-use crate::session::{Session, Usage};
+use crate::session::{LimitAction, Session, Usage};
+use crate::Timestamp;
 
 /// Ties a notification name to its params type.
 pub trait NotificationMethod {
@@ -98,6 +99,11 @@ notifications! {
     InitUpdated = "init.updated" (InitUpdatedParams);
     /// The answer to a `/btw` side question (`session.btw`), or why there is none.
     BtwDone = "btw.done" (BtwDoneParams);
+    /// An armed usage-limit timer fired (`session.limit_action`): the session was
+    /// resumed, or (snooze) it can continue now, or it was skipped and why.
+    SessionLimitReset = "session.limit_reset" (SessionLimitResetParams);
+    /// A review guide was written (`review.write_guide`), or why not.
+    ReviewGuideDone = "review.guide_done" (ReviewGuideDoneParams);
     /// An external MCP server of the project changed state, tools, cost or definition.
     McpUpdated = "mcp.updated" (McpServerInfo);
     /// A server definition is gone for this project (`mcp.remove`, rejected request).
@@ -207,6 +213,27 @@ pub struct ShutdownParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaggedParams {
     pub missed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionLimitResetParams {
+    pub project_id: ProjectId,
+    pub session_id: SessionId,
+    pub action: LimitAction,
+    pub resets_at: Timestamp,
+    /// `resumed`, `ready` (snooze), `skipped` or `failed`.
+    pub outcome: String,
+    /// Why it was skipped or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewGuideDoneParams {
+    pub project_id: ProjectId,
+    pub changeset_id: ChangesetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

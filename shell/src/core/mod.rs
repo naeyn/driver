@@ -101,6 +101,15 @@ pub trait CoreClient: Send + Sync + 'static {
 
     // Review
     fn changeset_diff(&self, changeset: ChangesetId) -> CoreResult<ChangesetDiff>;
+    /// `review.guide`: the changeset's stored review guide and whether it is stale, being
+    /// written or failed.
+    fn review_guide(&self, _changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        unsupported("review.guide")
+    }
+    /// `review.write_guide`: starts writing the guide; `CoreEvent::ReviewGuideDone` follows.
+    fn write_review_guide(&self, _changeset: ChangesetId) -> CoreResult<ReviewGuideState> {
+        unsupported("review.write_guide")
+    }
     fn request_changes(&self, changeset: ChangesetId, comments: Vec<ReviewComment>, summary: Option<String>) -> CoreResult<()>;
     fn save_user_edit(&self, changeset: ChangesetId, edit: LineEdit) -> CoreResult<()>;
     /// Merges into the base branch. `message` is the squash/merge commit message; `None` lets
@@ -194,6 +203,19 @@ pub trait CoreClient: Send + Sync + 'static {
     fn session_btw(&self, _session: SessionId, _question: String) -> CoreResult<String> {
         unsupported("session.btw")
     }
+    /// `session.limit_action`: what happens at the reset of the usage limit that stopped the
+    /// session (`Resume` resumes it then, `Snooze` only says it can continue, `Off` disarms).
+    /// The session comes back through `session.upserted`.
+    fn set_limit_action(&self, _session: SessionId, _action: LimitAction) -> CoreResult<()> {
+        unsupported("session.limit_action")
+    }
+    /// `session.edit_from`: "Edit from here" on the user message at project seq `seq`. The
+    /// worktree's files go back to the state before it (and the conversation, when the backend
+    /// can resume there); the result carries the message's text for the composer. The session
+    /// comes back through `session.upserted`.
+    fn edit_from(&self, _session: SessionId, _seq: i64) -> CoreResult<EditFrom> {
+        unsupported("session.edit_from")
+    }
     /// `quick.list`: the active quick chat and the archived ones (newest first). The shell gets
     /// the same from the project snapshot and `session.upserted`; this is for re-reads.
     #[allow(dead_code)]
@@ -250,6 +272,11 @@ pub trait CoreClient: Send + Sync + 'static {
     /// `usage.summary`: where context tokens went, for one session or (`None`) the project.
     fn usage_summary(&self, _session: Option<SessionId>) -> CoreResult<UsageSummary> {
         unsupported("usage.summary")
+    }
+    /// `usage.limits`: the plan's limits (share used, resets); `refresh` asks the backend
+    /// again instead of taking the core's cached answer.
+    fn usage_limits(&self, _refresh: bool) -> CoreResult<UsageLimits> {
+        unsupported("usage.limits")
     }
 
     // Skills, guidelines, manual guide (`skill.*`, `guideline.list`, `manual.*`).

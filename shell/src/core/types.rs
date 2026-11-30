@@ -17,6 +17,11 @@ pub use driver_proto::audit;
 pub use driver_proto::question::{Question, QuestionAnswer, QuestionKind, QuestionOption, QuestionRequest, QuestionState};
 /// Reasoning effort (`--effort`), shown as it comes.
 pub use driver_proto::Effort;
+/// Usage-limit stops and what happens at their reset, shown as they come.
+pub use driver_proto::{LimitAction, UsageLimitStop};
+pub use driver_proto::session::SessionGoal;
+/// Review guides (`review.guide`), shown as they come.
+pub use driver_proto::{Attention, GuideExcerpt, GuideLineNote, GuideStop, ReviewGuide, ReviewGuideState};
 /// External MCP servers (Connections view, inbox), shown as they come. Never carry a secret
 /// value: only `${secret:NAME}` placeholders and whether each name is set.
 pub use driver_proto::{McpScope, McpSecret, McpServerConfig, McpServerInfo, McpServerRequest, McpState, McpToolInfo, McpTransport};
@@ -160,6 +165,11 @@ pub struct ProjectSettings {
     /// An accepted audit proposal is committed on the checkout's branch and merged into the
     /// worktree sessions based on it.
     pub commit_accepted_proposals: bool,
+    /// What happens when a usage limit stops a session's turn: only offered, resumed at the
+    /// reset, or quiet until the reset.
+    pub usage_limit_action: LimitAction,
+    /// The computer does not go to sleep while sessions work (or wait to resume at a reset).
+    pub keep_awake: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +409,10 @@ pub struct Session {
     pub permission_classifier: bool,
     /// A quick chat that is not the project's active one.
     pub archived: bool,
+    /// The last turn was stopped by the usage limit, and what happens at its reset.
+    pub usage_limit: Option<UsageLimitStop>,
+    /// The backend's goal (Claude Code `/goal`): what it keeps working toward.
+    pub goal: Option<SessionGoal>,
 }
 
 impl Session {
@@ -406,11 +420,31 @@ impl Session {
         self.tool_scope == ToolScope::Quick
     }
 
+    /// "Edit from here" is offered on its user messages: an implementer in its own worktree
+    /// (it has a branch) that waits for the next message. The core checks again (and refuses
+    /// while background tasks run or once the changeset was merged or discarded).
+    pub fn can_edit_from(&self) -> bool {
+        self.preset == Preset::Implementer
+            && self.branch.is_some()
+            && !self.is_quick()
+            && matches!(self.state, SessionState::Idle | SessionState::Interrupted)
+            && !self.stopping
+    }
+
     /// Counted as running (status bar, Sessions header): a backend process is alive or a turn is
     /// in progress. The core keeps the two in agreement (an interrupted session has no process).
     pub fn is_running(&self) -> bool {
         self.live || self.state.is_active()
     }
+}
+
+/// What `session.edit_from` did: the edited message's text for the composer, whether the
+/// conversation was rewound too, and why not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditFrom {
+    pub draft: String,
+    pub conversation_rewound: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -429,6 +463,9 @@ pub struct StartSession {
     pub create_cards: bool,
     /// Per-session choice for the classifier option; `None`: the project setting.
     pub permission_classifier: Option<bool>,
+    /// A goal the agent keeps working toward (`/goal`, sent after the first turn); the form
+    /// offers the card's acceptance notes.
+    pub goal: Option<String>,
 }
 
 
@@ -777,6 +814,8 @@ pub enum CoreEvent {
     ProposalUpdated(Box<audit::Proposal>),
     /// The answer to a `/btw` side question (`btw.done`).
     BtwDone(BtwAnswer),
+    /// A changeset's review guide was written, or why not (`review.guide_done`).
+    ReviewGuideDone { changeset_id: ChangesetId, error: Option<String> },
 }
 
 /// The answer to a `/btw` side question (`session.btw` → `btw.done`). `error`: the question
@@ -955,3 +994,5 @@ pub use driver_proto::project::DEFAULT_MAX_TOOL_RESULT_TOKENS;
 pub use driver_proto::methods::{InitState, InitStatusInfo};
 /// `usage.summary`: where context tokens went, per project or per session.
 pub use driver_proto::methods::{UsageBudget, UsageShare, UsageShareKind, UsageSummary, UsageToolRow};
+/// `usage.limits`: the account's plan limits as the backend reports them.
+pub use driver_proto::methods::{PlanLimit, UsageLimits};

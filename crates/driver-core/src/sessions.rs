@@ -18,7 +18,7 @@ use driver_proto::notifications::SessionUpdated;
 use driver_proto::{
     Behavior, CardId, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
     MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
-    SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind,
+    SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind, GoalReport, SessionGoal,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -62,6 +62,12 @@ pub struct SessionEntry {
     /// The current process was started with the classifier option: check the mode
     /// its first init reports.
     classifier_check: AtomicBool,
+    /// The running turn got a `rejected` rate-limit status: its reset time and window,
+    /// read when the turn ends (see [`crate::limits`]).
+    pub(crate) limit_hit: Mutex<Option<(driver_proto::Timestamp, Option<String>)>>,
+    /// The backend's latest main-conversation message id ([`AdapterEvent::ResumePoint`]),
+    /// kept with the turn's checkpoint.
+    pub(crate) resume_point: Mutex<Option<String>>,
 }
 
 fn kv_compiled(sid: &SessionId) -> String {
@@ -83,6 +89,11 @@ fn kv_turn_usage(sid: &SessionId) -> String {
 /// the next delivered message.
 fn kv_pending_prompt(sid: &SessionId) -> String {
     format!("pendingprompt:{sid}")
+}
+/// Where the next resume continues the conversation ("Edit from here"); kept until the
+/// backend reports its init.
+pub(crate) fn kv_resume_at(sid: &SessionId) -> String {
+    format!("resumeat:{sid}")
 }
 
 /// Sent by `session.resume` (without text) when the last turn was cut off.
@@ -178,6 +189,8 @@ impl SessionEntry {
             state_tx,
             proc_lock: Arc::new(tokio::sync::Mutex::new(())),
             classifier_check: AtomicBool::new(false),
+            limit_hit: Mutex::new(None),
+            resume_point: Mutex::new(None),
         })
     }
 
@@ -666,6 +679,20 @@ pub async fn start_with(
         token_gate: None,
         permission_classifier,
         archived: false,
+        usage_limit: None,
+        // Sent after the first turn, so the agent reads the task before the goal.
+        goal: params
+            .goal
+            .as_deref()
+            // One line: the backend takes the rest of the command line. Acceptance notes
+            // may be an agent's: no hidden characters, no `$` or `@` expansion.
+            .map(|g| crate::untrusted::neutralize(&g.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .filter(|g| !g.is_empty())
+            .map(|condition| SessionGoal {
+                condition,
+                pending: true,
+                ..SessionGoal::default()
+            }),
     };
     let s = SessionEntry::new(p.clone(), rec.clone(), compiled.clone(), Vec::new());
     s.set_compiled(compiled);
@@ -919,6 +946,10 @@ async fn spawn(
         session_dir,
         app_data: app.paths.root.clone(),
         resume: None,
+        resume_at: match &resume {
+            Some(_) => p.store.kv_get(&kv_resume_at(&s.id)).ok().flatten(),
+            None => None,
+        },
         inherit_user_mcp: p.settings().inherit_user_mcp,
         permission_classifier: rec.permission_classifier,
         project_root: p.root.clone(),
@@ -1002,6 +1033,14 @@ fn pump(
                         let _ = s.project.store.kv_set(&kv_turn_usage(&s.id), &j);
                     }
                     running = Some(u);
+                }
+                AdapterEvent::ResumePoint(id) => {
+                    *s.resume_point.lock().unwrap() = Some(id);
+                }
+                AdapterEvent::CommandOutput { command, text } => {
+                    if command == "goal" && s.is_current(gen) {
+                        on_goal_report(&app, &s, &text);
+                    }
                 }
                 AdapterEvent::Record(mut data) => {
                     if let EventData::TurnEnded {
@@ -1109,8 +1148,50 @@ fn record_cut_off_turn(app: &App, s: &SessionEntry, running: Usage, why: &str) {
     s.update(app, |r| add_usage(&mut r.usage, &usage));
 }
 
+/// The backend reported on its goal (`/goal` output): keep it on the session.
+fn on_goal_report(app: &Arc<App>, s: &Arc<SessionEntry>, text: &str) {
+    let Some(report) = GoalReport::parse(text) else {
+        return;
+    };
+    s.update(app, |r| {
+        r.goal = match report {
+            GoalReport::Goal(g) => Some(g),
+            GoalReport::Cleared => None,
+        }
+    });
+}
+
+/// After a completed turn: send a goal the backend does not have yet (`/goal
+/// <condition>`, as a core message). A failed send keeps it pending.
+fn send_pending_goal(app: &Arc<App>, s: &Arc<SessionEntry>) {
+    let rec = s.snapshot();
+    let Some(goal) = rec.goal.filter(|g| g.pending) else {
+        return;
+    };
+    if rec.state != SessionState::Idle || rec.usage_limit.is_some() {
+        return;
+    }
+    s.update(app, |r| {
+        if let Some(g) = r.goal.as_mut() {
+            g.pending = false;
+        }
+    });
+    let (app, s) = (app.clone(), s.clone());
+    tokio::spawn(async move {
+        let text = format!("/goal {}", goal.condition);
+        if let Err(e) = send(&app, &s, &text, MessageOrigin::Core).await {
+            tracing::warn!(session = %s.id, "cannot send the goal: {e}");
+            s.update(&app, |r| {
+                if let Some(g) = r.goal.as_mut().filter(|g| g.condition == goal.condition) {
+                    g.pending = true;
+                }
+            });
+        }
+    });
+}
+
 fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
-    app.record(&s.project, Some(&s.id), data.clone());
+    let recorded = app.record(&s.project, Some(&s.id), data.clone());
     if !s.is_current(gen) {
         // A detached process (stop, take-over, close): log only, but count what its
         // last turn cost.
@@ -1144,6 +1225,8 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                     },
                 );
             }
+            // A conversation pin ("Edit from here") is used up once the backend runs.
+            let _ = s.project.store.kv_delete(&kv_resume_at(&s.id));
             s.update(app, |r| {
                 r.backend_session_id = Some(backend_session_id);
                 if model.is_some() {
@@ -1165,9 +1248,17 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
             });
         }
         EventData::RateLimit {
-            status, resets_at, ..
+            status,
+            resets_at,
+            limit_type,
+            ..
         } => {
             let stalled = status != "allowed" && status != "allowed_warning";
+            // Kept for the end of the turn: whether the limit stopped it.
+            *s.limit_hit.lock().unwrap() = match (&*status, &resets_at) {
+                ("rejected", Some(at)) => Some((at.clone(), limit_type)),
+                _ => None,
+            };
             s.update(app, |r| {
                 r.stalled_until = if stalled { resets_at } else { None }
             });
@@ -1180,6 +1271,13 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
             result,
             ..
         } => {
+            let limit = crate::limits::detect(
+                // Kept while the status stays `rejected`: the stream reports changes only.
+                s.limit_hit.lock().unwrap().clone(),
+                outcome,
+                error.as_deref().or(result.as_deref()),
+                chrono::Utc::now(),
+            );
             s.update(app, |r| {
                 add_usage(&mut r.usage, &usage);
                 r.stalled_until = None;
@@ -1211,11 +1309,35 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                 ),
             };
             s.set_state(app, to, reason);
+            if let Some((resets_at, limit_type)) = limit {
+                crate::limits::stopped(app, s, resets_at, limit_type);
+            }
+            if outcome == TurnOutcome::Completed {
+                send_pending_goal(app, s);
+            }
             let rec = s.snapshot();
             if rec.tool_scope.is_audit_like() {
                 // Audit / init: token gate, audit bookkeeping.
                 crate::audit::on_turn_end(app, s, outcome);
             }
+            // Per-turn checkpoint of an implementer worktree ("Edit from here"). Its
+            // number counts every `turn_ended` of the session so far, this one included.
+            let resume_at = s.resume_point.lock().unwrap().take();
+            let checkpoint = match &recorded {
+                Some(ev)
+                    if rec.preset == Preset::Implementer
+                        && rec.workspace.kind == WorkspaceKind::Worktree =>
+                {
+                    s.project
+                        .store
+                        .count_kind(&s.id, "turn_ended", ev.seq)
+                        .ok()
+                        .filter(|n| *n > 0)
+                        // Only a completed turn is a clean point to resume the conversation.
+                        .map(|n| (n, resume_at.filter(|_| outcome == TurnOutcome::Completed)))
+                }
+                _ => None,
+            };
             if outcome == TurnOutcome::Completed
                 && background_pending == 0
                 && rec.preset == Preset::Implementer
@@ -1223,6 +1345,9 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
             {
                 let (app, s, final_text) = (app.clone(), s.clone(), result.clone());
                 tokio::spawn(async move {
+                    if let Some((n, at)) = checkpoint {
+                        crate::review::checkpoint::take(&app, &s, n, at).await;
+                    }
                     if let Err(e) = flow::on_turn_end(&app, &s, final_text.as_deref()).await {
                         tracing::warn!("session {}: queueing the changeset failed: {e}", s.id);
                         app.record(
@@ -1238,7 +1363,12 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                 });
             } else if rec.workspace.kind == WorkspaceKind::Worktree {
                 let (app, s) = (app.clone(), s.clone());
-                tokio::spawn(async move { crate::review::propagate::drain_pending(&app, &s).await });
+                tokio::spawn(async move {
+                    if let Some((n, at)) = checkpoint {
+                        crate::review::checkpoint::take(&app, &s, n, at).await;
+                    }
+                    crate::review::propagate::drain_pending(&app, &s).await
+                });
             }
         }
         _ => {}
@@ -1390,6 +1520,8 @@ pub async fn send(
             origin,
         },
     );
+    // A new message supersedes a usage-limit stop (and its armed timer).
+    crate::limits::clear(app, s);
     // A message sent while the agent waits for an answer or a permission is queued by
     // the backend; the session still waits, so the state stays.
     s.set_state_if(app, |st| !st.is_waiting(), SessionState::Running, None);
@@ -1480,6 +1612,22 @@ async fn restart_for_options(app: &Arc<App>, s: &Arc<SessionEntry>) {
         return;
     };
     tracing::info!(session = %s.id, model = ?rec.model, effort = ?rec.effort, advisor_model = ?rec.advisor_model, "restarting the backend for new options");
+    l.handle.shutdown(EXIT_GRACE).await;
+    s.update(app, |r| r.live = false);
+}
+
+/// End an idle session's process so the next message starts it again through the
+/// backend's resume (used by "Edit from here" to apply its conversation pin).
+pub(crate) async fn end_idle_process(app: &Arc<App>, s: &Arc<SessionEntry>) {
+    let _g = s.proc_lock.lock().await;
+    let rec = s.snapshot();
+    if rec.state.is_busy() || rec.background_tasks > 0 {
+        return;
+    }
+    let Some(l) = s.take_live() else {
+        return;
+    };
+    tracing::info!(session = %s.id, "restarting the backend to resume at an earlier turn");
     l.handle.shutdown(EXIT_GRACE).await;
     s.update(app, |r| r.live = false);
 }
@@ -1577,7 +1725,15 @@ pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>, card_to: CardState) -> 
     // exit is not reported as an error.
     let live = s.take_live();
     permissions::cancel_session(app, &s.project, &s.id, "stopped by the user");
-    let now = s.update(app, |r| r.stopping = true);
+    let now = s.update(app, |r| {
+        r.stopping = true;
+        // A stopped session is not resumed at a usage-limit reset.
+        r.usage_limit = None;
+        // The next process gets the goal again, after its first completed turn.
+        if let Some(g) = r.goal.as_mut() {
+            g.pending = true;
+        }
+    });
     tracing::info!(session = %s.id, state = rec.state.as_str(), "stopping");
     let (app, s) = (app.clone(), s.clone());
     tokio::spawn(async move {
@@ -1636,6 +1792,9 @@ async fn finish_stop(
             }
         }
         if let Some(target) = rec.workspace.base_branch.as_deref() {
+            if card_to == CardState::Done {
+                crate::settle::for_session(app, s, "card done").await;
+            }
             crate::cleanup::release_session(app, &s.project, &s.id, target).await;
         }
     }
@@ -2318,6 +2477,8 @@ pub fn recover(app: &Arc<App>, p: &Arc<ProjectCtx>) {
             );
             tracing::info!(session = %s.id, project = %p.id, "session interrupted by the core restart");
         }
+        // A usage-limit timer armed before the restart (fires now when overdue).
+        crate::limits::rearm(app, &s);
     }
 }
 

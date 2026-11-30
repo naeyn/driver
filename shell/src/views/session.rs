@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     message_scroller::{MessageScroller, MessageScrollerState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     spinner::Spinner,
     text::TextView,
     v_flex,
@@ -25,7 +26,8 @@ use crate::assets::X;
 use crate::core::*;
 use crate::model::toolmd;
 use crate::model::trail::TrailLog;
-use crate::model::transcript::{NodeKind, Part, RowUpdate, Transcript, clip_summary, tool_summary, tool_summary_line, usage_line};
+use crate::model::transcript::{NodeKind, Part, RowUpdate, Transcript, Visibility, clip_summary, tool_summary, tool_summary_line, usage_line};
+use crate::ui_state::UiPrefs;
 use crate::store::{self, Store, StoreEvent};
 use crate::Opts;
 
@@ -263,6 +265,8 @@ impl SessionView {
     fn finish_initial(&mut self, cx: &mut Context<Self>) {
         let t0 = std::time::Instant::now();
         self.transcript = Transcript::with_seqs(std::mem::take(&mut self.history));
+        let visibility = cx.try_global::<UiPrefs>().map(|p| p.state.transcript_visibility).unwrap_or_default();
+        self.transcript.set_visibility(visibility);
         if let Some(p) = self.probe.as_mut() {
             p.build_ms = t0.elapsed().as_secs_f32() * 1000.;
         }
@@ -618,6 +622,79 @@ impl SessionView {
         }
     }
 
+    /// What happens at the reset of the usage limit that stopped the session.
+    fn limit_action(&mut self, action: LimitAction, cx: &mut Context<Self>) {
+        if self.busy(cx) || self.session(cx).is_none_or(|s| s.usage_limit.is_none()) {
+            return;
+        }
+        let fut = self.store.read(cx).core().set_limit_action(self.session_id.clone(), action);
+        let doing = match action {
+            LimitAction::Resume => "Arming the resume…",
+            LimitAction::Snooze => "Snoozing…",
+            LimitAction::Off => "Cancelling…",
+        };
+        self.track(doing, "Changing what happens at the reset", fut, cx);
+    }
+
+    /// The last turn was stopped by the usage limit: when it resets, and Resume at reset /
+    /// Snooze until reset (or cancel the one that is armed).
+    fn render_usage_limit(&self, s: &Session, stop: &UsageLimitStop, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let busy = self.pending.is_some() || s.stopping;
+        let armed = stop.action;
+        let mut buttons = h_flex().gap_2().justify_end();
+        if armed != LimitAction::Off {
+            buttons = buttons.child(
+                Button::new("limit-off")
+                    .small()
+                    .ghost()
+                    .label("Cancel")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.limit_action(LimitAction::Off, cx))),
+            );
+        }
+        if armed != LimitAction::Snooze {
+            buttons = buttons.child(
+                Button::new("limit-snooze")
+                    .small()
+                    .outline()
+                    .icon(X::Clock)
+                    .label("Snooze until reset")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.limit_action(LimitAction::Snooze, cx))),
+            );
+        }
+        if armed != LimitAction::Resume {
+            buttons = buttons.child(
+                Button::new("limit-resume")
+                    .small()
+                    .primary()
+                    .icon(X::CirclePlay)
+                    .label("Resume at reset")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.limit_action(LimitAction::Resume, cx))),
+            );
+        }
+        v_flex()
+            .flex_none()
+            .mx_5()
+            .mt_3()
+            .p_3()
+            .gap_2()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.warning.opacity(0.6))
+            .bg(theme.warning.opacity(0.07))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(X::Gauge).small().text_color(warn_text(cx)))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Stopped by the usage limit")),
+            )
+            .child(div().text_sm().text_color(theme.muted_foreground).child(crate::core::convert::usage_limit_text(stop)))
+            .child(buttons)
+    }
+
     fn open_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let card = self.store.read(cx).card(id).cloned();
         if let Some(card) = card {
@@ -760,6 +837,38 @@ impl SessionView {
         };
         store::call_or(&self.store, cx, what, fut, move |this: &mut Self, _, cx| done(this, cx), move |this: &mut Self, _, cx| done(this, cx));
         cx.notify();
+    }
+
+    /// "Edit from here" on a user message: the core puts the worktree's files back to the state
+    /// before it (and rewinds the conversation when it can); the message comes back into the
+    /// composer to be edited and sent again.
+    fn edit_from(&mut self, node: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy(cx) || !self.session(cx).is_some_and(|s| s.can_edit_from()) {
+            return;
+        }
+        let Some(seq) = self.transcript.seq_of(node) else { return };
+        let fut = self.store.read(cx).core().edit_from(self.session_id.clone(), seq);
+        self.pending = Some("Going back to that message…");
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let r = fut.await;
+            this.update_in(cx, |this, window, cx| {
+                this.pending = None;
+                match r {
+                    Ok(r) => {
+                        this.prompt.update(cx, |p, cx| p.set_value(r.draft, window, cx));
+                        this.prompt.focus_handle(cx).focus(window, cx);
+                        if let Some(note) = r.note {
+                            this.store.update(cx, |s, cx| s.notice(NoticeLevel::Info, note, cx));
+                        }
+                    }
+                    Err(e) => this.store.update(cx, |s, cx| s.report("Editing from that message", &e, cx)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Restarts the backend through its own resume (failed or interrupted sessions) and lets it
@@ -908,14 +1017,77 @@ impl SessionView {
         self.apply_rows(up, cx);
     }
 
+    fn toggle_group(&mut self, first: usize, cx: &mut Context<Self>) {
+        let up = self.transcript.toggle_group(first);
+        self.apply_rows(up, cx);
+    }
+
+    /// Shows this transcript at `v` and remembers it for the others (`ui_state`).
+    fn set_visibility(&mut self, v: Visibility, cx: &mut Context<Self>) {
+        if cx.has_global::<UiPrefs>() {
+            cx.update_global::<UiPrefs, _>(|p, _| {
+                p.state.transcript_visibility = v;
+                p.flush();
+            });
+        }
+        if self.transcript.visibility() != v {
+            let up = self.transcript.set_visibility(v);
+            self.apply_rows(up, cx);
+        }
+    }
+
+    /// Picks up a visibility chosen in another session's view.
+    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
+        let want = cx.try_global::<UiPrefs>().map(|p| p.state.transcript_visibility).unwrap_or_default();
+        if !self.loading && self.transcript.visibility() != want {
+            let up = self.transcript.set_visibility(want);
+            self.apply_rows(up, cx);
+        }
+    }
+
+    /// A folded run of calls: one summary line; a click expands it.
+    fn render_group(&mut self, ix: usize, first: usize, count: usize, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let summary = self.transcript.group_summary(first, count);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let line = h_flex()
+            .id(("group", first))
+            .h(px(24.))
+            .px_1()
+            .gap_2()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.list_hover))
+            .text_xs()
+            .text_color(muted)
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
+            .child(Icon::new(X::Layers).xsmall())
+            .child(div().flex_1().min_w_0().truncate().child(summary))
+            .child(div().flex_none().child(if count == 1 { "1 step".to_string() } else { format!("{count} steps") }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(first, cx)));
+        h_flex()
+            .w_full()
+            .justify_center()
+            .when(ix == 0, |d| d.pt_4())
+            .child(div().w_full().max_w(px(920.)).pb(px(4.)).child(line))
+            .into_any_element()
+    }
+
     // ---- rendering -----------------------------------------------------------------------------
 
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.transcript.rows().get(ix).copied() else { return div().into_any_element() };
+        if let Part::Group { count, open } = row.part {
+            return self.render_group(ix, row.node, count, open, cx);
+        }
         let node = self.transcript.node(row.node).clone();
         let open = self.transcript.is_open(row.node);
         let running = self.transcript.is_running(row.node);
         let workspace = self.store.read(cx).session(&self.session_id).map(|s| s.workspace.clone()).unwrap_or_default();
+        let editable = matches!(node.kind, NodeKind::User { .. })
+            && self.transcript.seq_of(row.node).is_some()
+            && self.session(cx).is_some_and(|s| s.can_edit_from());
+        let busy = self.busy(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let nested = row.depth > 0;
@@ -929,7 +1101,26 @@ impl SessionView {
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
-                .child(h_flex().gap_1p5().text_xs().text_color(muted).child(Icon::new(IconName::User).xsmall()).child("You"))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(Icon::new(IconName::User).xsmall())
+                        .child(div().flex_1().child("You"))
+                        .when(editable, |h| {
+                            h.child(
+                                Button::new(("edit-from", row.node))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(X::Pencil)
+                                    .label("Edit from here")
+                                    .tooltip("Put the files back to before this message and edit it in the composer; the conversation resumes from there")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.edit_from(row.node, window, cx))),
+                            )
+                        }),
+                )
                 .child(div().text_sm().child(TextView::markdown(("user-md", row.node), text.clone()).selectable(true)))
                 .into_any_element(),
             (NodeKind::Assistant { text }, _) => div()
@@ -1010,6 +1201,7 @@ impl SessionView {
                 });
                 v_flex().child(header).children(details).into_any_element()
             }
+            (NodeKind::Tool { .. }, Part::Group { .. }) => div().into_any_element(),
             (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => v_flex()
                 .gap_1p5()
                 .child(
@@ -1150,6 +1342,25 @@ impl SessionView {
                             .selected(!self.show_trails)
                             .on_click(cx.listener(|this, _, _, cx| this.set_trails(false, cx))),
                     )
+                    .child({
+                        let weak = cx.weak_entity();
+                        let current = self.transcript.visibility();
+                        Button::new("transcript-visibility")
+                            .small()
+                            .ghost()
+                            .icon(if current == Visibility::All { X::Eye } else { X::EyeOff })
+                            .tooltip(format!("Transcript: {}", current.label()))
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu.label("Show in the transcript");
+                                for v in Visibility::ALL {
+                                    let w = weak.clone();
+                                    menu = menu.item(PopupMenuItem::new(v.label()).checked(v == current).on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| this.set_visibility(v, cx)).ok();
+                                    }));
+                                }
+                                menu.separator().label("Permissions, questions and errors always show.")
+                            })
+                    })
                     .child(
                         Button::new("mode-trails")
                             .small()
@@ -1722,6 +1933,7 @@ impl SessionView {
 impl Render for SessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.scroll_test_tick(window, cx);
+        self.sync_visibility(cx);
         let store = self.store.read(cx);
         let Some(session) = store.session(&self.session_id).cloned() else {
             return empty_state(IconName::Bot, "Session not found", "It may belong to another project.", cx).into_any_element();
@@ -1750,9 +1962,11 @@ impl Render for SessionView {
             .min_w_0()
             .h_full()
             .child(self.render_header(&session, changeset, cx))
+            .children(session.goal.as_ref().map(|g| render_goal(g, cx)))
             .children(self.render_cards(&session, cx))
             // The budget matters while the session runs or waits at the limit, not after it ended.
             .children(session.token_gate.filter(|g| session.is_running() || (g.pause && session.state == SessionState::Idle)).map(|g| self.render_token_gate(&session, g, cx)))
+            .children(session.usage_limit.as_ref().filter(|_| !session.state.is_final()).map(|u| self.render_usage_limit(&session, u, cx)))
             .children(perm.map(|(i, p)| self.render_permission(&i, &p, cx)))
             .children(question.map(|f| self.render_question(&f, cx)))
             .when(matches!(session.state, SessionState::Failed | SessionState::Interrupted), |d| d.child(self.render_stopped(&session, cx)))
@@ -1846,4 +2060,25 @@ mod tests {
         assert!(c.ends_with("… 60 more lines"));
         assert_eq!(c.lines().count(), 41);
     }
+}
+
+/// The session's goal (`/goal`) under the header: the condition and the backend's status note.
+fn render_goal(g: &SessionGoal, cx: &App) -> Div {
+    let theme = cx.theme();
+    let status = if g.pending {
+        Some("sent after this turn".to_string())
+    } else {
+        g.status.clone()
+    };
+    h_flex()
+        .gap_2()
+        .px_5()
+        .py_1p5()
+        .border_b_1()
+        .border_color(theme.border)
+        .text_xs()
+        .child(Icon::new(X::CircleCheck).xsmall().text_color(theme.muted_foreground))
+        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child("Goal"))
+        .child(div().flex_1().min_w_0().truncate().child(g.condition.clone()))
+        .children(status.map(|t| div().flex_none().text_color(theme.muted_foreground).child(t)))
 }

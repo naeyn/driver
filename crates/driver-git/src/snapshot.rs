@@ -141,6 +141,36 @@ impl Repo {
             }
         }
         let safety = self.snapshot(&id.session_id)?;
+        if paths.is_some() && specs.is_empty() {
+            return Ok(RestoreOutcome {
+                safety_snapshot: safety,
+                written: vec![],
+                removed: vec![],
+            });
+        }
+        let specs = paths.map(|_| specs);
+        let (written, removed) =
+            self.restore_tree_at(&self.root, &self.git_dir, &safety.tree, &snap.tree, specs.as_deref())?;
+        Ok(RestoreOutcome {
+            safety_snapshot: safety,
+            written,
+            removed,
+        })
+    }
+
+    /// Makes the files of working tree `dir` (admin dir `admin`) whose content is `current`
+    /// match `target`: files `target` lacks are deleted, the others written; only within
+    /// `specs` when given. Ignored files are never deleted; if one sits where `target` has
+    /// a file, nothing is changed and [`Error::DirtyOverlap`] is returned. The index is
+    /// not modified. Returns the written and the removed paths.
+    pub(crate) fn restore_tree_at(
+        &self,
+        dir: &std::path::Path,
+        admin: &std::path::Path,
+        current: &Oid,
+        target: &Oid,
+        specs: Option<&[String]>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let mut cmd = self
             .git()
             .args([
@@ -151,17 +181,10 @@ impl Repo {
                 "--no-renames",
                 "--no-ext-diff",
             ])
-            .arg(&safety.tree)
-            .arg(&snap.tree);
-        if paths.is_some() {
-            if specs.is_empty() {
-                return Ok(RestoreOutcome {
-                    safety_snapshot: safety,
-                    written: vec![],
-                    removed: vec![],
-                });
-            }
-            cmd = cmd.arg("--").args(&specs);
+            .arg(current)
+            .arg(target);
+        if let Some(specs) = specs {
+            cmd = cmd.arg("--").args(specs);
         }
         let out = cmd.run()?;
         let recs = split_nul(&out.stdout);
@@ -179,7 +202,7 @@ impl Repo {
                 // A path the current tree lacks but that exists as a file is ignored (the
                 // safety snapshot excludes ignored files): never overwrite it.
                 if status.starts_with('A') {
-                    let abs = util::join_rel(&self.root, &path);
+                    let abs = util::join_rel(dir, &path);
                     if abs.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                         blocked.push(path.clone());
                     }
@@ -189,30 +212,30 @@ impl Repo {
         }
         if !blocked.is_empty() {
             return Err(Error::DirtyOverlap {
-                worktree: self.root.clone(),
+                worktree: dir.to_path_buf(),
                 paths: blocked,
             });
         }
         // Deletions first, so a file can replace a directory of the same name.
         for p in &to_remove {
-            let abs = util::join_rel(&self.root, p);
+            let abs = util::join_rel(dir, p);
             match std::fs::remove_file(&abs) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::io(&abs, e)),
             }
-            util::prune_empty_parents(&self.root, &abs);
+            util::prune_empty_parents(dir, &abs);
         }
         if !to_write.is_empty() {
-            let tmp = self.temp_index(&self.git_dir, false)?;
-            self.git()
+            let tmp = self.temp_index(admin, false)?;
+            self.git_in(dir)
                 .env("GIT_INDEX_FILE", &tmp.path)
                 .arg("read-tree")
-                .arg(&snap.tree)
+                .arg(target)
                 .run()?;
             let mut input = Vec::new();
             for p in &to_write {
-                let abs = util::join_rel(&self.root, p);
+                let abs = util::join_rel(dir, p);
                 // A directory in the way of a file (all of whose files the snapshot
                 // lacks) has already been emptied above; remove it if it is now empty.
                 if abs.is_dir() {
@@ -221,17 +244,13 @@ impl Repo {
                 input.extend_from_slice(p.as_bytes());
                 input.push(0);
             }
-            self.git()
+            self.git_in(dir)
                 .env("GIT_INDEX_FILE", &tmp.path)
                 .args(["checkout-index", "-f", "-z", "--stdin"])
                 .stdin(input)
                 .run()?;
         }
-        Ok(RestoreOutcome {
-            safety_snapshot: safety,
-            written: to_write,
-            removed: to_remove,
-        })
+        Ok((to_write, to_remove))
     }
 
     /// Deletes all snapshots of a session; returns how many were deleted.

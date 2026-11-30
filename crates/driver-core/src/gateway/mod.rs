@@ -93,12 +93,16 @@ pub fn reverse_mode_instruction(ready: &[driver_proto::board::Card], blocked: us
     let mut s = REVERSE_MODE_INSTRUCTION.to_string();
     if !ready.is_empty() {
         s.push_str("\nThese cards are already waiting in ready. If the request is one of them, call board.focus with its card_id instead of creating a card (board.include for each further one):");
+        // Titles may be an agent's: listed as data.
+        let mut list = String::new();
         for c in ready.iter().take(REVERSE_MODE_MAX_LISTED) {
-            s.push_str(&format!("\n- {}: {}", c.id, c.title));
+            list.push_str(&format!("- {}: {}\n", c.id, c.title));
         }
+        s.push('\n');
+        s.push_str(&crate::untrusted::frame("the board's card titles", &list));
         if ready.len() > REVERSE_MODE_MAX_LISTED {
             s.push_str(&format!(
-                "\n- … {} more (board.list state ready)",
+                "\n… {} more (board.list state ready)",
                 ready.len() - REVERSE_MODE_MAX_LISTED
             ));
         }

@@ -19,6 +19,7 @@
 //! pager), with `LC_ALL=C`, literal pathspecs, hooks disabled, commit signing disabled,
 //! and without a console window on Windows. Output is parsed from `-z`/porcelain formats.
 
+mod checkpoint;
 mod diff;
 mod discard;
 mod edit;
@@ -41,7 +42,7 @@ pub use repo::{Repo, MIN_GIT_VERSION};
 pub use runner::GitOptions;
 pub use types::*;
 pub use util::{
-    session_branch, session_id_of_branch, validate_session_id, DISCARDED_NS,
+    session_branch, session_id_of_branch, validate_session_id, CHECKPOINT_NS, DISCARDED_NS,
     DRIVER_EXCLUDE_PATTERN, SESSION_BRANCH_PREFIX, SESSION_REF_PREFIX, SNAPSHOT_NS,
 };
 

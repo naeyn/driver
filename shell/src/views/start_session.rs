@@ -92,6 +92,9 @@ pub struct StartSessionForm {
     /// Let Claude Code's classifier decide instead of asking (Pair / Implementer only); starts
     /// at the project setting.
     classifier: bool,
+    /// Set the card's acceptance notes as the agent's goal (`/goal`); offered when the card
+    /// has some.
+    goal: bool,
     /// Enter in the prompt (reverse mode) or the dialog's own OK; the dialog closes on success.
     _subs: Vec<Subscription>,
 }
@@ -145,7 +148,7 @@ impl StartSessionForm {
         })
         .detach();
         let backend_problem = store.read(cx).backend_problem.clone();
-        Self { store, card, backend, model, effort, advisor, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, _subs: subs }
+        Self { store, card, backend, model, effort, advisor, preset, prompt, starting: false, on_started, backend_problem, reverse, classifier, goal: false, _subs: subs }
     }
 
     /// "New session" (reverse mode): the prompt is required; the session creates its own cards.
@@ -226,6 +229,7 @@ impl StartSessionForm {
             extra_prompt: (!extra.is_empty()).then_some(extra),
             create_cards: self.reverse,
             permission_classifier: classifier_preset(self.preset).then_some(self.classifier),
+            goal: self.goal_text().filter(|_| self.goal),
         };
         // Enter can reach both the prompt's submit and the dialog's OK in one key press: start once.
         self.starting = true;
@@ -243,6 +247,13 @@ impl StartSessionForm {
         })
         .detach();
         true
+    }
+}
+
+impl StartSessionForm {
+    /// The card's acceptance notes, the goal the form offers.
+    fn goal_text(&self) -> Option<String> {
+        self.card.as_ref().map(|c| c.acceptance_md.trim().to_string()).filter(|a| !a.is_empty())
     }
 }
 
@@ -345,6 +356,28 @@ impl Render for StartSessionForm {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child("Deny rules still apply and review is unchanged; edits still follow the working agreement."),
+                        ),
+                )
+            })
+            .when(self.goal_text().is_some(), |d| {
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("start-goal")
+                                .checked(self.goal)
+                                .label("Keep working until the acceptance notes are met (/goal)")
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.goal = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Sent after the first turn. Claude Code then keeps the notes as its goal and goes on until they hold, which can take extra turns."),
                         ),
                 )
             })

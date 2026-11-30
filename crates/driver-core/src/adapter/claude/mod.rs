@@ -3,6 +3,7 @@
 //! wire behaviour this module relies on.
 
 pub mod args;
+pub mod plan;
 pub mod process;
 pub mod stream;
 
@@ -12,7 +13,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use driver_proto::{BackendCapabilities, BackendId, BackendInfo};
 
-use crate::adapter::{BackendAdapter, SessionSpec, SideAnswer, SideQuestion, StartedSession};
+use crate::adapter::{BackendAdapter, OneShot, SessionSpec, SideAnswer, SideQuestion, StartedSession};
 use crate::error::{CoreError, CoreResult};
 use crate::util;
 
@@ -306,6 +307,39 @@ impl BackendAdapter for ClaudeAdapter {
         let argv = args::btw_args(&q.backend_session_id, q.model.as_deref());
         let started = process::spawn(&bin, argv, &q.workspace, Vec::new()).await?;
         crate::adapter::collect_side_answer(started, &q.question, q.timeout)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if is_login_error(&msg) {
+                    CoreError::backend(login_message(&msg))
+                } else {
+                    e
+                }
+            })
+    }
+
+    fn answers_one_shots(&self) -> bool {
+        true
+    }
+
+    fn reports_plan_limits(&self) -> bool {
+        true
+    }
+
+    async fn plan_limits(&self) -> CoreResult<driver_proto::methods::UsageLimits> {
+        let bin = self
+            .bin()
+            .ok_or_else(|| CoreError::backend(not_found_message()))?;
+        plan::fetch(&bin).await
+    }
+
+    async fn one_shot(&self, q: OneShot) -> CoreResult<SideAnswer> {
+        let bin = self
+            .bin()
+            .ok_or_else(|| CoreError::backend(not_found_message()))?;
+        let argv = args::one_shot_args(q.model.as_deref(), &q.system_hint);
+        let started = process::spawn(&bin, argv, &q.workspace, Vec::new()).await?;
+        crate::adapter::collect_side_answer(started, &q.prompt, q.timeout)
             .await
             .map_err(|e| {
                 let msg = e.to_string();

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::model::transcript::Visibility;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -16,6 +18,9 @@ pub struct UiState {
     /// A route as `--view` takes it (board, sessions, session:<id>, …).
     #[serde(default)]
     pub view: Option<String>,
+    /// How much of the agent's work session transcripts show.
+    #[serde(default)]
+    pub transcript_visibility: Visibility,
 }
 
 /// Restore bounds in logical pixels, plus whether the window was maximized.

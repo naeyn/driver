@@ -337,6 +337,7 @@ pub async fn start(app: &Arc<App>, params: InitStartParams) -> CoreResult<Sessio
             advisor_model: None,
             prompt: Some(brief),
             review_changeset: None,
+            goal: None,
         },
         SessionStartExtra {
             cards: None,

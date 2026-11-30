@@ -98,6 +98,12 @@ pub async fn spawn(
                             Item::TurnUsage(u) => {
                                 let _ = tx.send(AdapterEvent::TurnUsage(u));
                             }
+                            Item::ResumePoint(id) => {
+                                let _ = tx.send(AdapterEvent::ResumePoint(id));
+                            }
+                            Item::CommandOutput { command, text } => {
+                                let _ = tx.send(AdapterEvent::CommandOutput { command, text });
+                            }
                             Item::ControlRequest {
                                 request_id,
                                 request,

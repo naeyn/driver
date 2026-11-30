@@ -379,6 +379,13 @@ fn model_label(m: &str) -> SharedString {
     if m == "default" { "Backend default".into() } else { m.to_string().into() }
 }
 
+/// The usage-limit setting's choices, in order.
+const LIMIT_ACTIONS: [(LimitAction, &str); 3] = [
+    (LimitAction::Off, "Only offer it"),
+    (LimitAction::Resume, "Resume at the reset"),
+    (LimitAction::Snooze, "Snooze until the reset"),
+];
+
 fn merge_blurb(style: MergeStyle, base: &str) -> String {
     match style {
         MergeStyle::Squash => format!("One commit on {base} per changeset. The agent's commit history is dropped."),
@@ -832,6 +839,45 @@ impl Render for SettingsView {
                             )
                             .child(div().text_xs().text_color(theme.muted_foreground).child(
                                 "On: only the proposal's files are committed on the checked-out branch, and running sessions get them merged in at their next pause. Off: the files stay uncommitted in your checkout.",
+                            )),
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Usage limit",
+                        Some("When Claude Code's usage limit stops a session's turn.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                RadioGroup::vertical("usage-limit-action")
+                                    .children(LIMIT_ACTIONS.iter().map(|(a, label)| Radio::new(SharedString::from(format!("set-limit-{}", a.as_str()))).label(*label)))
+                                    .selected_index(LIMIT_ACTIONS.iter().position(|(a, _)| *a == s.usage_limit_action))
+                                    .on_change(cx.listener(|this, ix: &usize, _, cx| {
+                                        if let Some((a, _)) = LIMIT_ACTIONS.get(*ix).copied() {
+                                            this.save(cx, move |s| s.usage_limit_action = a);
+                                        }
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "The session always offers Resume at reset and Snooze until reset; this picks one for you. Resume sends a short continue note once the limit resets.",
+                            )),
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Sleep",
+                        Some("While this project's sessions work.".into()),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                Switch::new("settings-keep-awake")
+                                    .checked(s.keep_awake)
+                                    .label("Keep the computer awake")
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.save(cx, move |s| s.keep_awake = on);
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "Windows does not go to sleep while a session runs or waits to resume at a usage-limit reset, and for two minutes after. The screen can still turn off.",
                             )),
                         cx,
                     )),

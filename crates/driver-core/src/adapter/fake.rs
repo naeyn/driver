@@ -18,7 +18,9 @@
 //! | `@sleep <ms>`           | waits; an interrupt ends the turn here                    |
 //! | `@fail <message>`       | ends the turn with an error                               |
 //! | `@bg`                   | starts a background task that finishes 300 ms after the turn, followed by a second turn |
+//! | `@limit <rfc3339>`      | `rate_limit` with status `rejected` resetting at the time, then the turn fails with a usage-limit error |
 //! | `@exit <code>`          | the "process" exits with `code`                           |
+//! | `/goal [<condition>\|clear]` | (whole message) answers like Claude Code's `/goal`: `Goal set: <c>`, `Goal active: <c> (<n> turns)`, `Goal cleared: <c>` or `No goal set...`, as assistant text and [`AdapterEvent::CommandOutput`] |
 //! | anything else           | answered with `ack: <line>`                               |
 //!
 //! Before each line it reports the running turn usage (10 input tokens, one output
@@ -43,7 +45,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, watch};
 
 use crate::adapter::{
-    AdapterEvent, BackendAdapter, BackendSession, SessionSpec, SideAnswer, SideQuestion, StartedSession,
+    AdapterEvent, BackendAdapter, BackendSession, OneShot, SessionSpec, SideAnswer, SideQuestion, StartedSession,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::util;
@@ -117,6 +119,77 @@ impl BackendAdapter for FakeAdapter {
         })
     }
 
+    fn answers_one_shots(&self) -> bool {
+        true
+    }
+
+    fn reports_plan_limits(&self) -> bool {
+        true
+    }
+
+    /// Fixed limits: the session window 42 % used, the week 7 %.
+    async fn plan_limits(&self) -> CoreResult<driver_proto::methods::UsageLimits> {
+        use driver_proto::methods::{PlanLimit, UsageLimits};
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let limit = |kind: &str, label: &str, percent: f64, days: i64| PlanLimit {
+            kind: kind.into(),
+            label: label.into(),
+            percent,
+            resets_at: Some(util::days_from_now(days)),
+            severity: Some("normal".into()),
+        };
+        Ok(UsageLimits {
+            backend: self.id(),
+            available: true,
+            reason: None,
+            plan: Some("test".into()),
+            limits: vec![
+                limit("session", "Current session", 42.0, 0),
+                limit("weekly_all", "This week, all models", 7.0, 3),
+            ],
+            fetched_at: util::now(),
+        })
+    }
+
+    /// A review guide made from the prompt's diff: one stop per added or changed file
+    /// (`+++ b/<path>`), lines 1-1, with a note on line 1, and one question. A prompt with
+    /// `GUIDE_GARBAGE` gets text that is not JSON; one with `GUIDE_ONCE` gets it only
+    /// until the prompt says the previous answer was rejected. `@fail` fails.
+    async fn one_shot(&self, q: OneShot) -> CoreResult<SideAnswer> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(why) = q.prompt.lines().find_map(|l| l.trim().strip_prefix("@fail")) {
+            return Err(CoreError::backend(why.trim().to_string()));
+        }
+        let retry = q.prompt.contains("was rejected");
+        let text = if q.prompt.contains("GUIDE_GARBAGE") || (q.prompt.contains("GUIDE_ONCE") && !retry) {
+            "Here is the guide you asked for, in prose.".to_string()
+        } else {
+            let stops: Vec<serde_json::Value> = q
+                .prompt
+                .lines()
+                .filter_map(|l| l.strip_prefix("+++ b/"))
+                .map(|path| {
+                    serde_json::json!({
+                        "title": format!("Change in {path}"),
+                        "summary": format!("What changed in `{path}`."),
+                        "attention": "none",
+                        "mechanical": false,
+                        "excerpts": [{"path": path, "start_line": 1, "end_line": 1,
+                                      "notes": [{"line": 1, "note": "first line"}]}],
+                    })
+                })
+                .collect();
+            format!(
+                "```json\n{}\n```",
+                serde_json::json!({"stops": stops, "questions": ["Is this tested?"]})
+            )
+        };
+        Ok(SideAnswer {
+            text,
+            usage: Usage { input_tokens: 10, output_tokens: 1, cost_usd: FAKE_TURN_COST, turns: 1, ..Usage::default() },
+        })
+    }
+
     async fn start(&self, spec: SessionSpec) -> CoreResult<StartedSession> {
         if !spec.workspace.is_dir() {
             return Err(CoreError::backend(format!(
@@ -150,6 +223,10 @@ impl BackendAdapter for FakeAdapter {
         }
         if let Some(a) = spec.advisor_model.as_deref().filter(|a| !a.is_empty()) {
             args.push(format!("--advisor {a}"));
+        }
+        // The conversation pin of "Edit from here", echoed so tests can assert it.
+        if let Some(at) = spec.resume_at.as_deref().filter(|_| resumed) {
+            args.push(format!("--resume-at {at}"));
         }
         let task = tokio::spawn(run(spec, ev_tx.clone(), in_rx, int_rx, exit_tx));
         let handle = FakeSession {
@@ -712,6 +789,16 @@ impl Ctx {
             } else {
                 rest.to_string()
             }),
+            "@limit" => {
+                // A usage limit: `rejected` status, then the turn fails.
+                self.emit(EventData::RateLimit {
+                    status: "rejected".into(),
+                    resets_at: Some(rest.to_string()),
+                    limit_type: Some("five_hour".into()),
+                    utilization: None,
+                });
+                LineOutcome::Fail("Claude AI usage limit reached".into())
+            }
             "@exit" => LineOutcome::Exit(rest.parse().unwrap_or(1)),
             "@bg" => LineOutcome::Background,
             _ => LineOutcome::Text(format!("ack: {line}")),
@@ -775,6 +862,12 @@ impl Ctx {
         } else {
             FAKE_TURN_COST
         };
+        // Where the conversation could be resumed (Claude: the last assistant uuid).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let _ = self.tx.send(AdapterEvent::ResumePoint(format!("fake-msg-{nanos}")));
         self.emit(EventData::TurnEnded {
             outcome,
             result,
@@ -885,9 +978,40 @@ async fn run(
         tool_seq: 0,
     };
     let mut exit: (Option<i32>, Option<String>) = (Some(0), None);
+    // `/goal`: the condition and the turns since it was set.
+    let mut goal: Option<(String, u32)> = None;
     'outer: while let Some(msg) = input.recv().await {
         let gen = *ctx.interrupts.borrow_and_update();
         ctx.init();
+        if let Some(args) = msg.trim().strip_prefix("/goal") {
+            let args = args.trim();
+            let text = match (args, goal.take()) {
+                ("", Some((c, n))) => {
+                    let t = format!("Goal active: {c} ({n} turns)");
+                    goal = Some((c, n));
+                    t
+                }
+                ("", None) | ("clear", None) => "No goal set. Usage: `/goal <condition>`".to_string(),
+                ("clear", Some((c, _))) => format!("Goal cleared: {c}"),
+                (c, _) => {
+                    goal = Some((c.to_string(), 0));
+                    format!("Goal set: {c}")
+                }
+            };
+            ctx.emit(EventData::AssistantText {
+                text: text.clone(),
+                parent_tool_use_id: None,
+            });
+            let _ = ctx.tx.send(AdapterEvent::CommandOutput {
+                command: "goal".into(),
+                text: text.clone(),
+            });
+            ctx.turn_end(TurnOutcome::Completed, Some(text), None, 0);
+            continue;
+        }
+        if let Some((_, n)) = goal.as_mut() {
+            *n += 1;
+        }
         let mut outputs = Vec::new();
         let mut background = false;
         let mut ended = false;

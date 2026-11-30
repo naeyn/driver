@@ -16,7 +16,7 @@ use crate::ids::{
 use crate::permission::PermissionDecision;
 use crate::question::{Question, QuestionAnswer, QuestionKind, QuestionState};
 use crate::review::{ChangesetState, Review};
-use crate::session::{Effort, SessionState, Usage, Workspace};
+use crate::session::{Effort, LimitAction, SessionState, Usage, Workspace};
 use crate::Timestamp;
 
 /// One event.
@@ -460,6 +460,31 @@ pub enum EventData {
         /// Why, for the transcript line.
         reason: String,
     },
+    /// An armed usage-limit timer fired (`session.limit_reset`). Session-scoped.
+    LimitReset {
+        action: LimitAction,
+        resets_at: Timestamp,
+        /// `resumed`, `ready` (snooze), `skipped` or `failed`.
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// "Edit from here" (`session.edit_from`) put the session worktree back to the state
+    /// before user message `seq`. Session-scoped.
+    EditFrom {
+        /// The user message edited.
+        seq: i64,
+        /// The checkpoint restored; `None`: the session's base commit (the first message).
+        #[serde(default)]
+        turn: Option<u32>,
+        files_written: u32,
+        files_removed: u32,
+        /// The conversation resumes at that turn's last message; `false`: only the
+        /// files went back (see `note`).
+        conversation_rewound: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// A `/btw` side question was answered (`session.btw`). Session-scoped, but not a
     /// transcript line: it carries only the cost of the forked run.
     SideQuestion {
@@ -519,6 +544,8 @@ impl EventData {
             EventData::ProposalCommitted { .. } => "proposal_committed",
             EventData::BranchUpdated { .. } => "branch_updated",
             EventData::SideQuestion { .. } => "side_question",
+            EventData::LimitReset { .. } => "limit_reset",
+            EventData::EditFrom { .. } => "edit_from",
         }
     }
 }

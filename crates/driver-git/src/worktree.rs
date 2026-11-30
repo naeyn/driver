@@ -325,6 +325,8 @@ impl Repo {
             removed.branch = Some(util::session_branch(session_id));
             removed.branch_tip = Some(t);
         }
+        // The per-turn checkpoints go with the worktree.
+        self.delete_checkpoints(session_id)?;
         Ok(removed)
     }
 

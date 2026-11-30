@@ -172,7 +172,7 @@ fn main() {
         cx.set_global(prefs);
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
-            titlebar: Some(TitlebarOptions { title: Some("Agentic Driver".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(store::APP_TITLE.into()), ..Default::default() }),
             window_min_size: Some(size(px(900.), px(560.))),
             ..Default::default()
         };

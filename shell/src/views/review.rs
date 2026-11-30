@@ -4,6 +4,9 @@
 //! The view keeps the changeset `revision` it rendered. When a `changeset.updated` carries a
 //! higher one (the agent committed, the branch was rebased, an edit was saved) it refetches the
 //! diff and swaps it in, keeping drafted comments and collapsed files (docs/RPC.md §5).
+//!
+//! The review guide (`review.guide`) is a side panel: one stop at a time, its excerpts and
+//! line notes jump into the diff, and the stop's lines are marked in the gutter.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -18,6 +21,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     spinner::Spinner,
+    text::TextView,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -80,6 +84,10 @@ pub struct ReviewView {
     /// merge": they move to done once the merge went through.
     done_with: std::collections::HashSet<CardId>,
     scroll_test: Option<ScrollTest>,
+    /// The review guide as the core last told it, the panel shown, and the stop on screen.
+    guide: Option<ReviewGuideState>,
+    guide_open: bool,
+    guide_stop: usize,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -124,6 +132,14 @@ impl ReviewView {
                 if matches!(ev, StoreEvent::Resynced) && !this.loading && !this.fetching {
                     this.refresh(cx);
                 }
+                if let StoreEvent::ReviewGuideDone { changeset_id, error } = ev {
+                    if *changeset_id == this.changeset_id {
+                        if let Some(e) = error {
+                            this.store.update(cx, |s, cx| s.notice(NoticeLevel::Warning, format!("The review guide was not written: {e}"), cx));
+                        }
+                        this.fetch_guide(true, cx);
+                    }
+                }
             }),
             cx.subscribe_in(&comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = ev {
@@ -160,10 +176,14 @@ impl ReviewView {
             deciding: None,
             done_with: Default::default(),
             scroll_test,
+            guide: None,
+            guide_open: false,
+            guide_stop: 0,
             focus: cx.focus_handle(),
             _subs: subs,
         };
         this.reload(cx);
+        this.fetch_guide(false, cx);
         this
     }
 
@@ -367,6 +387,288 @@ impl ReviewView {
             let row = if row > 0 && matches!(rows[row - 1], Row::File { .. }) { row - 1 } else { row };
             self.scroll_to_row(row, cx);
         }
+    }
+
+    // ---- review guide ------------------------------------------------------------------------
+
+    /// Fetches the stored guide quietly (a core without guides shows no panel). `fresh`: it
+    /// was just written, so the tour starts at its first stop and the panel opens.
+    fn fetch_guide(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let fut = self.store.read(cx).core().review_guide(self.changeset_id.clone());
+        cx.spawn(async move |this, cx| {
+            if let Ok(g) = fut.await {
+                this.update(cx, |this, cx| {
+                    if fresh && g.guide.is_some() {
+                        this.guide_stop = 0;
+                        this.guide_open = true;
+                    }
+                    this.guide = Some(g);
+                    this.clamp_guide_stop();
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn write_guide(&mut self, cx: &mut Context<Self>) {
+        if self.guide.as_ref().is_some_and(|g| g.writing) {
+            return;
+        }
+        self.guide_open = true;
+        if let Some(g) = &mut self.guide {
+            g.writing = true;
+            g.error = None;
+        }
+        let fut = self.store.read(cx).core().write_review_guide(self.changeset_id.clone());
+        store::call_or(
+            &self.store,
+            cx,
+            "Writing the review guide",
+            fut,
+            |this: &mut Self, g, cx| {
+                // A fast core may have finished already: keep what `review.guide_done` fetched.
+                if this.guide.as_ref().is_none_or(|old| old.writing) {
+                    this.guide = Some(g);
+                }
+                cx.notify();
+            },
+            |this: &mut Self, _, cx| {
+                if let Some(g) = &mut this.guide {
+                    g.writing = false;
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn toggle_guide(&mut self, cx: &mut Context<Self>) {
+        if self.guide.as_ref().is_some_and(|g| g.guide.is_some() || g.writing || g.error.is_some()) {
+            self.guide_open = !self.guide_open;
+            cx.notify();
+        } else {
+            self.write_guide(cx);
+        }
+    }
+
+    fn clamp_guide_stop(&mut self) {
+        let n = self.guide.as_ref().and_then(|g| g.guide.as_ref()).map_or(0, |g| g.stops.len());
+        self.guide_stop = self.guide_stop.min(n.saturating_sub(1));
+    }
+
+    fn current_stop(&self) -> Option<&GuideStop> {
+        self.guide.as_ref()?.guide.as_ref()?.stops.get(self.guide_stop)
+    }
+
+    /// Shows stop `ix` and scrolls the diff to its first excerpt.
+    fn go_stop(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.guide_stop = ix;
+        self.clamp_guide_stop();
+        if let Some(e) = self.current_stop().and_then(|s| s.excerpts.first()).cloned() {
+            self.jump_to_line(&e.path, e.start_line, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_stop(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let ix = (self.guide_stop as isize + delta).max(0) as usize;
+        self.go_stop(ix, cx);
+    }
+
+    /// Scrolls the diff to `line` of `path`, with a few lines of context above it.
+    fn jump_to_line(&mut self, path: &str, line: u32, cx: &mut Context<Self>) {
+        let Some(row) = self.model.row_of_line(path, line) else {
+            self.store.update(cx, |s, cx| s.notice(NoticeLevel::Info, format!("{path} is not in this diff any more."), cx));
+            return;
+        };
+        let header = self.model.file_of_path(path).and_then(|f| self.model.file_row(f)).unwrap_or(0);
+        self.scroll_to_row(row.saturating_sub(3).max(header), cx);
+    }
+
+    /// Whether the current stop covers this line (`Some(true)`: a note sits on it). Only while
+    /// the guide panel is open.
+    fn guide_mark(&self, file: usize, old_no: Option<u32>, new_no: Option<u32>) -> Option<bool> {
+        if !self.guide_open {
+            return None;
+        }
+        let f = self.model.files.get(file)?;
+        let n = if f.new_path.is_none() { old_no } else { new_no }?;
+        let stop = self.current_stop()?;
+        stop.excerpts
+            .iter()
+            .filter(|e| f.new_path.as_deref() == Some(e.path.as_str()) || f.old_path.as_deref() == Some(e.path.as_str()))
+            .filter(|e| (e.start_line..=e.end_line).contains(&n))
+            .map(|e| e.notes.iter().any(|x| x.line == n))
+            .reduce(|a, b| a || b)
+    }
+
+    fn render_guide(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let state = self.guide.clone().unwrap_or(ReviewGuideState { guide: None, stale: false, writing: false, error: None });
+        let writing = state.writing;
+        let mut body = v_flex().id("guide-body").flex_1().min_h_0().overflow_y_scroll().px_3().py_2().gap_2();
+        if writing {
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(Spinner::new().xsmall())
+                    .child(if state.guide.is_some() { "Rewriting the guide…" } else { "Writing the guide… This reads the whole diff and takes a minute or two." }),
+            );
+        }
+        if let Some(e) = &state.error {
+            body = body.child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded(theme.radius)
+                    .bg(theme.danger.opacity(0.1))
+                    .text_xs()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("The guide could not be written"))
+                    .child(div().text_color(muted).child(e.clone())),
+            );
+        }
+        if state.stale && !writing {
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded(theme.radius)
+                    .bg(theme.warning.opacity(0.12))
+                    .text_xs()
+                    .child(Icon::new(X::TriangleAlert).xsmall().text_color(theme.warning))
+                    .child(div().flex_1().child("The changeset changed since this guide was written."))
+                    .child(Button::new("guide-rewrite-stale").xsmall().outline().label("Rewrite guide").on_click(cx.listener(|this, _, _, cx| this.write_guide(cx)))),
+            );
+        }
+        let guide = state.guide.clone();
+        let stops = guide.as_ref().map_or(0, |g| g.stops.len());
+        if let Some(stop) = guide.as_ref().and_then(|g| g.stops.get(self.guide_stop)).cloned() {
+            let ix = self.guide_stop;
+            let mut card = v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("STOP {} OF {stops}", ix + 1))
+                        .when(stop.attention != Attention::None, |d| d.child(pill(stop.attention.as_str(), attention_color(stop.attention, cx), cx)))
+                        .when(stop.mechanical, |d| d.child(pill("mechanical", muted, cx))),
+                )
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(stop.title.clone()))
+                .when(!stop.summary.is_empty(), |d| {
+                    d.child(div().text_sm().child(TextView::markdown(SharedString::from(format!("guide-summary-{ix}")), stop.summary.clone()).selectable(true)))
+                });
+            for (ei, e) in stop.excerpts.iter().enumerate() {
+                let (path, start) = (e.path.clone(), e.start_line);
+                let range = if e.start_line == e.end_line { format!("{}", e.start_line) } else { format!("{}-{}", e.start_line, e.end_line) };
+                let mut ex = v_flex().gap_1().child(
+                    div()
+                        .id(("guide-excerpt", ei))
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.link)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .child(format!("{}:{range}", e.path))
+                        .on_click(cx.listener(move |this, _, _, cx| this.jump_to_line(&path, start, cx))),
+                );
+                for (ni, n) in e.notes.iter().enumerate() {
+                    let (path, line) = (e.path.clone(), n.line);
+                    ex = ex.child(
+                        h_flex()
+                            .id(("guide-note", ei * 1000 + ni))
+                            .items_start()
+                            .gap_2()
+                            .pl_2()
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .child(div().flex_none().w(px(40.)).text_right().text_color(theme.link).child(format!("L{}", n.line)))
+                            .child(div().flex_1().min_w_0().child(n.note.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| this.jump_to_line(&path, line, cx))),
+                    );
+                }
+                card = card.child(ex);
+            }
+            body = body.child(card);
+        } else if guide.is_some() {
+            body = body.child(div().text_sm().text_color(muted).child("The guide has no stops: the diff is empty."));
+        }
+        // Open questions close the tour.
+        let questions = guide.as_ref().map(|g| g.questions.clone()).unwrap_or_default();
+        if stops > 0 && self.guide_stop + 1 == stops && !questions.is_empty() {
+            body = body.child(section_label("OPEN QUESTIONS", cx)).children(questions.into_iter().map(|q| div().text_sm().child(format!("• {q}"))));
+        }
+        let footer = guide.as_ref().map(|g| {
+            h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    Button::new("guide-prev")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .disabled(self.guide_stop == 0)
+                        .tooltip("Previous stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_stop(-1, cx))),
+                )
+                .child(
+                    Button::new("guide-next")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::ChevronRight)
+                        .label("Next stop")
+                        .disabled(self.guide_stop + 1 >= stops)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_stop(1, cx))),
+                )
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(muted).child(format!("revision {} · ${:.2}", g.revision, g.cost_usd)))
+        });
+        v_flex()
+            .id("review-guide")
+            .w(px(340.))
+            .flex_none()
+            .h_full()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .px_3()
+                    .h(px(34.))
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(Icon::new(X::BookOpen).xsmall())
+                    .child("REVIEW GUIDE")
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("guide-rewrite")
+                            .xsmall()
+                            .ghost()
+                            .icon(X::RotateCcw)
+                            .tooltip(if guide.is_some() { "Rewrite guide" } else { "Write guide" })
+                            .loading(writing)
+                            .disabled(writing)
+                            .on_click(cx.listener(|this, _, _, cx| this.write_guide(cx))),
+                    )
+                    .child(Button::new("guide-close").xsmall().ghost().icon(IconName::Close).tooltip("Hide the guide").on_click(cx.listener(|this, _, _, cx| {
+                        this.guide_open = false;
+                        cx.notify();
+                    }))),
+            )
+            .child(body)
+            .children(footer)
     }
 
     // ---- comments ----------------------------------------------------------------------------
@@ -958,6 +1260,24 @@ impl ReviewView {
                                     .when(self.edits_saved > 0, |d| d.child("·").child(format!("{} edited by you", plural(self.edits_saved, "line", "lines")))),
                             ),
                     )
+                    .child({
+                        let has = self.guide.as_ref().is_some_and(|g| g.guide.is_some());
+                        let stale = self.guide.as_ref().is_some_and(|g| g.stale);
+                        Button::new("guide")
+                            .ghost()
+                            .small()
+                            .icon(X::BookOpen)
+                            .label(if has { "Guide" } else { "Write guide" })
+                            .selected(self.guide_open)
+                            .tooltip(if !has {
+                                "Have the agent write a guided tour through this change"
+                            } else if stale {
+                                "The guide is older than the changeset: open it to rewrite"
+                            } else {
+                                "Show or hide the review guide"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_guide(cx)))
+                    })
                     .child(
                         Button::new("wrap")
                             .ghost()
@@ -1348,6 +1668,11 @@ impl ReviewView {
             LineKind::Context => (theme.transparent, " ", theme.muted_foreground, theme.transparent),
             LineKind::NoNewline => (theme.transparent, " ", theme.muted_foreground, theme.transparent),
         };
+        let gutter_bg = match self.guide_mark(file, l.old_no, l.new_no) {
+            Some(true) => theme.yellow.opacity(0.45),
+            Some(false) => theme.yellow.opacity(0.2),
+            None => gutter_bg,
+        };
         let num = |n: Option<u32>| div().w(px(48.)).flex_none().pr_2().text_right().child(n.map(|n| n.to_string()).unwrap_or_default());
         let wrap = self.wrap;
         let gutter = h_flex()
@@ -1555,6 +1880,7 @@ impl Render for ReviewView {
                         )
                         .vertical_scrollbar(&self.list),
                 )
+                .when(self.guide_open, |d| d.child(self.render_guide(cx)))
                 .into_any_element()
         };
         let _ = window;
@@ -1663,6 +1989,19 @@ impl Render for MergeDialog {
 }
 
 /// A project check result that blocks or needs a look (failed, timed out, could not run).
+/// Color of a review guide stop's attention tag.
+fn attention_color(a: Attention, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match a {
+        Attention::Risk => t.red,
+        Attention::Contract => t.magenta,
+        Attention::Tradeoff => t.yellow,
+        Attention::Product => t.blue,
+        Attention::Accessibility => t.green,
+        Attention::None => t.muted_foreground,
+    }
+}
+
 fn is_bad(s: audit::CheckStatus) -> bool {
     matches!(s, audit::CheckStatus::Failed | audit::CheckStatus::TimedOut | audit::CheckStatus::Error)
 }

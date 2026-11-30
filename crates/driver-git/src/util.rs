@@ -14,6 +14,8 @@ pub const SESSION_REF_PREFIX: &str = "refs/heads/driver/";
 pub const DISCARDED_NS: &str = "refs/driver/discarded/";
 /// Namespace of checkout snapshots: `refs/driver/snapshots/<session>/<seq>`.
 pub const SNAPSHOT_NS: &str = "refs/driver/snapshots/";
+/// Namespace of per-turn worktree checkpoints: `refs/driver/checkpoints/<session>/turn/<n>`.
+pub const CHECKPOINT_NS: &str = "refs/driver/checkpoints/";
 /// Pattern added to `.git/info/exclude` by [`Repo::ensure_driver_excluded`](crate::Repo::ensure_driver_excluded).
 pub const DRIVER_EXCLUDE_PATTERN: &str = ".driver/";
 
