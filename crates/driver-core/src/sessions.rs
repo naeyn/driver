@@ -388,7 +388,12 @@ fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
     if rec.tool_scope.is_quick() {
         s.push_str("This is a quick chat: the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked. When an idea for further work comes up, you may write it down as cards (board.create; board.update and board.move to refine them; split a larger idea into several cards with depends_on between them), but never implement a card here: it waits on the board for a task session. Tell the user which cards you created.\n");
     }
-    s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\nWorking agreement:\n");
+    s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\n");
+    if rec.tool_scope.is_work() {
+        s.push_str(&crate::audit::tools::propose_hint());
+        s.push('\n');
+    }
+    s.push_str("Working agreement:\n");
     for line in &c.summary {
         s.push_str("- ");
         s.push_str(line);

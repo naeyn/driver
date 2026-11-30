@@ -357,6 +357,8 @@ pub enum ProposalOrigin {
     },
     /// Computed without a model (removal of an unused skill, manual guide template).
     Automatic { reason: String },
+    /// A work session (any preset) through the gateway tool `instructions.propose`.
+    WorkSession { session_id: SessionId },
 }
 
 /// Standing context cost: tokens every session pays for the target (guideline block,

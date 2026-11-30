@@ -265,7 +265,9 @@ The details are in [docs/plugins.md](docs/plugins.md) and the RPC sections of
 - **Skills.** The Skills view lists the project's skills (`.driver\skills\<name>\SKILL.md`)
   and those in your library, with their context cost, how often sessions used them, and
   whether the library copy is older or newer. You can add, edit, promote and remove skills;
-  agents can only propose changes.
+  agents can only propose changes. A work session that finds a skill, guideline, check or
+  the manual guide lacking proposes the change with the driver tool's
+  `instructions.propose`; it lands in your inbox and nothing changes until you accept it.
 
 ### Audit loop
 

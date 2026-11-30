@@ -29,7 +29,7 @@ use driver_proto::audit::{
     FileChange, FileChangeKind, InstructionKind, Proposal, ProposalAction, ProposalContent,
     ProposalDraft, ProposalFile, ProposalOrigin, ProposalState, ProposalTarget, TextEdit,
 };
-use driver_proto::Event;
+use driver_proto::{Event, SessionId};
 
 use crate::checks::{self, CHECKS_CONFIG, CHECKS_DIR, REFUSED_EXTENSIONS};
 use crate::fsutil;
@@ -929,6 +929,53 @@ pub fn log_evidence_checker<'a>(
             }
         }
         EvidenceSource::File { path, line } => file_evidence_ok(project_root, path, *line),
+        EvidenceSource::Check { check } => {
+            file_evidence_ok(project_root, &format!("{CHECKS_DIR}/{check}"), None)
+        }
+        EvidenceSource::CliSession { .. } => {
+            Err("CLI-history evidence belongs to init proposals".into())
+        }
+        EvidenceSource::ReferenceFile { .. } => {
+            Err("reference-repository evidence belongs to extraction proposals".into())
+        }
+    }
+}
+
+/// Evidence check for a work session's own proposal (`instructions.propose`): it may
+/// cite itself (the session, or events of it), files and checks. A file line counts
+/// when it exists in the session's workspace (an implementer's worktree) or in the
+/// project. Other sessions, CLI history and reference repositories are refused: a
+/// work session has not read them.
+pub fn work_session_evidence_checker<'a>(
+    events: &[Event],
+    project_root: &'a Path,
+    workspace: Option<&'a Path>,
+    session: &'a SessionId,
+) -> impl Fn(&Evidence) -> Result<(), String> + 'a {
+    let own: BTreeSet<i64> = events
+        .iter()
+        .filter(|e| e.session_id.as_ref() == Some(session))
+        .map(|e| e.seq)
+        .collect();
+    move |ev: &Evidence| match &ev.source {
+        EvidenceSource::Event { session_id, seq } => {
+            if session_id.as_ref().is_some_and(|s| s != session) || !own.contains(seq) {
+                Err(format!(
+                    "event #{seq} is not an event of this session (cite files, or leave the evidence to the session itself)"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        EvidenceSource::Session { session_id } if session_id == session => Ok(()),
+        EvidenceSource::Session { session_id } => Err(format!(
+            "session {session_id} is not this session; a work session cites only itself"
+        )),
+        EvidenceSource::File { path, line } => match workspace {
+            Some(ws) if ws != project_root => file_evidence_ok(ws, path, *line)
+                .or_else(|_| file_evidence_ok(project_root, path, *line)),
+            _ => file_evidence_ok(project_root, path, *line),
+        },
         EvidenceSource::Check { check } => {
             file_evidence_ok(project_root, &format!("{CHECKS_DIR}/{check}"), None)
         }
@@ -2724,6 +2771,67 @@ mod tests {
             dr.evidence = vec![e.clone()];
             assert!(validate_draft(&dr, &ctx).is_err(), "{e:?}");
         }
+    }
+
+    /// A work session cites itself, its own events, files (in its worktree or the
+    /// project) and checks; never another session, CLI history or a reference repo.
+    #[test]
+    fn work_session_evidence_checks() {
+        let d = project();
+        let ws = tempfile::tempdir().unwrap();
+        write(ws.path(), "src/new.rs", "fn a() {}\nfn b() {}\n");
+        let mut log = Log::new();
+        log.start("s1", "C:/w/s1");
+        let mine = log.user("s1", "hello");
+        log.start("s2", "C:/w/s2");
+        let theirs = log.user("s2", "hi");
+        let me = SessionId("s1".into());
+        let checker = work_session_evidence_checker(&log.events, d.path(), Some(ws.path()), &me);
+        let ctx = ValidateContext::new(d.path()).with_evidence_check(&checker);
+        let ev = |source: EvidenceSource| Evidence {
+            source,
+            note: String::new(),
+        };
+        let good = [
+            ev(EvidenceSource::Event { session_id: None, seq: mine }),
+            ev(EvidenceSource::Event { session_id: Some(me.clone()), seq: mine }),
+            ev(EvidenceSource::Session { session_id: me.clone() }),
+            ev(EvidenceSource::File { path: "src/new.rs".into(), line: Some(2) }),
+            ev(EvidenceSource::File { path: "src/main.rs".into(), line: Some(1) }),
+            ev(EvidenceSource::Check { check: "no-todo.ps1".into() }),
+        ];
+        for e in good {
+            let mut dr = draft(ProposalTarget::Guideline { name: "tests".into() }, ProposalAction::Add, full(GUIDE));
+            dr.evidence = vec![e.clone()];
+            assert!(validate_draft(&dr, &ctx).is_ok(), "{e:?}");
+        }
+        let bad = [
+            ev(EvidenceSource::Event { session_id: None, seq: theirs }),
+            ev(EvidenceSource::Event { session_id: Some(SessionId("s2".into())), seq: theirs }),
+            ev(EvidenceSource::Event { session_id: None, seq: 999 }),
+            ev(EvidenceSource::Session { session_id: SessionId("s2".into()) }),
+            ev(EvidenceSource::File { path: "src/new.rs".into(), line: Some(3) }),
+            ev(EvidenceSource::File { path: "src/missing.rs".into(), line: None }),
+            ev(EvidenceSource::CliSession { cli_session_id: "abc".into(), line: Some(1), uuid: None }),
+            ev(EvidenceSource::ReferenceFile { repo: "r".into(), path: "CLAUDE.md".into(), line: None }),
+        ];
+        for e in bad {
+            let mut dr = draft(ProposalTarget::Guideline { name: "tests".into() }, ProposalAction::Add, full(GUIDE));
+            dr.evidence = vec![e.clone()];
+            assert!(validate_draft(&dr, &ctx).is_err(), "{e:?}");
+        }
+    }
+
+    /// The work-session origin has its own tag; stored proposals of the older
+    /// origins still read.
+    #[test]
+    fn work_session_origin_serializes() {
+        let o = ProposalOrigin::WorkSession { session_id: SessionId("s1".into()) };
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "work_session", "session_id": "s1"}));
+        assert_eq!(serde_json::from_value::<ProposalOrigin>(v).unwrap(), o);
+        let old: ProposalOrigin = serde_json::from_str(r#"{"type":"audit"}"#).unwrap();
+        assert_eq!(old, ProposalOrigin::Audit { session_id: None });
     }
 
     #[test]

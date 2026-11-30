@@ -6,7 +6,8 @@
 //!
 //! Trust boundary: every RPC here is user-only (the bridge role gets `Forbidden`).
 //! Agents reach the audit loop only through the gateway tools in [`tools`]: they read
-//! the log and reference files, and store *pending* proposals or an init outcome.
+//! the log and reference files, and store *pending* proposals or an init outcome. Work
+//! sessions get one of them, `instructions.propose` (origin `work_session`).
 //! Nothing an agent sends is applied before the user accepts it (`proposal.decide`,
 //! `init.apply`).
 //!
@@ -327,6 +328,7 @@ fn origin_session(o: &ProposalOrigin) -> Option<SessionId> {
         ProposalOrigin::Audit { session_id }
         | ProposalOrigin::Init { session_id }
         | ProposalOrigin::ReferenceRepos { session_id, .. } => session_id.clone(),
+        ProposalOrigin::WorkSession { session_id } => Some(session_id.clone()),
         ProposalOrigin::Automatic { .. } => None,
     }
 }

@@ -242,7 +242,7 @@ commands. So each connection gets a role from the credential it sends in
 | `btw.done` | `{project_id, session_id, btw_id, text, usage, error?}` | The answer to a `session.btw` side question (`text` is markdown). With `error` it could not be answered and `text` is empty. Exactly one per `btw_id`; it can arrive before the `session.btw` reply. |
 | `review.guide_done` | `{project_id, changeset_id, error?}` | A `review.write_guide` finished. Without `error` the guide is stored; fetch it with `review.guide`. With `error` none was written (the previous guide, if any, is kept). |
 | `session.limit_reset` | `{project_id, session_id, action, resets_at, outcome, detail?}` | The usage limit that stopped the session's turn has reset and its armed action ran (see "Usage limit" under Sessions). `outcome`: `resumed` (sent the continue message), `ready` (snoozed: the session can continue now; also an inbox notice), `skipped` (`detail` says why) or `failed` (`detail` is the error). |
-| `proposal.updated` | `{project_id, proposal}` | An audit proposal was created (by `audit.propose`, `init.submit` or the core's own model-free analyses) or decided (`proposal.decide`, or `inbox.resolve` on its item). |
+| `proposal.updated` | `{project_id, proposal}` | An audit proposal was created (by `audit.propose`, `instructions.propose`, `init.submit` or the core's own model-free analyses) or decided (`proposal.decide`, or `inbox.resolve` on its item). |
 | `checks.updated` | `{project_id, changeset_id?, revision?, running, results?}` | Checks started (`running: true`, no `results`) or finished for a changeset revision, or for the user's checkout (no `changeset_id`; `check.run`). |
 | `skill.updated` | `{project_id, names}` | Skills changed: `skill.save` / `promote` / `library.*` / `remove`, or an accepted skill proposal. Call `skill.list` again. |
 | `instructions.updated` | `{project_id, paths}` | The core rewrote its block in CLAUDE.md (or placed skills) after an accepted proposal. `paths` are the files it wrote, relative to the checkout. |
@@ -620,8 +620,8 @@ only (another `session_id` fails with `Forbidden` 1050):
 | `bridge.gateway.call` | `{session_id, tool, arguments, tool_use_id?}` → `GatewayCallResult{content, is_error, structured_content?, spilled?}` | Tool problems are results with `is_error: true` and a message for the agent, not RPC errors: unknown tool, not available to the preset, refused by the agreement or the user, a finished or taken-over session, a failing handler. |
 | `bridge.gateway.served` | `{session_id, tools}` → `{}` | The bridge listed its tools to the backend: the core records their standing cost. |
 
-**Tool ids and sources.** Ids are namespaced: `board.*`, `session.*`, `plugin.*` and
-`log.*` are built in (source `builtin`); a plugin's tools are
+**Tool ids and sources.** Ids are namespaced: `board.*`, `session.*`, `plugin.*`,
+`log.*` and `instructions.propose` are built in (source `builtin`); a plugin's tools are
 `plugin.<plugin>.<tool>` (source `plugin:<plugin>`); an external MCP server's tools
 are `mcp.<server>.<tool>` (source `mcp:<server>`, see External MCP servers).
 
@@ -645,6 +645,7 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | `mcp.add {name, description?, command?, args?, env?, cwd?, url?, headers?, secrets?}` | pair, implementer | `work` | adds a **pending** project server (either `command` for stdio or `url` for HTTP) and an `mcp_approval` inbox item; secrets only as `${secret:NAME}` placeholders and names |
 | `mcp.remove {name}` | pair, implementer | `work` | removes a project server or pending request; a global server is refused (only the user removes it) |
 | `mcp.enable {name}`, `mcp.disable {name}` | pair, implementer | `work` | switches a server on or off in this project; never approves a pending one |
+| `instructions.propose {…ProposalDraft} \| {proposal}` | all | `work` | a work session's proposal to change a skill, guideline, check, the manual guide or the working agreement, validated into a **pending** proposal like `audit.propose` (origin `work_session`, `proposal.updated`, inbox item `proposal`). `evidence` is optional: the core always adds the calling session (`{source: "session", session_id}`); the agent may add files (`{source: "file", path, line?}`, in its workspace or the project), checks, and events of its own session. Other sessions, CLI history and reference files are refused. Returns `{id, status: "pending", note, cost}`; an invalid draft, bad evidence, a change already pending, or one the user rejected without new cited evidence (the session itself does not count as new) is an `is_error` result "proposal not stored: …" (an unparsable draft: "invalid proposal: …"). Writes no file. |
 | `log.events {session_id?, after_seq?, limit?, kinds?}`, `log.sessions {include_final?}` | all | `audit`, `init` | read the event log and the session list |
 | `audit.excerpt {cursor?, sessions?, kinds?, until_seq?}` | all | `audit`, `init` | read: a page of the event log of **work** sessions (audit and init sessions are left out), one event per line, ending with the next cursor. Page size: `settings.audit.page_tokens`. |
 | `audit.reference_page {repo, path, line?}` | all | `audit` | read: a numbered page of a file in the session's reference repository (`audit.start {reference_repo}`); `repo` is its label. Paths outside the repository are refused. |
@@ -660,8 +661,12 @@ of external MCP servers.
 **Trust boundary.** No gateway tool writes user-only state. In `audit` and `init`
 sessions the agent can only read and store something pending: skills, guidelines,
 checks, the manual guide and the working agreement change only through a proposal
-the user accepts (`proposal.decide`), init cards only through `init.apply`. The
-board tools that write are `work`-only, and no tool moves a card to `done`.
+the user accepts (`proposal.decide`), init cards only through `init.apply`. A `work`
+session reaches them the same way: `instructions.propose` stores a pending proposal
+and the `.driver/` files stay denied to its edit tools. Its session instructions and
+the agreement's refusal reasons for those paths name the tool, and the marker file of
+a generated `.claude/skills/` copy says how to propose a change. The board tools that
+write are `work`-only, and no tool moves a card to `done`.
 
 **Working agreement.** Gateway calls are checked against agreement rules on the tool
 name `driver:<tool id>`, e.g. `{action = "deny", tool = "driver:plugin.scaffold"}` or
@@ -939,7 +944,9 @@ applied?}`.
   `seq`, a file line, a reference-repository file, a CLI transcript line).
 - `cost`: `{before_tokens, after_tokens, delta_tokens}`, the standing context cost.
 - `origin` (`type`): `audit {session_id?}`, `init {session_id?}`,
-  `reference_repos {repos, session_id?}` or `automatic {reason}`.
+  `reference_repos {repos, session_id?}`, `automatic {reason}` or
+  `work_session {session_id}` (a work session's `instructions.propose`; the shell
+  shows "from session "<title>"").
 - `state`: `pending|accepted|edited_accepted|rejected`.
 
 A new pending proposal is an inbox item of kind `proposal` (title "Proposal: …", the

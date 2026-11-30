@@ -1,10 +1,11 @@
-//! Gateway tools of audit and init sessions. They read (the event log, a reference
-//! repository, the CLI history) or store something *pending* for the user (a proposal,
-//! the init outcome). None of them writes skills, guidelines, checks, the manual guide
-//! or the working agreement, and none changes the board.
+//! Gateway tools of the audit loop. They read (the event log, a reference repository,
+//! the CLI history) or store something *pending* for the user (a proposal, the init
+//! outcome). None of them writes skills, guidelines, checks, the manual guide or the
+//! working agreement, and none changes the board.
 //!
 //! | tool | scopes | does |
 //! |---|---|---|
+//! | `instructions.propose` | work | a work session's draft into a pending proposal (inbox item for the user) |
 //! | `audit.excerpt` | audit, init | a page of the event log (audit and init sessions left out) |
 //! | `audit.propose` | audit | validates a draft into a pending proposal (inbox item for the user) |
 //! | `audit.reference_page` | audit | a page of a file in the session's reference repository |
@@ -19,7 +20,7 @@ use driver_audit::audit_run::{
 use driver_audit::history::session_page_by_id;
 use driver_audit::input::LogView;
 use driver_audit::proposals::{self as dprop, should_raise, ValidateContext};
-use driver_proto::audit::{ProposalDraft, ProposalOrigin};
+use driver_proto::audit::{Evidence, EvidenceSource, Proposal, ProposalDraft, ProposalOrigin};
 use driver_proto::{SessionId, ToolScope};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -29,16 +30,30 @@ use super::{
     announce_proposal, build_extras, hint_lock, init, kv_json, kv_key, load_events, load_state,
     proposal_store, KV_REFS, EST,
 };
+use crate::app::{App, ProjectCtx};
 use crate::error::{CoreError, CoreResult};
 use crate::gateway::{handler, CallCtx, Scopes, ToolDef, ToolOutput, ToolRegistry};
 use crate::review::blocking;
 use crate::util;
 
+pub const INSTRUCTIONS_PROPOSE: &str = "instructions.propose";
 pub const EXCERPT: &str = "audit.excerpt";
 pub const PROPOSE: &str = "audit.propose";
 pub const REFERENCE_PAGE: &str = "audit.reference_page";
 pub const HISTORY_PAGE: &str = "init.history_page";
 pub const SUBMIT: &str = "init.submit";
+
+/// Example arguments of `instructions.propose`, as agents are shown them (the tool
+/// description and a work session's instructions). A test submits exactly this text,
+/// so the example stays valid.
+pub const PROPOSE_EXAMPLE: &str = r#"{"title":"Skill deploy: name the staging flag","rationale":"I had to look the flag up.","target":{"kind":"skill","name":"deploy"},"action":"edit","content":{"type":"patch","edits":[{"old":"exact text now in SKILL.md","new":"its replacement"}]},"evidence":[{"source":"file","path":"README.md","line":1,"note":"where the flag is documented"}]}"#;
+
+/// The sentence that tells a work session how to change user-only instructions.
+pub fn propose_hint() -> String {
+    format!(
+        "To improve a skill, guideline, check, the manual guide or the working agreement, do not edit those files and do not ask the user to paste text: propose the change with the driver tool (call {INSTRUCTIONS_PROPOSE}); the user accepts or rejects it in the inbox. Example arguments: {PROPOSE_EXAMPLE}"
+    )
+}
 
 fn parse<T: DeserializeOwned>(args: Value) -> CoreResult<T> {
     serde_json::from_value(args)
@@ -59,10 +74,38 @@ pub fn register_tools(reg: &ToolRegistry) {
 }
 
 fn defs() -> Vec<ToolDef> {
+    let work = Scopes::Only(vec![ToolScope::Work]);
     let audit = Scopes::Only(vec![ToolScope::Audit]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
     let init_only = Scopes::Only(vec![ToolScope::Init]);
     vec![
+        ToolDef::new(
+            INSTRUCTIONS_PROPOSE,
+            &format!(
+                "Propose a change to the project's skills, guidelines, checks, manual guide or working agreement. Those files (.driver/skills, .driver/guidelines, .driver/checks, .driver/manual.md, and the generated copies in .claude/skills) belong to the user: do not edit them and do not ask the user to paste text. The proposal waits in the user's inbox; nothing changes until they accept it.\n\
+                 Arguments (the draft itself, or under \"proposal\"):\n\
+                 - title; rationale (why: what was missing or wrong in this session)\n\
+                 - target: {{\"kind\": \"skill\"|\"guideline\"|\"check\", \"name\": ...}} (a check's name includes its extension), {{\"kind\": \"manual_guide\"}} or {{\"kind\": \"working_agreement\"}}\n\
+                 - action: add | edit | remove\n\
+                 - content: {{\"type\": \"full\", \"text\": ...}} (the whole new file; a SKILL.md with its front matter; required for add and for checks), {{\"type\": \"patch\", \"edits\": [{{\"old\": ..., \"new\": ...}}]}} (each old text occurs exactly once in the current file) or {{\"type\": \"none\"}} (remove)\n\
+                 - evidence (optional): [{{\"source\": \"file\", \"path\": ..., \"line\": ..., \"note\": ...}}] (a file of your workspace) or {{\"source\": \"check\", \"check\": ...}}. This session is always added as evidence.\n\
+                 Example: {PROPOSE_EXAMPLE}"
+            ),
+            schema(
+                json!({
+                    "proposal": {"type": "object"},
+                    "title": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "target": {"type": "object"},
+                    "action": {"type": "string"},
+                    "content": {"type": "object"},
+                    "evidence": {"type": "array", "items": {"type": "object"}}
+                }),
+                &[],
+            ),
+            handler(|cx, a| async move { propose_from_work(cx, a).await }),
+        )
+        .scopes(work),
         ToolDef::new(
             EXCERPT,
             "Read the project's event log (work sessions only), one event per line, oldest first.\nOptional: cursor (continue after this seq; default 0), sessions (only these session ids), kinds (event kinds such as tool_call, permission_decided, review_comment), until_seq. Each page ends with the cursor of the next one.",
@@ -188,14 +231,103 @@ async fn excerpt(cx: CallCtx, a: ExcerptArgs) -> CoreResult<ToolOutput> {
     .await
 }
 
-async fn propose(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
+/// The draft of a propose call: the arguments themselves, or under `proposal`.
+fn parse_draft(a: Value) -> Result<ProposalDraft, ToolOutput> {
     let draft_v = match a.get("proposal") {
         Some(v) if v.is_object() => v.clone(),
         _ => a,
     };
-    let draft: ProposalDraft = match serde_json::from_value(draft_v) {
+    serde_json::from_value(draft_v)
+        .map_err(|e| ToolOutput::error(format!("invalid proposal: {e}")))
+}
+
+/// Store a validated proposal as pending and announce it (event, inbox item,
+/// `proposal.updated`), unless the same change is already pending or the user
+/// rejected it and no new evidence arrived since. `own` is evidence the core added
+/// itself (a work session citing itself): it never counts as new against a rejection.
+fn store_pending(
+    app: &App,
+    p: &ProjectCtx,
+    sid: &SessionId,
+    prop: Proposal,
+    own: Option<&EvidenceSource>,
+) -> CoreResult<ToolOutput> {
+    let store = proposal_store(app, p)?;
+    let open: BTreeSet<String> = store.open_fingerprints().map_err(super::proposal_err)?;
+    let state = {
+        let _g = hint_lock();
+        load_state(app, p)
+    };
+    let raise = match own {
+        Some(src) if state.rejected.contains_key(&prop.fingerprint) => {
+            let mut cited = prop.clone();
+            cited.evidence.retain(|e| &e.source != src);
+            should_raise(&state, &open, &cited)
+        }
+        _ => should_raise(&state, &open, &prop),
+    };
+    if !raise {
+        return Ok(ToolOutput::error(
+            "proposal not stored: the same change is already pending, or the user rejected it and no new evidence arrived since",
+        ));
+    }
+    store.save(&prop).map_err(super::proposal_err)?;
+    announce_proposal(app, p, &prop);
+    tracing::info!(project = %p.id, session = %sid, proposal = %prop.id, "proposal stored");
+    Ok(ToolOutput::json(&json!({
+        "id": prop.id,
+        "status": "pending",
+        "note": "Stored. The user decides; nothing changes until they accept it.",
+        "cost": prop.cost,
+    })))
+}
+
+/// `instructions.propose`: a work session's proposal. Its evidence may cite the
+/// session itself, its own events, files of its workspace or the project, and checks;
+/// the session is always added, so a draft without evidence is valid (the user can
+/// open the session the proposal came from).
+async fn propose_from_work(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
+    let mut draft = match parse_draft(a) {
         Ok(d) => d,
-        Err(e) => return Ok(ToolOutput::error(format!("invalid proposal: {e}"))),
+        Err(out) => return Ok(out),
+    };
+    let (app, p) = (cx.app.clone(), cx.project.clone());
+    let sid = cx.session.id.clone();
+    let workspace = std::path::PathBuf::from(cx.session.snapshot().workspace.path);
+    blocking(move || {
+        let now = util::now();
+        let own = EvidenceSource::Session {
+            session_id: sid.clone(),
+        };
+        draft.evidence.push(Evidence {
+            source: own.clone(),
+            note: "the work session that proposed this".into(),
+        });
+        let events = load_events(&p)?;
+        let checker =
+            dprop::work_session_evidence_checker(&events, &p.root, Some(&workspace), &sid);
+        let ctx = ValidateContext::new(&p.root).with_evidence_check(&checker);
+        let origin = ProposalOrigin::WorkSession {
+            session_id: sid.clone(),
+        };
+        let prop = match dprop::new_proposal(draft, origin, &ctx, &now) {
+            Ok(prop) => prop,
+            Err(problems) => {
+                return Ok(ToolOutput::error(format!(
+                    "proposal not stored: {}",
+                    problems.join("; ")
+                )))
+            }
+        };
+        store_pending(&app, &p, &sid, prop, Some(&own))
+    })
+    .await
+}
+
+async fn propose(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
+    let draft = match parse_draft(a) {
+        Ok(d) => d,
+        Err(out) => return Ok(out),
     };
     let (app, p) = (cx.app.clone(), cx.project.clone());
     let sid = cx.session.id.clone();
@@ -227,26 +359,7 @@ async fn propose(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
                 )))
             }
         };
-        let store = proposal_store(&app, &p)?;
-        let open: BTreeSet<String> = store.open_fingerprints().map_err(super::proposal_err)?;
-        let state = {
-            let _g = hint_lock();
-            load_state(&app, &p)
-        };
-        if !should_raise(&state, &open, &prop) {
-            return Ok(ToolOutput::error(
-                "proposal not stored: the same change is already pending, or the user rejected it and no new evidence arrived since",
-            ));
-        }
-        store.save(&prop).map_err(super::proposal_err)?;
-        announce_proposal(&app, &p, &prop);
-        tracing::info!(project = %p.id, session = %sid, proposal = %prop.id, "proposal stored");
-        Ok(ToolOutput::json(&json!({
-            "id": prop.id,
-            "status": "pending",
-            "note": "Stored. The user decides; nothing changes until they accept it.",
-            "cost": prop.cost,
-        })))
+        store_pending(&app, &p, &sid, prop, None)
     })
     .await
 }
@@ -337,7 +450,8 @@ mod tests {
 
     /// Trust boundary: no gateway tool writes skills, guidelines, checks, the manual
     /// guide, the agreement, decides proposals or applies init; audit and init
-    /// sessions can only store pending items; work sessions see none of these tools.
+    /// sessions can only store pending items; of this module's tools, work sessions
+    /// see only `instructions.propose` (which stores a pending proposal too).
     #[test]
     fn gateway_tools_never_write_user_only_state() {
         let reg = ToolRegistry::new();
@@ -345,6 +459,7 @@ mod tests {
         register_tools(&reg);
         let all = reg.all();
         assert!(all.iter().any(|d| d.name == PROPOSE));
+        assert!(all.iter().any(|d| d.name == INSTRUCTIONS_PROPOSE));
         for d in &all {
             for user_only in [
                 "skill.",
@@ -382,14 +497,32 @@ mod tests {
                 assert_eq!(writers, expected, "{scope:?} {preset:?}");
             }
         }
+        let ours: BTreeSet<String> = defs().into_iter().map(|d| d.name).collect();
         for preset in PRESETS {
-            for d in reg.visible(ToolScope::Work, preset) {
+            let visible = reg.visible(ToolScope::Work, preset);
+            for d in &visible {
                 assert!(
                     !d.name.starts_with("audit.") && !d.name.starts_with("init."),
                     "work sessions must not see {}",
                     d.name
                 );
             }
+            let mine: Vec<&str> = visible
+                .iter()
+                .filter(|d| ours.contains(&d.name))
+                .map(|d| d.name.as_str())
+                .collect();
+            assert_eq!(mine, vec![INSTRUCTIONS_PROPOSE], "work {preset:?}");
+            for scope in [ToolScope::Audit, ToolScope::Init, ToolScope::Quick] {
+                assert!(
+                    !reg.visible(scope, preset).iter().any(|d| d.name == INSTRUCTIONS_PROPOSE),
+                    "{scope:?} {preset:?} must not see {INSTRUCTIONS_PROPOSE}"
+                );
+            }
         }
+        // what agents are told about it must be a valid draft
+        let draft: ProposalDraft = serde_json::from_str(PROPOSE_EXAMPLE).unwrap();
+        assert_eq!(draft.target, driver_proto::audit::ProposalTarget::Skill { name: "deploy".into() });
+        assert!(propose_hint().contains(PROPOSE_EXAMPLE));
     }
 }

@@ -54,10 +54,24 @@ pub const REMOTE_GIT: &[&str] = &[
 /// Paths (relative to the workspace or the checkout) the agent may never edit.
 pub const PROTECTED_PATHS: &[(&str, &str)] = &[
     (".driver/project.toml", "user-only: project settings"),
-    (".driver/guidelines/**", "user-only: guidelines"),
-    (".driver/checks/**", "user-only: checks"),
-    (".driver/skills/**", "user-only: skills"),
-    (".driver/manual.md", "user-only: manual"),
+    // A work session proposes changes to these through the gateway tool
+    // `instructions.propose`; the user accepts or rejects them.
+    (
+        ".driver/guidelines/**",
+        "user-only: guidelines (work sessions propose changes with the driver tool's instructions.propose)",
+    ),
+    (
+        ".driver/checks/**",
+        "user-only: checks (work sessions propose changes with the driver tool's instructions.propose)",
+    ),
+    (
+        ".driver/skills/**",
+        "user-only: skills (work sessions propose changes with the driver tool's instructions.propose)",
+    ),
+    (
+        ".driver/manual.md",
+        "user-only: manual (work sessions propose changes with the driver tool's instructions.propose)",
+    ),
     (
         ".driver/board/**",
         "user-only: the board (agents use the driver tool's board.* tools)",

@@ -392,6 +392,113 @@ async fn audit_propose_accept_writes_the_guideline_and_renders_claude_md() {
     assert_eq!(core.shutdown().await, 0);
 }
 
+/// Every file under `dir` with its content, sorted.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((slash(&path), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A work session's `instructions.propose` stores a pending proposal (origin
+/// `work_session`, inbox item tied to the session) and writes nothing under
+/// `.driver/`. The example agents are shown is valid as it stands; bad drafts come
+/// back as tool errors; after a rejection, the session citing itself again is not new
+/// evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_work_session_proposes_instead_of_editing() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let skill = f.repo.join(".driver/skills/deploy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy the service to staging.\n---\n\nexact text now in SKILL.md\n",
+    )
+    .unwrap();
+    let before = tree(&f.repo.join(".driver"));
+
+    let w = start(&core, &pid, "pair", "hello", json!({})).await;
+    core.wait_state(&w, &["idle"]).await;
+    let example: Value =
+        serde_json::from_str(driver_core::audit::tools::PROPOSE_EXAMPLE).unwrap();
+    let out = call_tool(&core, &w, "instructions.propose", example.clone()).await;
+    assert!(out.starts_with("driver call:") && out.contains("pending"), "{out}");
+
+    let list = proposals(&core, &pid, false).await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    let prop = list[0].clone();
+    assert_eq!(prop["state"], "pending", "{prop}");
+    assert_eq!(prop["origin"], json!({"type": "work_session", "session_id": w}), "{prop}");
+    assert_eq!(prop["target"], json!({"kind": "skill", "name": "deploy"}), "{prop}");
+    let ev = prop["evidence"].as_array().unwrap();
+    assert!(ev.iter().any(|e| e["source"] == "session" && e["session_id"] == w.as_str()), "{prop}");
+    assert!(ev.iter().any(|e| e["source"] == "file" && e["path"] == "README.md"), "{prop}");
+    let item = wait_inbox(&core, &pid, "proposal", |i| i["kind"] == "proposal").await;
+    assert_eq!(item["proposal"]["id"], prop["id"], "{item}");
+    assert_eq!(item["session_id"], w.as_str(), "{item}");
+    assert_eq!(item["actions"], json!(["accept", "reject"]), "{item}");
+    assert_eq!(events(&core, &pid, "proposal_created").await.len(), 1);
+    assert_eq!(tree(&f.repo.join(".driver")), before, "nothing under .driver/ changed");
+
+    // No evidence of its own: the session is the evidence.
+    let mut bare = guideline_draft("tests", "Run the tests first.", json!(null));
+    bare.as_object_mut().unwrap().remove("evidence");
+    let out = call_tool(&core, &w, "instructions.propose", json!({"proposal": bare})).await;
+    assert!(out.contains("pending"), "{out}");
+
+    // Bad drafts are tool errors saying what to fix.
+    let bad = call_tool(&core, &w, "instructions.propose", json!({"title": 3})).await;
+    assert!(bad.contains("invalid proposal"), "{bad}");
+    let other = guideline_draft(
+        "other",
+        "x",
+        json!({"source": "session", "session_id": "someone-else"}),
+    );
+    let bad = call_tool(&core, &w, "instructions.propose", other).await;
+    assert!(bad.contains("proposal not stored") && bad.contains("this session"), "{bad}");
+    let mut patch_add = example.clone();
+    patch_add["action"] = json!("add");
+    let bad = call_tool(&core, &w, "instructions.propose", patch_add).await;
+    assert!(bad.contains("proposal not stored") && bad.contains("full text"), "{bad}");
+    // The same change again while it is pending.
+    let dup = call_tool(&core, &w, "instructions.propose", example.clone()).await;
+    assert!(dup.contains("already pending"), "{dup}");
+
+    // Rejected: proposing it again with the same evidence is refused.
+    core.call(
+        "proposal.decide",
+        json!({"project_id": pid, "proposal_id": prop["id"], "decision": "reject"}),
+    )
+    .await;
+    let again = call_tool(&core, &w, "instructions.propose", example.clone()).await;
+    assert!(again.contains("proposal not stored") && again.contains("rejected"), "{again}");
+    // A second session citing only itself is no new evidence either.
+    let w2 = start(&core, &pid, "implementer", "hello", json!({})).await;
+    core.wait_state(&w2, &["idle"]).await;
+    let mut only_self = example.clone();
+    only_self.as_object_mut().unwrap().remove("evidence");
+    let again = call_tool(&core, &w2, "instructions.propose", only_self).await;
+    assert!(again.contains("rejected"), "{again}");
+    assert_eq!(tree(&f.repo.join(".driver")), before, "nothing under .driver/ changed");
+
+    core.stop(&w).await;
+    core.stop(&w2).await;
+    assert_eq!(core.shutdown().await, 0);
+}
+
 /// After `hint_every_sessions` (10) finished work sessions a hint lands in the inbox
 /// with evidence and the actions StartAudit / Dismiss; `audit.start{hint_id}` resolves it.
 #[tokio::test(flavor = "multi_thread")]

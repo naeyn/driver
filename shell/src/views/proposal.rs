@@ -262,6 +262,10 @@ impl ProposalView {
             ProposalOrigin::Init { .. } => "from the Claude Code history import".to_string(),
             ProposalOrigin::ReferenceRepos { repos, .. } => format!("from reference repositories ({})", repos.join(", ")),
             ProposalOrigin::Automatic { reason } => format!("automatic: {reason}"),
+            ProposalOrigin::WorkSession { session_id } => match self.store.read(cx).session(session_id.as_str()) {
+                Some(s) => format!("from session \"{}\"", s.title),
+                None => "from a work session".to_string(),
+            },
         };
         let state = match p.state {
             ProposalState::Pending => None,

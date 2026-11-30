@@ -14,6 +14,7 @@
 //! | `mcp.add` | pair, implementer | work, quick | adds a *pending* project MCP server; the user approves it |
 //! | `mcp.remove` | pair, implementer | work, quick | removes a project MCP server (not a global one) |
 //! | `mcp.enable`, `mcp.disable` | pair, implementer | work, quick | switches a server on or off in this project (never approves one) |
+//! | `instructions.propose` | all | work | stores a *pending* proposal (skill, guideline, check, manual guide, agreement); never applies it |
 //! | `log.events`, `log.sessions` | all | audit, init | nothing |
 //! | `audit.excerpt` | all | audit, init | nothing (reads the event log) |
 //! | `audit.propose` | all | audit | stores a *pending* proposal; never applies it |
@@ -21,7 +22,8 @@
 //! | `init.history_page` | all | init | nothing (reads the CLI history) |
 //! | `init.submit` | all | init | stores the init outcome for the user to apply |
 //!
-//! The `audit.*` and `init.*` tools live in [`crate::audit`]. Audit and init sessions
+//! The `audit.*`, `init.*` and `instructions.propose` tools live in [`crate::audit`]
+//! ([`crate::audit::tools`]). Audit and init sessions
 //! change nothing on the board: what they find goes through proposals and the init
 //! outcome, which only the user applies.
 //!
