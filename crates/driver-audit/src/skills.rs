@@ -358,6 +358,7 @@ pub fn skill_invocations<'a>(view: &LogView<'a>) -> BTreeMap<String, Vec<(Sessio
                 EventData::UserMessage {
                     text,
                     origin: MessageOrigin::User,
+                    ..
                 } => slash_command(text).map(str::to_string),
                 _ => None,
             };

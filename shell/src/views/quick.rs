@@ -21,6 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use super::attachments::{self, Tray};
 use super::common::*;
 use super::question::{QuestionEvent, QuestionForm, question_icon};
 use super::run_options::RunOptions;
@@ -54,6 +55,8 @@ pub struct QuickChatView {
     buffer: Vec<(i64, Vec<TranscriptEvent>)>,
     catching_up: bool,
     prompt: Entity<TextareaState>,
+    /// Images pasted or dropped into the prompt, sent with the next message.
+    attachments: Tray,
     perm_message: Entity<InputState>,
     question: Option<(Entity<QuestionForm>, Subscription)>,
     options: Entity<RunOptions>,
@@ -114,6 +117,7 @@ impl QuickChatView {
             buffer: Vec::new(),
             catching_up: false,
             prompt,
+            attachments: Tray::default(),
             perm_message,
             question: None,
             options,
@@ -289,9 +293,19 @@ impl QuickChatView {
         self.focus.contains_focused(window, cx) || self.prompt.focus_handle(cx).is_focused(window) || self.question.as_ref().is_some_and(|(f, _)| f.read(cx).contains_focus(window, cx))
     }
 
+    /// Adds pasted or dropped images to the next message; says what was refused.
+    fn attach(&mut self, images: Vec<Attachment>, refused: Vec<String>, cx: &mut Context<Self>) {
+        let note = self.attachments.add(images);
+        let errors: Vec<String> = refused.into_iter().chain(note).collect();
+        if !errors.is_empty() {
+            self.store.update(cx, |s, cx| s.error(errors.join("\n"), cx));
+        }
+        cx.notify();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.prompt.read(cx).value().trim().to_string();
-        if text.is_empty() || self.sending {
+        if (text.is_empty() && self.attachments.is_empty()) || self.sending {
             return;
         }
         let active = self.active(cx).cloned();
@@ -317,7 +331,8 @@ impl QuickChatView {
             }
         };
         self.sending = active.is_none();
-        let fut = self.store.read(cx).core().quick_send(text.clone(), model, effort, advisor);
+        let images = self.attachments.take();
+        let fut = self.store.read(cx).core().quick_send_with(text.clone(), images.clone(), model, effort, advisor);
         self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
             let res = fut.await;
@@ -326,6 +341,9 @@ impl QuickChatView {
                 if let Err(e) = res {
                     if this.prompt.read(cx).value().is_empty() {
                         this.prompt.update(cx, |p, cx| p.set_value(text, window, cx));
+                    }
+                    if this.attachments.is_empty() {
+                        this.attachments.add(images);
                     }
                     this.store.update(cx, |s, cx| s.error(format!("Sending failed: {e:#}"), cx));
                 }
@@ -437,7 +455,14 @@ impl QuickChatView {
                 .rounded(theme.radius)
                 .bg(theme.secondary)
                 .child(div().flex_none().pt(px(2.)).child(Icon::new(IconName::ChevronRight).xsmall().text_color(muted)))
-                .child(div().flex_1().min_w_0().text_sm().child(TextView::markdown(("q-user", row.node), text.clone()).selectable(true)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .when(!text.is_empty(), |d| d.child(div().text_sm().child(TextView::markdown(("q-user", row.node), text.clone()).selectable(true))))
+                        .when(!node.images.is_empty(), |d| d.child(attachments::thumbs(row.node, &node.images, cx))),
+                )
                 .into_any_element(),
             (NodeKind::Assistant { text }, _) => div()
                 .text_sm()
@@ -493,11 +518,18 @@ impl QuickChatView {
                     };
                     div().pl(px(20.)).pt_1().child(tool_md(("q-tool-md", row.node), md, *is_error, cx))
                 });
-                v_flex().child(line).children(details).into_any_element()
+                v_flex()
+                    .child(line)
+                    .children(details)
+                    .when(node.children.is_empty() && !node.images.is_empty(), |d| d.child(div().pl(px(20.)).pt_1().child(attachments::thumbs(row.node, &node.images, cx))))
+                    .into_any_element()
             }
-            (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => {
-                div().pl(px(20.)).child(tool_md(("q-tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx)).into_any_element()
-            }
+            (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => v_flex()
+                .pl(px(20.))
+                .gap_1()
+                .child(tool_md(("q-tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx))
+                .when(!node.images.is_empty(), |d| d.child(attachments::thumbs(row.node, &node.images, cx)))
+                .into_any_element(),
             // Quick chats show everything: no folded groups.
             (NodeKind::Tool { .. }, Part::Group { .. }) => div().into_any_element(),
             (NodeKind::TurnEnd { usage }, _) => h_flex()
@@ -733,6 +765,17 @@ impl QuickChatView {
             }
         };
         let working = self.sending || state.is_some_and(|s| s.is_active());
+        let weak = cx.weak_entity();
+        let tray = self.attachments.render(
+            move |i, _, cx| {
+                weak.update(cx, |this, cx| {
+                    this.attachments.remove(i);
+                    cx.notify();
+                })
+                .ok();
+            },
+            cx,
+        );
         v_flex()
             .flex_none()
             .mx_3()
@@ -742,7 +785,25 @@ impl QuickChatView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .child(tab_leaves(div().px_1().pt_1()).child(Textarea::new(&self.prompt).appearance(false)))
+            // Image files dropped anywhere on the composer are attached.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let (images, refused) = attachments::from_paths(paths.paths());
+                this.attach(images, refused, cx);
+            }))
+            .when_some(tray, |d, t| d.child(t))
+            .child(tab_leaves(div().px_1().pt_1()).child(Textarea::new(&self.prompt).appearance(false).on_paste({
+                // An image (or an image file) on the clipboard is attached; text is pasted as
+                // always.
+                let weak = cx.weak_entity();
+                move |item, _, cx| {
+                    let (images, refused) = attachments::from_clipboard(item);
+                    if images.is_empty() && refused.is_empty() {
+                        return false;
+                    }
+                    weak.update(cx, |this, cx| this.attach(images, refused, cx)).ok();
+                    true
+                }
+            })))
             .child(
                 h_flex()
                     .px_2()

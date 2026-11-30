@@ -770,7 +770,7 @@ pub fn excerpt_line(
                 if mcp.is_empty() { "none".to_string() } else { mcp.join(", ") }
             )
         }
-        EventData::UserMessage { text, origin } => {
+        EventData::UserMessage { text, origin, .. } => {
             format!("({}) {}", format!("{origin:?}").to_ascii_lowercase(), clip(text, 600))
         }
         EventData::AssistantText {

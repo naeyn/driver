@@ -79,9 +79,11 @@ pub fn list(app: &App, project: &ProjectId) -> CoreResult<QuickListResult> {
 
 /// `quick.send`: to the active chat, or a new one started with this message.
 pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
-    if q.text.trim().is_empty() {
+    if q.text.trim().is_empty() && q.images.is_empty() {
         return Err(CoreError::invalid_params("empty message"));
     }
+    // Checked and stored before anything else: a refused image changes nothing.
+    let images = app.blobs().ingest(&q.images)?;
     let model = q.model.filter(|m| !m.trim().is_empty());
     let p = app.project(&q.project_id)?;
     let guard = LOCK.lock().await;
@@ -106,7 +108,10 @@ pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
                 tool_scope: Some(ToolScope::Quick),
                 permission_classifier: None,
             },
-            StartOpts::default(),
+            StartOpts {
+                images,
+                ..StartOpts::default()
+            },
         )
         .await;
         drop(guard);
@@ -121,9 +126,9 @@ pub async fn send(app: &Arc<App>, q: QuickSendParams) -> CoreResult<Session> {
     match s.snapshot().state {
         // Cut off or failed: the same as `session.resume` with this message.
         SessionState::Interrupted | SessionState::Failed => {
-            sessions::resume_with(app, &s, &q.text, MessageOrigin::User).await
+            sessions::resume_with_images(app, &s, &q.text, &images, MessageOrigin::User).await
         }
-        _ => sessions::send(app, &s, &q.text, MessageOrigin::User).await,
+        _ => sessions::send_with(app, &s, &q.text, &images, MessageOrigin::User).await,
     }
 }
 

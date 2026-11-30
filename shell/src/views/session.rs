@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use super::attachments::{self, Tray};
 use super::common::*;
 use super::question::{QuestionEvent, QuestionForm, question_icon};
 use super::run_options::RunOptions;
@@ -41,6 +42,8 @@ pub struct SessionView {
     transcript: Transcript,
     scroller: Entity<MessageScrollerState>,
     prompt: Entity<TextareaState>,
+    /// Images pasted or dropped into the prompt, sent with the next message.
+    attachments: Tray,
     /// The `/` skill picker over the message field.
     skills: SkillPicker,
     handback_note: Entity<InputState>,
@@ -164,6 +167,7 @@ impl SessionView {
             transcript: Transcript::default(),
             scroller,
             prompt,
+            attachments: Tray::default(),
             skills: SkillPicker::default(),
             handback_note,
             perm_message,
@@ -484,9 +488,19 @@ impl SessionView {
 
     // ---- commands ------------------------------------------------------------------------------
 
+    /// Adds pasted or dropped images to the next message; says what was refused.
+    fn attach(&mut self, images: Vec<Attachment>, refused: Vec<String>, cx: &mut Context<Self>) {
+        let note = self.attachments.add(images);
+        let errors: Vec<String> = refused.into_iter().chain(note).collect();
+        if !errors.is_empty() {
+            self.store.update(cx, |s, cx| s.error(errors.join("\n"), cx));
+        }
+        cx.notify();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.prompt.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.attachments.is_empty() {
             return;
         }
         // `/btw <question>` never reaches the agent: a read-only fork answers it beside the
@@ -524,14 +538,19 @@ impl SessionView {
             self.store.update(cx, |s, cx| s.error("The agent is still stopping. Send again in a moment.".into(), cx));
             return;
         }
-        let fut = self.store.read(cx).core().send_message(self.session_id.clone(), text.clone());
+        let images = self.attachments.take();
+        let fut = self.store.read(cx).core().send_message_with(self.session_id.clone(), text.clone(), images.clone());
         self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             if let Err(e) = fut.await {
                 this.update_in(cx, |this, window, cx| {
-                    // Give the text back so nothing typed is lost.
+                    // Give the text and images back so nothing is lost.
                     if this.prompt.read(cx).value().is_empty() {
                         this.prompt.update(cx, |p, cx| p.set_value(text, window, cx));
+                    }
+                    if this.attachments.is_empty() {
+                        this.attachments.add(images);
                     }
                     this.store.update(cx, |s, cx| s.error(format!("Sending failed: {e:#}"), cx));
                 })
@@ -539,6 +558,17 @@ impl SessionView {
             }
         })
         .detach();
+    }
+
+    /// Opens a page the agent wrote in the default browser: a plain file, with no access to
+    /// Driver (unlike a panel).
+    fn open_preview(&mut self, page: &std::path::Path, cx: &mut Context<Self>) {
+        if page.is_file() {
+            cx.open_with_system(page);
+        } else {
+            let msg = format!("{} does not exist (any more).", page.display());
+            self.store.update(cx, |s, cx| s.error(msg, cx));
+        }
     }
 
     fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -1121,7 +1151,8 @@ impl SessionView {
                             )
                         }),
                 )
-                .child(div().text_sm().child(TextView::markdown(("user-md", row.node), text.clone()).selectable(true)))
+                .when(!text.is_empty(), |d| d.child(div().text_sm().child(TextView::markdown(("user-md", row.node), text.clone()).selectable(true))))
+                .when(!node.images.is_empty(), |d| d.child(attachments::thumbs(row.node, &node.images, cx)))
                 .into_any_element(),
             (NodeKind::Assistant { text }, _) => div()
                 .text_sm()
@@ -1178,6 +1209,21 @@ impl SessionView {
                             .child(clip_summary(&relative_to_workspace(&tool_summary_line(name, input), &workspace))),
                     )
                     .when(has_children, |d| d.child(div().flex_none().text_color(muted).child(format!("{} steps", node.children.len()))))
+                    .when_some(html_preview(name, input, &workspace).filter(|_| !running && !*is_error), |d, page| {
+                        d.child(
+                            Button::new(("preview", row.node))
+                                .xsmall()
+                                .ghost()
+                                .icon(X::SquareArrowOutUpRight)
+                                .label("Open preview")
+                                .tooltip("Open the page in your default browser (a plain file, without Driver)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    // Not the row's click (fold or unfold the call).
+                                    cx.stop_propagation();
+                                    this.open_preview(&page, cx);
+                                })),
+                        )
+                    })
                     .child(if running {
                         Spinner::new().xsmall().color(theme.blue).into_any_element()
                     } else if *is_error {
@@ -1199,7 +1245,11 @@ impl SessionView {
                             None => d,
                         })
                 });
-                v_flex().child(header).children(details).into_any_element()
+                v_flex()
+                    .child(header)
+                    .children(details)
+                    .when(!has_children && !node.images.is_empty(), |d| d.child(div().pl(px(24.)).pt_1p5().child(attachments::thumbs(row.node, &node.images, cx))))
+                    .into_any_element()
             }
             (NodeKind::Tool { .. }, Part::Group { .. }) => div().into_any_element(),
             (NodeKind::Tool { result, is_error, name, input, .. }, Part::ToolResult) => v_flex()
@@ -1213,6 +1263,7 @@ impl SessionView {
                         .child(format!("{name} result")),
                 )
                 .child(tool_md(("tool-out", row.node), toolmd::result_markdown(name, input, result.as_deref().unwrap_or("")), *is_error, cx))
+                .when(!node.images.is_empty(), |d| d.child(attachments::thumbs(row.node, &node.images, cx)))
                 .into_any_element(),
             (NodeKind::TurnEnd { usage }, _) => h_flex()
                 .gap_2()
@@ -1792,6 +1843,17 @@ impl SessionView {
             (None, false) => (status_icon, status),
         };
         let picks = self.picker_matches(cx);
+        let weak = cx.weak_entity();
+        let tray = self.attachments.render(
+            move |i, _, cx| {
+                weak.update(cx, |this, cx| {
+                    this.attachments.remove(i);
+                    cx.notify();
+                })
+                .ok();
+            },
+            cx,
+        );
         let asks_btw = btw_question(self.prompt.read(cx).value().trim()).is_some();
         let blocked = !asks_btw && (matches!(s.state, SessionState::WaitingPermission | SessionState::WaitingAnswer | SessionState::Finished) || s.stopping);
         v_flex()
@@ -1803,6 +1865,12 @@ impl SessionView {
             .border_color(theme.border)
             .bg(theme.background)
             .when_some(btw, |d, b| d.child(b))
+            // Image files dropped anywhere on the composer are attached.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let (images, refused) = attachments::from_paths(paths.paths());
+                this.attach(images, refused, cx);
+            }))
+            .when_some(tray, |d, t| d.child(t))
             .when(!picks.is_empty(), |d| {
                 let weak = cx.weak_entity();
                 d.child(skill_picker::render_list(
@@ -1822,7 +1890,19 @@ impl SessionView {
                         .on_action(cx.listener(|this, _: &PickerDown, _, cx| this.picker_step(1, cx)))
                         .on_action(cx.listener(|this, _: &PickerAccept, window, cx| this.picker_accept(window, cx)))
                         .on_action(cx.listener(|this, _: &PickerClose, _, cx| this.picker_close(cx)))
-                        .child(Textarea::new(&self.prompt).appearance(false)),
+                        .child(Textarea::new(&self.prompt).appearance(false).on_paste({
+                            // An image (or an image file) on the clipboard is attached; text is
+                            // pasted as always.
+                            let weak = cx.weak_entity();
+                            move |item, _, cx| {
+                                let (images, refused) = attachments::from_clipboard(item);
+                                if images.is_empty() && refused.is_empty() {
+                                    return false;
+                                }
+                                weak.update(cx, |this, cx| this.attach(images, refused, cx)).ok();
+                                true
+                            }
+                        })),
                 ),
             )
             .child(
@@ -2035,9 +2115,34 @@ fn btw_question(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+/// The page of a `Write` / `Edit` of an `.html` file, absolute (relative paths are in the
+/// workspace); `None` for any other call.
+fn html_preview(name: &str, input: &str, workspace: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !matches!(name, "Write" | "Edit" | "MultiEdit") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    let path = std::path::Path::new(v.get("file_path")?.as_str()?);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext != "html" && ext != "htm" {
+        return None;
+    }
+    Some(if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{btw_question, clip};
+    use super::{btw_question, clip, html_preview};
+
+    #[test]
+    fn html_preview_for_written_pages_only() {
+        let ws = std::path::Path::new("/w");
+        assert_eq!(html_preview("Write", r#"{"file_path": "out/Report.HTML"}"#, ws), Some(ws.join("out/Report.HTML")));
+        assert_eq!(html_preview("Edit", r#"{"file_path": "/abs/x.htm"}"#, ws).unwrap(), std::path::Path::new("/abs/x.htm"));
+        assert_eq!(html_preview("Read", r#"{"file_path": "x.html"}"#, ws), None);
+        assert_eq!(html_preview("Write", r#"{"file_path": "x.md"}"#, ws), None);
+        assert_eq!(html_preview("Write", "not json", ws), None);
+    }
 
     #[test]
     fn btw_takes_the_rest_of_the_message() {

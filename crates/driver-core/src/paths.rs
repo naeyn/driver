@@ -26,6 +26,8 @@
 //!     mcp-cache/<name>.json       last tool list of each external MCP server
 //!     mcp-logs/<name>.log         stderr of each stdio MCP server
 //!   connections.toml              global external MCP servers (user-only)
+//!   blobs/<sha256>.<ext>          images sent with messages or found in tool results,
+//!                                 one file per content (events carry the hash)
 //!   library/plugins/<name>/       the personal plugin library (user-only)
 //!   wt/<project-id>/<short-id>/   implementer worktrees; `<short-id>` is the session id's
 //!                                 first 12 alphanumerics (short paths stay clear of
@@ -101,6 +103,10 @@ impl AppPaths {
     }
     pub fn removed_plugins(&self, id: &ProjectId) -> PathBuf {
         self.project_dir(id).join("removed-plugins")
+    }
+    /// Image blobs (`<root>/blobs`).
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
     }
     /// The personal plugin library.
     pub fn library_dir(&self) -> PathBuf {

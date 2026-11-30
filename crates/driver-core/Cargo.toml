@@ -40,6 +40,8 @@ globset.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 ureq.workspace = true
+sha2.workspace = true
+base64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

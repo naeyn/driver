@@ -34,3 +34,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 libc = "0.2"
 # External MCP servers over streamable HTTP (blocking, run on spawn_blocking).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Image blobs: content hash (the file name) and base64 (images on the wire).
+sha2 = "0.10"
+base64 = "0.22"

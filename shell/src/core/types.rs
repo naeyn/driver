@@ -525,6 +525,24 @@ pub enum TranscriptEvent {
     /// background. `label` is one clipped line. The models decide what is worth showing.
     TaskStarted { task_id: String, label: String, background: bool, subagent: bool },
     TaskFinished { task_id: String, status: String },
+    /// Images of the user message `target` (its `id`) or of the tool call `target` (its
+    /// `call_id`); follows that event.
+    Images { target: String, images: Vec<ImageFile> },
+}
+
+/// An image the core stored (`blobs/<sha256>.<ext>` in its data folder).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    pub media_type: String,
+}
+
+/// An image attached to a message before it is sent (pasted or dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Assembled by the core from recorded data on Take over (no model call).

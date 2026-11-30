@@ -19,6 +19,7 @@ use driver_proto::{
     Behavior, CardId, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
     MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
     SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind, GoalReport, SessionGoal,
+    ImageRef,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -107,9 +108,18 @@ pub const USER_EDITS_MESSAGE: &str = "Manual edits during take over";
 struct PendingPrompt {
     text: String,
     origin: MessageOrigin,
+    /// Images of a first prompt (stored blobs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<ImageRef>,
 }
 
-fn set_pending_prompt(s: &SessionEntry, text: &str, origin: MessageOrigin, replace: bool) {
+fn set_pending_prompt(
+    s: &SessionEntry,
+    text: &str,
+    images: &[ImageRef],
+    origin: MessageOrigin,
+    replace: bool,
+) {
     let key = kv_pending_prompt(&s.id);
     if !replace && matches!(s.project.store.kv_get(&key), Ok(Some(_))) {
         return;
@@ -117,6 +127,7 @@ fn set_pending_prompt(s: &SessionEntry, text: &str, origin: MessageOrigin, repla
     let p = PendingPrompt {
         text: text.to_string(),
         origin,
+        images: images.to_vec(),
     };
     if let Ok(j) = serde_json::to_string(&p) {
         if let Err(e) = s.project.store.kv_set(&key, &j) {
@@ -136,7 +147,7 @@ fn pending_prompt(s: &SessionEntry) -> Option<PendingPrompt> {
 
 /// The last turn was cut off with no process left: `session.resume` continues it.
 fn mark_cut_off(s: &SessionEntry) {
-    set_pending_prompt(s, CONTINUE_PROMPT, MessageOrigin::Core, false);
+    set_pending_prompt(s, CONTINUE_PROMPT, &[], MessageOrigin::Core, false);
 }
 
 /// A question the agent asked died with its process (core stop or restart): the
@@ -162,6 +173,7 @@ pub(crate) fn note_unanswered_question(p: &ProjectCtx, sid: &SessionId, question
     let pp = PendingPrompt {
         text,
         origin: MessageOrigin::Core,
+        images: Vec::new(),
     };
     if let Ok(j) = serde_json::to_string(&pp) {
         if let Err(e) = p.store.kv_set(&key, &j) {
@@ -412,6 +424,8 @@ pub struct StartOpts {
     /// Project kv entries written right after the session exists, before its first
     /// message: each key gets `.<session id>` appended.
     pub kv: Vec<(String, String)>,
+    /// Images sent with the first message (stored blobs).
+    pub images: Vec<ImageRef>,
 }
 
 /// `session.start`. `extra` holds the optional fields of the params object that are
@@ -453,7 +467,11 @@ pub async fn start_with(
         None => None,
     };
     let prompt = params.prompt.clone().filter(|t| !t.trim().is_empty());
-    if card.is_none() && prompt.is_none() && params.review_changeset.is_none() {
+    if card.is_none()
+        && prompt.is_none()
+        && params.review_changeset.is_none()
+        && opts.images.is_empty()
+    {
         return Err(CoreError::invalid_params(
             "a session without a card needs a prompt",
         ));
@@ -636,6 +654,8 @@ pub async fn start_with(
         (None, Some(c), _, _) => c.title.clone(),
         (None, None, Some(cs), _) => format!("Review: {}", cs.title),
         (None, None, None, Some(t)) => util::one_line(t, 80),
+        // A first message of images only.
+        _ if !opts.images.is_empty() => "Image".into(),
         _ => "Session".into(),
     };
     // The classifier option: Pair and Implementer work sessions only. Advisor,
@@ -797,7 +817,7 @@ pub async fn start_with(
         (None, None) => MessageOrigin::User,
     };
     // Kept until it reaches the backend, so a resume after a failed start sends it.
-    set_pending_prompt(&s, &first, origin, true);
+    set_pending_prompt(&s, &first, &opts.images, origin, true);
 
     {
         let _g = s.proc_lock.lock().await;
@@ -812,7 +832,7 @@ pub async fn start_with(
             return Err(e);
         }
     }
-    send(app, &s, &first, origin).await
+    send_with(app, &s, &first, &opts.images, origin).await
 }
 
 /// `task_id` of the worktree setup's task events.
@@ -1045,6 +1065,12 @@ fn pump(
                 AdapterEvent::CommandOutput { command, text } => {
                     if command == "goal" && s.is_current(gen) {
                         on_goal_report(&app, &s, &text);
+                    }
+                }
+                AdapterEvent::Image { media_type, bytes } => {
+                    // Before the `ToolResult` that refers to it is recorded.
+                    if let Err(e) = app.blobs().put(&media_type, &bytes) {
+                        tracing::warn!(session = %s.id, "cannot store a tool result image: {e}");
                     }
                 }
                 AdapterEvent::Record(mut data) => {
@@ -1480,6 +1506,17 @@ pub async fn send(
     text: &str,
     origin: MessageOrigin,
 ) -> CoreResult<Session> {
+    send_with(app, s, text, &[], origin).await
+}
+
+/// [`send`] with images, already stored as blobs ([`crate::blobs::Blobs::ingest`]).
+pub async fn send_with(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    text: &str,
+    images: &[ImageRef],
+    origin: MessageOrigin,
+) -> CoreResult<Session> {
     if app.is_shutting_down() {
         return Err(CoreError::new(
             ErrorCode::ShuttingDown,
@@ -1504,9 +1541,14 @@ pub async fn send(
             "the session paused at its token limit; continue it with audit.continue or stop it",
         ));
     }
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && images.is_empty() {
         return Err(CoreError::invalid_params("empty message"));
     }
+    let blobs = app.blobs();
+    let data = images
+        .iter()
+        .map(|r| blobs.load(r))
+        .collect::<CoreResult<Vec<_>>>()?;
     restart_for_options(app, s).await;
     let h = match ensure_live(app, s).await {
         Ok(h) => h,
@@ -1523,6 +1565,7 @@ pub async fn send(
         EventData::UserMessage {
             text: text.to_string(),
             origin,
+            images: images.to_vec(),
         },
     );
     // A new message supersedes a usage-limit stop (and its armed timer).
@@ -1530,7 +1573,7 @@ pub async fn send(
     // A message sent while the agent waits for an answer or a permission is queued by
     // the backend; the session still waits, so the state stays.
     s.set_state_if(app, |st| !st.is_waiting(), SessionState::Running, None);
-    if let Err(e) = h.send(text).await {
+    if let Err(e) = h.send(text, &data).await {
         s.set_state(app, SessionState::Idle, Some(format!("send failed: {e}")));
         return Err(e);
     }
@@ -1945,7 +1988,7 @@ pub async fn resume(
     // backend, else a short continue note after a cut-off turn.
     if let Some(p) = pending_prompt(s) {
         tracing::info!(session = %s.id, origin = ?p.origin, "resuming with the pending prompt");
-        let r = send(app, s, &p.text, p.origin).await?;
+        let r = send_with(app, s, &p.text, &p.images, p.origin).await?;
         resumed(app, s);
         return Ok(r);
     }
@@ -1975,8 +2018,19 @@ pub async fn resume_with(
     text: &str,
     origin: MessageOrigin,
 ) -> CoreResult<Session> {
+    resume_with_images(app, s, text, &[], origin).await
+}
+
+/// [`resume_with`] with images (stored blobs).
+pub async fn resume_with_images(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    text: &str,
+    images: &[ImageRef],
+    origin: MessageOrigin,
+) -> CoreResult<Session> {
     check_resumable(app, s).await?;
-    let r = send(app, s, text, origin).await?;
+    let r = send_with(app, s, text, images, origin).await?;
     resumed(app, s);
     Ok(r)
 }

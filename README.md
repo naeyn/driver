@@ -176,6 +176,8 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
     To see how close you are to a limit, open Usage in the sidebar: "Plan limits" shows a bar per window (the current session, the week, a model's week) with the share used and when it resets. Driver asks the installed Claude Code for these numbers (it makes no model call) and keeps the answer for five minutes; the small refresh button next to the heading asks again. With an API key or another provider there are no plan limits, and the section says so.
 
     Driver keeps a checkpoint of an Implementer's worktree after every turn. "Edit from here" on one of your messages (while the agent is idle) puts the files back to how they were before that message, rewinds the agent's conversation to the same point, and puts the message into the composer to change and send again. On the first message only the files go back. Pair and Advisor sessions work in your checkout and have no checkpoints.
+
+    To show the agent an image, paste it into the message field (Ctrl+V; a screenshot or a copied image file) or drop image files on the composer. It appears as a thumbnail above the field, with a button to remove it, and goes with the next message (a message may be only images). PNG, JPEG, GIF and WebP are taken, up to 8 per message and 5 MB each; a pasted bitmap is sent as PNG. Images in the transcript, yours and those a tool returned (for example a Read of a PNG), show as thumbnails; a click opens one full size in your image viewer. When the agent writes or edits an `.html` file, "Open preview" on that tool call opens the page in your default browser, as a plain file without any access to Driver.
 13. Two sessions on the same file can both queue. After one merges, the other shows "needs update" with the conflicting files. "Resolve in session" (Ctrl+Shift+R; in the review, the review queue row, the inbox notice and the dialog of a refused merge) sends it back to its session with a prepared message: the target branch, the conflicting files, and the steps (merge the target branch, resolve keeping both sides' intent, run the checks, end the turn). It restarts the session's process if needed and opens the session; the changeset shows "Resolving…" until the new revision lands in review. Inside its own worktree, the Implementer may run the git commands this needs without asking: status, diff, log, add, commit, merge, rebase and checkout. Push, pull, fetch and remote commands still ask. The command palette's "Working agreement" shows the rules in effect.
 
 ### Quick chat
@@ -187,6 +189,7 @@ card, worktree, branch, changeset or review.
 
 - Type and press Enter; Shift+Enter starts a new line. The reply streams in. Tool calls
   show as one line each (the command and its exit status); click one to see its output.
+  Images can be pasted or dropped as in a session.
 - It asks before it runs or edits anything, like a Pair session (your rules and the
   classifier setting apply). The prompt shows in the drawer (Alt+A allow, Alt+S allow for
   this chat, Alt+D deny) and in the Inbox as "Quick chat: …". Questions and plans from the

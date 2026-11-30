@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{TranscriptEvent, Usage};
+use crate::core::{ImageFile, TranscriptEvent, Usage};
 
 use super::diff::splice_between;
 
@@ -25,6 +25,8 @@ pub struct Node {
     pub kind: NodeKind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// Images of a user message or of a tool call's result.
+    pub images: Vec<ImageFile>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,6 +92,8 @@ pub struct Transcript {
     roots: Vec<usize>,
     blocks: HashMap<String, usize>,
     calls: HashMap<String, usize>,
+    /// User messages by id (their images follow them).
+    users: HashMap<String, usize>,
     /// User overrides of the default open/closed state.
     open: HashMap<usize, bool>,
     rows: Vec<Row>,
@@ -415,7 +419,16 @@ impl Transcript {
     /// Folds one event into the tree; returns the node it created or changed.
     fn fold(&mut self, event: TranscriptEvent) -> Option<usize> {
         match event {
-            TranscriptEvent::UserMessage { text, .. } => Some(self.push(NodeKind::User { text }, None)),
+            TranscriptEvent::UserMessage { id, text } => {
+                let ix = self.push(NodeKind::User { text }, None);
+                self.users.insert(id, ix);
+                Some(ix)
+            }
+            TranscriptEvent::Images { target, images } => {
+                let ix = *self.users.get(&target).or_else(|| self.calls.get(&target))?;
+                self.nodes[ix].images = images;
+                Some(ix)
+            }
             TranscriptEvent::AssistantText { id, parent, delta } => Some(self.append_block(id, parent, delta, false)),
             TranscriptEvent::Thinking { id, parent, delta } => Some(self.append_block(id, parent, delta, true)),
             TranscriptEvent::ToolCallStarted { call_id, parent, name, input } => {
@@ -470,7 +483,7 @@ impl Transcript {
 
     fn push(&mut self, kind: NodeKind, parent: Option<usize>) -> usize {
         let ix = self.nodes.len();
-        self.nodes.push(Node { kind, parent, children: Vec::new() });
+        self.nodes.push(Node { kind, parent, children: Vec::new(), images: Vec::new() });
         match parent {
             Some(p) => self.nodes[p].children.push(ix),
             None => self.roots.push(ix),
@@ -717,6 +730,23 @@ mod tests {
         assert!(t.is_open(0));
         assert_eq!(up.splice, Some((1..1, 1)));
         assert_eq!(t.rows()[1], Row { node: 1, depth: 1, part: Part::Main });
+    }
+
+    #[test]
+    fn images_attach_to_their_message_or_call() {
+        let img = |p: &str| ImageFile { path: p.into(), media_type: "image/png".into() };
+        let mut t = Transcript::new([
+            TranscriptEvent::UserMessage { id: "u1".into(), text: "look".into() },
+            TranscriptEvent::Images { target: "u1".into(), images: vec![img("a.png")] },
+            call("c", "Read", "{}"),
+        ]);
+        assert_eq!(t.node(0).images, vec![img("a.png")]);
+        let up = t.apply([done("c", false), TranscriptEvent::Images { target: "c".into(), images: vec![img("b.png")] }]);
+        assert_eq!(t.node(1).images, vec![img("b.png")]);
+        assert_eq!(up.remeasure, vec![1]);
+        // Unknown targets are ignored.
+        let up = t.apply([TranscriptEvent::Images { target: "nope".into(), images: vec![img("c.png")] }]);
+        assert_eq!(up, RowUpdate::default());
     }
 
     #[test]

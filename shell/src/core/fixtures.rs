@@ -347,6 +347,33 @@ fn done(call: &str, result: &str) -> TranscriptEvent {
     TranscriptEvent::ToolCallFinished { call_id: call.into(), result: result.into(), is_error: false }
 }
 
+/// Where the mock keeps image files (made up on first use, like the core's blobs).
+pub fn mock_blob_dir() -> PathBuf {
+    std::env::temp_dir().join("driver-shell-mock").join("blobs")
+}
+
+/// A PNG made up for the fixtures: a soft gradient with a few bars, like a small chart or a
+/// screenshot, so thumbnails show something.
+fn mock_png(name: &str, w: u32, h: u32, hue: [u8; 3]) -> ImageFile {
+    let path = mock_blob_dir().join(name);
+    if !path.is_file() {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            let bar = (x * 6 / w) as u32;
+            let top = h - h * (2 + (bar * 37 % 7)) / 10;
+            let shade = |c: u8, k: u32| (c as u32 * k / 255) as u8;
+            if y > top && x % (w / 6) > 6 {
+                image::Rgb([shade(hue[0], 255), shade(hue[1], 255), shade(hue[2], 255)])
+            } else {
+                let g = 235 - (y * 30 / h) as u8;
+                image::Rgb([g, g, g.saturating_add(8)])
+            }
+        });
+        std::fs::create_dir_all(mock_blob_dir()).ok();
+        img.save_with_format(&path, image::ImageFormat::Png).ok();
+    }
+    ImageFile { path, media_type: "image/png".into() }
+}
+
 pub fn transcript(session: &str) -> Vec<TranscriptEvent> {
     use TranscriptEvent as E;
     match session {
@@ -373,8 +400,14 @@ pub fn transcript(session: &str) -> Vec<TranscriptEvent> {
             tool("t5", None, "Edit", "{\n  \"file_path\": \"crates/driver-git/src/lib.rs\",\n  \"old_string\": \"pub mod review;\",\n  \"new_string\": \"pub mod retention;\\npub mod review;\"\n}"),
             done("t5", "Applied 1 edit"),
             E::TurnEnded { usage: usage(48_211, 3_904, 0.31, 74_000) },
-            E::UserMessage { id: "u2".into(), text: "Also log every pruned ref to the event log.".into() },
+            E::UserMessage { id: "u2".into(), text: "Also log every pruned ref to the event log. This is how the review list looks with a pinned ref:".into() },
+            E::Images { target: "u2".into(), images: vec![mock_png("review-list.png", 320, 200, [70, 120, 220])] },
             text("a4", None, "Good point. The event log lives in the core, not in driver-git, so `prune_discarded` will **return** the pruned refs and the core logs them. That keeps driver-git free of the event-log dependency."),
+            tool("t8", None, "Read", "{\n  \"file_path\": \"docs/retention-flow.png\"\n}"),
+            done("t8", "[image]"),
+            E::Images { target: "t8".into(), images: vec![mock_png("retention-flow.png", 240, 160, [60, 170, 110])] },
+            tool("t9", None, "Write", "{\n  \"file_path\": \"docs/retention-report.html\",\n  \"content\": \"<!doctype html> ... (40 lines)\"\n}"),
+            done("t9", "File written: docs/retention-report.html (40 lines)"),
             tool("t6", None, "Edit", "{\n  \"file_path\": \"crates/driver-git/src/retention.rs\",\n  \"old_string\": \"-> Result<usize>\",\n  \"new_string\": \"-> Result<Vec<PrunedRef>>\"\n}"),
             done("t6", "Applied 1 edit"),
             tool("t7", None, "Bash", "{\n  \"command\": \"cargo test -p driver-git retention\"\n}"),

@@ -87,6 +87,13 @@ pub trait CoreClient: Send + Sync + 'static {
     /// One page of history after `after_seq` (from the start when `None`).
     fn transcript(&self, session: SessionId, after_seq: Option<i64>) -> CoreResult<TranscriptPage>;
     fn send_message(&self, session: SessionId, text: String) -> CoreResult<()>;
+    /// [`CoreClient::send_message`] with images (the text may then be empty).
+    fn send_message_with(&self, session: SessionId, text: String, images: Vec<Attachment>) -> CoreResult<()> {
+        if images.is_empty() {
+            return self.send_message(session, text);
+        }
+        unsupported("images")
+    }
     /// Stops the current turn; the session stays resumable.
     fn interrupt(&self, session: SessionId) -> CoreResult<()>;
     /// Ends the session for good (backend process stopped). `card_to`: where its card goes
@@ -227,6 +234,20 @@ pub trait CoreClient: Send + Sync + 'static {
     /// `advisor`: `Some("")` turns the advisor off, `None` leaves it as it is.
     fn quick_send(&self, _text: String, _model: Option<String>, _effort: Option<Effort>, _advisor: Option<String>) -> CoreResult<SessionId> {
         unsupported("quick.send")
+    }
+    /// [`CoreClient::quick_send`] with images (the text may then be empty).
+    fn quick_send_with(
+        &self,
+        text: String,
+        images: Vec<Attachment>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        advisor: Option<String>,
+    ) -> CoreResult<SessionId> {
+        if images.is_empty() {
+            return self.quick_send(text, model, effort, advisor);
+        }
+        unsupported("images")
     }
     /// `quick.new`: archives the active chat; the next message starts a new one.
     fn quick_new(&self) -> CoreResult<()> {
@@ -391,6 +412,18 @@ pub trait CoreClient: Send + Sync + 'static {
 }
 
 /// A `CoreResult` error for a feature the connected core does not offer yet.
+/// The core's blob folder (`<data dir>/blobs`): set on connect (the mock sets its own).
+static BLOB_DIR: parking_lot::RwLock<Option<PathBuf>> = parking_lot::RwLock::new(None);
+
+pub fn set_blob_dir(dir: PathBuf) {
+    *BLOB_DIR.write() = Some(dir);
+}
+
+/// Where the core keeps image blobs; `None` before the first connection.
+pub fn blob_dir() -> Option<PathBuf> {
+    BLOB_DIR.read().clone()
+}
+
 pub fn unsupported<T: Send + 'static>(method: &'static str) -> CoreResult<T> {
     Box::pin(async move {
         Err(anyhow::Error::new(CoreError {

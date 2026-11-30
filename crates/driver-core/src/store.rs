@@ -335,6 +335,7 @@ mod tests {
                     EventData::UserMessage {
                         text: format!("m{i}"),
                         origin: MessageOrigin::User,
+                        images: Vec::new(),
                     },
                 )
                 .unwrap();

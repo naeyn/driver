@@ -203,6 +203,7 @@ impl<'a> LogView<'a> {
             EventData::UserMessage {
                 text,
                 origin: MessageOrigin::User,
+                ..
             } => Some((e, text.as_str())),
             _ => None,
         })

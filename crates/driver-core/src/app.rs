@@ -529,6 +529,11 @@ impl App {
 
     // ------------------------------------------------------------------ events
 
+    /// The image blob store (`<root>/blobs`).
+    pub fn blobs(&self) -> crate::blobs::Blobs {
+        crate::blobs::Blobs::new(self.paths.blobs_dir())
+    }
+
     /// Append to the project's event log and notify subscribers.
     pub fn record(
         &self,

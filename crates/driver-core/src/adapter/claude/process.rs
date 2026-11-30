@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::stream::{Item, StreamParser};
 use crate::adapter::{AdapterEvent, BackendSession, StartedSession};
+use crate::blobs::ImageData;
 use crate::error::{CoreError, CoreResult};
 use crate::procs::{self, ProcessGroup};
 use crate::util;
@@ -103,6 +104,9 @@ pub async fn spawn(
                             }
                             Item::CommandOutput { command, text } => {
                                 let _ = tx.send(AdapterEvent::CommandOutput { command, text });
+                            }
+                            Item::Image { media_type, bytes } => {
+                                let _ = tx.send(AdapterEvent::Image { media_type, bytes });
                             }
                             Item::ControlRequest {
                                 request_id,
@@ -245,9 +249,23 @@ impl ClaudeProcess {
     }
 }
 
-/// Stream-json user message.
-pub fn user_message(text: &str) -> Value {
-    json!({ "type": "user", "message": { "role": "user", "content": text } })
+/// Stream-json user message. With images the content is a list of blocks: the text
+/// (left out when empty), then one `image` block per image.
+pub fn user_message(text: &str, images: &[ImageData]) -> Value {
+    if images.is_empty() {
+        return json!({ "type": "user", "message": { "role": "user", "content": text } });
+    }
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if !text.trim().is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+    for im in images {
+        content.push(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": im.media_type, "data": im.data },
+        }));
+    }
+    json!({ "type": "user", "message": { "role": "user", "content": content } })
 }
 
 /// Stream-json interrupt control request.
@@ -257,8 +275,8 @@ pub fn interrupt_request(id: u64) -> Value {
 
 #[async_trait]
 impl BackendSession for ClaudeProcess {
-    async fn send(&self, text: &str) -> CoreResult<()> {
-        self.write(user_message(text))
+    async fn send(&self, text: &str, images: &[ImageData]) -> CoreResult<()> {
+        self.write(user_message(text, images))
     }
 
     async fn interrupt(&self) -> CoreResult<()> {
@@ -285,5 +303,32 @@ impl BackendSession for ClaudeProcess {
     fn kill(&self) {
         self.stdin.lock().unwrap().take();
         self.group.lock().unwrap().kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_message_with_images_is_a_block_list() {
+        let plain = user_message("hi", &[]);
+        assert_eq!(plain["message"]["content"], "hi");
+        let img = ImageData {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        };
+        let v = user_message("look", std::slice::from_ref(&img));
+        let c = v["message"]["content"].as_array().unwrap();
+        assert_eq!(c[0], json!({"type": "text", "text": "look"}));
+        assert_eq!(
+            c[1],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}})
+        );
+        // Image only: no empty text block.
+        let v = user_message("", &[img]);
+        let c = v["message"]["content"].as_array().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0]["type"], "image");
     }
 }

@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use driver_proto::{EventData, McpServerStatus, TurnOutcome, Usage};
+use driver_proto::{EventData, ImageRef, McpServerStatus, TurnOutcome, Usage};
 use serde_json::Value;
 
 use crate::util;
@@ -51,6 +51,9 @@ pub enum Item {
     /// Output of a local slash command (`local_command_run` on a synthetic assistant
     /// message), e.g. `goal` with `Goal set: ...`.
     CommandOutput { command: String, text: String },
+    /// An image of a tool result, to store as a blob before the `ToolResult` record that
+    /// refers to it (which always follows).
+    Image { media_type: String, bytes: Vec<u8> },
 }
 
 /// Stateful line parser for one CLI process.
@@ -107,6 +110,33 @@ fn result_text(c: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     }
+}
+
+/// The image blocks of a `tool_result` content
+/// (`{"type":"image","source":{"type":"base64","media_type":..,"data":..}}`): one
+/// [`Item::Image`] each, and their references. Images the core does not keep (unknown
+/// type, too large) stay only as the `[image]` line of the text.
+fn result_images(c: Option<&Value>, items: &mut Vec<Item>) -> Vec<ImageRef> {
+    let Some(Value::Array(blocks)) = c else { return Vec::new() };
+    let mut refs = Vec::new();
+    for b in blocks {
+        if b.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(src) = b.get("source") else { continue };
+        if src.get("type").and_then(Value::as_str) != Some("base64") {
+            continue;
+        }
+        let (Some(media), Some(data)) = (s(src, "media_type"), s(src, "data")) else { continue };
+        let Some((media_type, bytes)) = crate::blobs::decode_block(&media, &data) else { continue };
+        refs.push(ImageRef {
+            sha256: crate::blobs::sha256_hex(&bytes),
+            media_type: media_type.clone(),
+            size: bytes.len() as u64,
+        });
+        items.push(Item::Image { media_type, bytes });
+    }
+    refs
 }
 
 const INTERRUPT_MARKER: &str = "[Request interrupted by user";
@@ -170,7 +200,9 @@ impl StreamParser {
             }
             "user" => {
                 self.empty_turn = false;
-                self.user(&v).into_iter().map(rec).collect()
+                let mut images = Vec::new();
+                let recs = self.user(&v, &mut images);
+                images.into_iter().chain(recs.into_iter().map(rec)).collect()
             }
             "result" => self.result(&v).into_iter().map(rec).collect(),
             "rate_limit_event" => self.rate_limit(&v).into_iter().map(rec).collect(),
@@ -404,7 +436,9 @@ impl StreamParser {
         out
     }
 
-    fn user(&mut self, v: &Value) -> Vec<EventData> {
+    /// `images`: the [`Item::Image`]s of the tool results (kept ones: known type, not too
+    /// large), referred to by the records' `images`.
+    fn user(&mut self, v: &Value, images: &mut Vec<Item>) -> Vec<EventData> {
         let parent = s(v, "parent_tool_use_id");
         let meta = v
             .get("tool_result_meta")
@@ -441,6 +475,7 @@ impl StreamParser {
                                 .and_then(Value::as_str)
                                 == Some("automode-blocked");
                             let content = result_text(it.get("content"));
+                            let refs = result_images(it.get("content"), images);
                             let denial = blocked.then(|| {
                                 let (tool_name, summary) = summary
                                     .unwrap_or_else(|| (String::new(), "a tool call".into()));
@@ -460,6 +495,7 @@ impl StreamParser {
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
                                 parent_tool_use_id: parent.clone(),
+                                images: refs,
                             });
                             out.extend(denial);
                         }
@@ -872,6 +908,26 @@ mod tests {
         let t = turns(&items);
         assert_eq!(t[0].0, TurnOutcome::Interrupted);
         assert_eq!(t[0].2, 1, "the pending permission becomes a denial");
+    }
+
+    #[test]
+    fn tool_result_images_become_sidecar_items() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        let mut p = StreamParser::new();
+        let line = format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"image","source":{{"type":"base64","data":"{PNG}","media_type":"image/png"}}}},{{"type":"image","source":{{"type":"base64","data":"QUJD","media_type":"image/tiff"}}}}]}}]}}}}"#
+        );
+        let items = p.parse_line(&line);
+        // The image comes first, so the core stores it before recording the result.
+        let Item::Image { media_type, bytes } = &items[0] else { panic!("{:?}", items[0]) };
+        assert_eq!((media_type.as_str(), bytes.len()), ("image/png", 70));
+        let recs = records(&items);
+        let EventData::ToolResult { content, images, .. } = recs[0] else { panic!("{recs:?}") };
+        assert_eq!(content, "[image]\n[image]");
+        // The tiff is not kept: only its placeholder line remains.
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].sha256, crate::blobs::sha256_hex(bytes));
+        assert_eq!(images[0].size, 70);
     }
 
     #[test]

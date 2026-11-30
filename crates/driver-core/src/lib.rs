@@ -28,6 +28,7 @@ pub mod app;
 pub mod audit;
 pub mod auth;
 pub mod awake;
+pub mod blobs;
 pub mod board;
 pub mod bridge;
 pub mod btw;

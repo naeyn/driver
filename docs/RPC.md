@@ -59,6 +59,9 @@ Untrusted-text framing changed the text of `panel.message` drafts (`session.draf
 `draft_offered`): invisible characters are removed and a word joiner (U+2060) goes before
 a `/` or `@` that starts a line, outside fenced code blocks.
 Plan limits added the method `usage.limits`.
+Images added `SessionSendParams.images` and `QuickSendParams.images` (`ImageInput`), the
+method `blob.path` (`BlobPathParams` / `BlobPathResult`), `ImageRef` and the `images`
+field of the events `user_message` and `tool_result`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -288,6 +291,7 @@ fail with -32602 (bad params), 1004 (unknown id), 1011 (project not open), 1050
 | `shutdown` | `{}` → `{}` | Kills backends, keeps state, exits with code 0. |
 | `subscribe` | `SubscribeParams` → `{last_seq}` | |
 | `unsubscribe` | `{}` → `{}` | |
+| `blob.path` | `{sha256}` → `{path, media_type, size}` | Where the core keeps an image of a message or tool result (`ImageRef.sha256` from a `user_message` or `tool_result` event): `<data dir>/blobs/<sha256>.<ext>`, with forward slashes. Clients read or open the file themselves. Fails with 1004 for a hash the core does not have (or that is not a SHA-256 hex string). |
 | `backend.list` | `{}` → `{backends: [BackendInfo]}` | `claude-code` (`available` if the CLI was found on `PATH`, in `~/.local/bin`, in `%APPDATA%\npm`, or at `DRIVER_CLAUDE_BIN`), plus the scripted `fake` with `--enable-fake-backend` (tests). Includes capabilities, model aliases and `efforts` (the reasoning effort levels the backend accepts, lowest first: `low`, `medium`, `high`, `xhigh`, `max` for Claude Code; empty without `capabilities.effort_selection`). Looks again for a missing backend, and asks an installed Claude Code whether it is logged in (`claude auth status`, about 0.2 s): if not, `problem` holds what the user should do. `problem` is absent when the backend is ready or the core cannot tell. |
 
 ### Projects
@@ -418,7 +422,7 @@ agreement view lists them.
 | `session.start` | `{project_id, card_id?, backend?, preset?, model?, effort?, prompt?, review_changeset?, goal?, cards?, tool_scope?, permission_classifier?}` → `Session` | `effort` (`low|medium|high|xhigh|max`) is the reasoning effort; without it the project's `settings.default_effort` applies, and with neither the backend picks (no `--effort` flag). A backend without `effort_selection` refuses an explicit `effort` with -32602. `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find (`quick` is refused with -32602: quick chats start with `quick.send`); `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. `goal` (the shell offers the card's acceptance notes) is a condition the agent keeps working toward: see "Goals" below. |
 | `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | Quick chats are left out (`quick.list`). |
 | `session.get` | `{session_id}` → `Session` | |
-| `session.send` | `{session_id, text}` → `Session` | Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
+| `session.send` | `{session_id, text, images?}` → `Session` | `images` (optional): `[{media_type, data}]`, `data` base64; see "Images" below. `text` may then be empty. Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
 | `session.interrupt` | `{session_id}` → `Session` | Ends the running turn and cancels its pending permission requests. The process stays, so the state becomes `idle` (with `session_state_changed.reason` `interrupted`) when the backend confirms; watch `session.updated`. `interrupted` is only used when no process is left (core restart, `project.close`, a cut-off turn of a stopping core). |
 | `session.stop` | `{session_id, card_to?}` → `Session` | Refused with -32602 for a quick chat (use `quick.new`). **Replies at once** with `stopping: true` and the state unchanged; the rest happens in the background, with `session.updated` notifications, and ends with an update that has `stopping: false` and the final state. Watch for that (or poll `session.get`). Meanwhile `session.send`, `session.resume` and `session.take_over` fail with 1020, and a second `session.stop` returns the current snapshot. Pending permission requests are cancelled at once. In the background the core interrupts a running turn, closes the backend's input, and kills it after 5 s. That exit is expected: its `backend_exited` event has `code` and `error` both `null`. For an implementer, the core first captures the worktree's work, including uncommitted changes. **With work**, the changeset is in the review queue (`changeset.updated`, card moves to `review`), and the session returns `idle` with `changeset_id` set. The review decides from there. **Without work**, the session becomes `finished`, and its worktree and branch are removed at once. If git refuses (for example, commits whose net diff is empty), a `leftover` inbox item appears instead. If capturing fails, the session stays `idle` with `error` set and keeps its worktree. Other presets become `finished`. `card_to` (`ready` default, `backlog` or `done`; anything else -32602) is where the session's cards go when it finishes this way and no other session works on them: `done` for work settled without anything to merge, `backlog` for a parked idea. It is ignored when the stop queues work for review. When an implementer's backend exits cleanly on its own, its work is queued the same way, and the session stays `idle`. |
 | `session.resume` | `{session_id, text?}` → `Session` | Restarts the backend through the backend's own resume. With `text`, that is the next message. Without it the work continues: the first prompt if it never reached the backend, else, after a cut-off turn (core restart, crash, `interrupted` or `failed` mid-turn), the core sends `Continue where you left off; your previous turn was cut off before it finished.` itself (`user_message` with `origin: core`). If nothing was cut off, it only makes sure a process runs and the session is `idle`. Refused with `BackendError` 1040 while Claude Code is not logged in (the same check as `session.start`). |
@@ -493,7 +497,7 @@ one continues through the backend's resume on the next message.
 | Method | Params → Result | Notes |
 |---|---|---|
 | `quick.get` | `{project_id}` → `{chat}` | The active chat; `chat: null` while it is empty. |
-| `quick.send` | `{project_id, text, model?, effort?}` → `Session` | Sends to the active chat. On the first message the chat is created and its backend started (`model`/`effort` default to the project's `default_model`/`default_effort`). Later, a given `model`/`effort` is applied like `session.set_options` before the message; absent leaves them. A chat that was cut off (`interrupted`, `failed`) continues through its resume with this text. Empty `text` fails with -32602; otherwise the errors of `session.send` apply. |
+| `quick.send` | `{project_id, text, model?, effort?, images?}` → `Session` | `images` as in `session.send`. Sends to the active chat. On the first message the chat is created and its backend started (`model`/`effort` default to the project's `default_model`/`default_effort`). Later, a given `model`/`effort` is applied like `session.set_options` before the message; absent leaves them. A chat that was cut off (`interrupted`, `failed`) continues through its resume with this text. Empty `text` without `images` fails with -32602; otherwise the errors of `session.send` apply. |
 | `quick.new` | `{project_id}` → `{}` | Archives the active chat: its process is shut down (a running turn is cut off and pending requests are cancelled), `archived: true`. The next `quick.send` starts a new chat. Nothing happens without an active chat. |
 | `quick.list` | `{project_id}` → `{active, archived}` | `archived`: the archived chats, newest first. |
 | `quick.open` | `{project_id, session_id}` → `Session` | Makes an archived chat the active one (the current active chat is archived first). Its next message resumes it. -32602 when the session is not a quick chat of the project, 1020 when it has finished. |
@@ -1117,6 +1121,25 @@ stops are moved last. The guide is stored per changeset with the `revision` and
 part of the session's usage. Line numbers are new-side numbers (old side for a deleted
 file). Each attempt gives up after 10 minutes.
 
+### Images
+
+`session.send` and `quick.send` take `images: [{media_type, data}]` (base64 `data`) with
+the message. Accepted: `image/png`, `image/jpeg`, `image/gif`, `image/webp`
+(`driver_proto::IMAGE_MEDIA_TYPES`), at most 5 MiB decoded each (`MAX_IMAGE_BYTES`) and 8
+per message (`MAX_IMAGES_PER_MESSAGE`). Anything else (another type, too large, too many,
+bad base64) is refused with -32602 and a message saying which, before anything is sent
+or recorded. A message may be images only.
+
+The core stores each image once, by content, as `<data dir>/blobs/<sha256>.<ext>`
+(`png`, `jpg`, `gif`, `webp`), shared by all projects; events never carry the bytes. The
+`user_message` event lists them as `images: [ImageRef]` with
+`ImageRef = {sha256, media_type, size}`, and the backend gets them as image content
+blocks with the text. A first message keeps its images until it reaches the backend, so a
+resume after a failed start sends them too (`session.resume` itself takes no images).
+Images a tool returns (a Read of a PNG, a screenshot tool) are stored the same way: the `tool_result` event's `content` has an `[image]` line per image and
+`images` lists the refs (types outside the four above are left out). `images` is absent
+when empty, so older events read as before. `blob.path` turns a ref into a file path.
+
 ### Inbox and events
 
 | Method | Params → Result | Notes |
@@ -1130,7 +1153,7 @@ Event `data.type` values:
 | Area | Types |
 |---|---|
 | Session lifecycle | `session_started`, `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
-| Turn content | `user_message` (`origin`), `assistant_text`, `thinking`, `tool_call`, `tool_result`, `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far; `wakeup: true` when the backend started the turn itself because a background task finished, with no user message asking for it (absent otherwise); `error` on a failed turn is a plain-language explanation followed by the backend's own text, e.g. "The API is overloaded (HTTP 529). Try again in a moment. Claude Code said: Overloaded"), `rate_limit` |
+| Turn content | `user_message` (`origin`, `images?`), `assistant_text`, `thinking`, `tool_call`, `tool_result` (`images?`; see "Images"), `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far; `wakeup: true` when the backend started the turn itself because a background task finished, with no user message asking for it (absent otherwise); `error` on a failed turn is a plain-language explanation followed by the backend's own text, e.g. "The API is overloaded (HTTP 529). Try again in a moment. Claude Code said: Overloaded"), `rate_limit` |
 | Permissions | `permission_requested`, `permission_decided`, `permission_cancelled`, `classifier_denied` (`tool_use_id`, `tool_name`, `summary`, `reason?`), `classifier_inactive` (`reason`) |
 | Questions | `question_asked` (`request_id`, `kind`, `tool_name`, `questions`, `plan?`), `question_resolved` (`request_id`, `kind`, `state`, `answers` (when answered), `message?` (skip note or why it was withdrawn)) |
 | Review and board | `changeset_updated`, `review_recorded`, `card_created`, `card_updated`, `card_moved`, `card_deleted` |

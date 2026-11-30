@@ -543,3 +543,88 @@ async fn quick_chat_writes_cards_but_never_takes_them() {
     assert!(all.contains("waits on the board for a task session"), "{all}");
     assert_eq!(core.shutdown().await, 0);
 }
+
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+/// Images: `quick.send` and `session.send` take them (an image-only message too), the
+/// event log keeps references to blobs stored once, `blob.path` finds the file, the
+/// backend gets them, a tool result's image becomes a blob too, and an unsupported or
+/// oversized image is refused without a message being recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_with_messages_and_tool_results() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    update_settings(&core, &pid, |st| st["default_backend"] = json!("fake")).await;
+
+    let png = json!({"media_type": "image/png", "data": PNG_1X1});
+    let chat = quick_send(&core, &pid, "what is this?", json!({"images": [png.clone()]})).await;
+    let sid = s(&chat["id"]).to_string();
+    let users = core.events_of(&sid, "user_message").await;
+    assert_eq!(users.len(), 1, "{users:?}");
+    let im = &users[0]["images"][0];
+    assert_eq!(im["media_type"], "image/png");
+    assert_eq!(im["size"], 70);
+    assert!(!users[0].to_string().contains(PNG_1X1), "no base64 in the event log");
+    let hash = s(&im["sha256"]).to_string();
+    let b = core.call("blob.path", json!({"sha256": hash})).await;
+    let path = s(&b["path"]).to_string();
+    assert!(path.ends_with(&format!("blobs/{hash}.png")), "{path}");
+    assert_eq!(std::fs::read(&path).unwrap().len(), 70);
+    // The fake backend sees the images as one more line.
+    let said: Vec<String> = core
+        .events_of(&sid, "assistant_text")
+        .await
+        .iter()
+        .map(|d| d["text"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(said.iter().any(|t| t.contains("[1 image(s)]")), "{said:?}");
+
+    // Image only, on the same chat through session.send.
+    core.wait_state(&sid, &["idle"]).await;
+    let before = core.turns(&sid).await;
+    core.call("session.send", json!({"session_id": sid, "text": "", "images": [png.clone()]}))
+        .await;
+    wait_until!("the turn to end", {
+        (core.turns(&sid).await > before).then_some(())
+    });
+    core.wait_state(&sid, &["idle"]).await;
+    let users = core.events_of(&sid, "user_message").await;
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[1]["images"][0]["sha256"], json!(hash));
+    assert_eq!(users[1]["text"], "");
+
+    // A tool result with an image.
+    send(&core, &sid, "@image docs/shot.png").await;
+    let results = core.events_of(&sid, "tool_result").await;
+    let r = results.iter().find(|r| r["images"].is_array()).expect("a result with images");
+    assert_eq!(r["content"], "[image]");
+    assert_eq!(r["images"][0]["sha256"], json!(hash), "same bytes, same blob");
+
+    // Refusals change nothing.
+    let n = core.events_of(&sid, "user_message").await.len();
+    let bmp = json!({"media_type": "image/bmp", "data": PNG_1X1});
+    let e = core
+        .call_err("session.send", json!({"session_id": sid, "text": "x", "images": [bmp]}))
+        .await;
+    assert_eq!(e.code, -32602);
+    assert!(e.message.contains("unsupported image type"), "{}", e.message);
+    let big = json!({"media_type": "image/png", "data": "A".repeat(7 * 1024 * 1024)});
+    let e = core
+        .call_err("quick.send", json!({"project_id": pid, "text": "x", "images": [big]}))
+        .await;
+    assert_eq!(e.code, -32602);
+    assert!(e.message.contains("too large"), "{}", e.message);
+    assert_eq!(core.events_of(&sid, "user_message").await.len(), n);
+    let e = core.call_err("blob.path", json!({"sha256": "../../core.token"})).await;
+    assert_eq!(e.code, 1004);
+
+    // A new chat may start with images only.
+    core.call("quick.new", json!({"project_id": pid})).await;
+    let chat = quick_send(&core, &pid, "", json!({"images": [png]})).await;
+    let q = s(&chat["id"]).to_string();
+    assert_ne!(q, sid);
+    assert_eq!(chat["title"], "Image");
+    let users = core.events_of(&q, "user_message").await;
+    assert_eq!(users[0]["images"][0]["sha256"], json!(hash), "{users:?}");
+}

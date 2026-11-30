@@ -650,6 +650,7 @@ async fn run_connection(
         }
     };
     let core_dir = PathBuf::from(&init.data_dir);
+    super::set_blob_dir(core_dir.join("blobs"));
     let hint_changed = {
         let mut hint = inner.token_dir_hint.lock();
         let changed = hint.as_deref() != Some(core_dir.as_path());
@@ -770,6 +771,15 @@ const TOKEN_FILE: &str = "core.token";
 /// The caller token the core writes to `<data dir>/core.token`. Looks in the data dir the
 /// core reported last, then `--data-dir` / `DRIVER_DATA_DIR`, the local app-data dir and the
 /// roaming one.
+/// Attached images as the core takes them (base64 on the wire; the core stores them once).
+fn image_inputs(images: &[Attachment]) -> Vec<m::ImageInput> {
+    use base64::Engine as _;
+    images
+        .iter()
+        .map(|a| m::ImageInput { media_type: a.media_type.clone(), data: base64::engine::general_purpose::STANDARD.encode(&a.bytes) })
+        .collect()
+}
+
 fn read_token(hint: &Option<PathBuf>, data_dir: Option<&Path>) -> Option<(String, PathBuf)> {
     let mut dirs_: Vec<PathBuf> = Vec::new();
     dirs_.extend(hint.clone());
@@ -1218,9 +1228,14 @@ impl CoreClient for RealCore {
     }
 
     fn send_message(&self, session: SessionId, text: String) -> CoreResult<()> {
+        self.send_message_with(session, text, Vec::new())
+    }
+
+    fn send_message_with(&self, session: SessionId, text: String, images: Vec<Attachment>) -> CoreResult<()> {
         let inner = self.inner.clone();
         async move {
-            let s = inner.call::<m::SessionSend>(m::SessionSendParams { session_id: session.into(), text }).await?;
+            let images = image_inputs(&images);
+            let s = inner.call::<m::SessionSend>(m::SessionSendParams { session_id: session.into(), text, images }).await?;
             inner.upsert_session(s);
             Ok(())
         }
@@ -1296,11 +1311,23 @@ impl CoreClient for RealCore {
     }
 
     fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>, advisor_model: Option<String>) -> CoreResult<SessionId> {
+        self.quick_send_with(text, Vec::new(), model, effort, advisor_model)
+    }
+
+    fn quick_send_with(
+        &self,
+        text: String,
+        images: Vec<Attachment>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        advisor_model: Option<String>,
+    ) -> CoreResult<SessionId> {
         let inner = self.inner.clone();
         async move {
             let project_id = inner.project_id()?;
             let model = model.as_deref().and_then(model_param);
-            let s = inner.call::<m::QuickSend>(m::QuickSendParams { project_id, text, model, effort, advisor_model }).await?;
+            let images = image_inputs(&images);
+            let s = inner.call::<m::QuickSend>(m::QuickSendParams { project_id, text, model, effort, advisor_model, images }).await?;
             let id = s.id.0.clone();
             inner.upsert_session(s);
             Ok(id)

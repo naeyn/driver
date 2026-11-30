@@ -253,7 +253,7 @@ impl TrailLog {
                     self.push(t, Kind::Task { started: false, background });
                 }
             }
-            TranscriptEvent::TaskStarted { .. } | TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } => {}
+            TranscriptEvent::TaskStarted { .. } | TranscriptEvent::TurnEnded { .. } | TranscriptEvent::System { .. } | TranscriptEvent::Skills { .. } | TranscriptEvent::Images { .. } => {}
         }
     }
 

@@ -19,6 +19,43 @@ use crate::review::{ChangesetState, Review};
 use crate::session::{Effort, LimitAction, SessionState, Usage, Workspace};
 use crate::Timestamp;
 
+/// Media types an image may have (sent with a message or found in a tool result).
+pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// Largest image accepted, in bytes (decoded).
+pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Most images one message may carry.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
+
+/// An image stored by the core as a blob: `<data_dir>/blobs/<sha256>.<ext>`, written once
+/// per content. Events carry this reference, never the bytes; `blob.path` gives the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// SHA-256 of the bytes, lowercase hex.
+    pub sha256: String,
+    /// One of [`IMAGE_MEDIA_TYPES`].
+    pub media_type: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+impl ImageRef {
+    /// File name inside the blob directory: `<sha256>.<ext>`.
+    pub fn file_name(&self) -> String {
+        format!("{}.{}", self.sha256, image_ext(&self.media_type).unwrap_or("bin"))
+    }
+}
+
+/// File extension of an accepted image media type.
+pub fn image_ext(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
 /// One event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -131,6 +168,9 @@ pub enum EventData {
     UserMessage {
         text: String,
         origin: MessageOrigin,
+        /// Images sent with the message, stored once as blobs (see [`ImageRef`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
     },
     AssistantText {
         text: String,
@@ -160,6 +200,10 @@ pub enum EventData {
         /// Backend-side permission decision, e.g. `accept/config`.
         #[serde(default)]
         permission: Option<String>,
+        /// Images in the result (a screenshot, a Read of a picture), stored as blobs.
+        /// `content` keeps an `[image]` line for each.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
     },
     /// A subagent or background task started.
     TaskStarted {
@@ -547,5 +591,40 @@ impl EventData {
             EventData::LimitReset { .. } => "limit_reset",
             EventData::EditFrom { .. } => "edit_from",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Events written before images existed still read; an event without images writes
+    /// no `images` key; one with images round-trips.
+    #[test]
+    fn images_are_optional_on_messages_and_results() {
+        let old: EventData =
+            serde_json::from_str(r#"{"type":"user_message","text":"hi","origin":"user"}"#).unwrap();
+        let EventData::UserMessage { images, .. } = &old else { panic!("{old:?}") };
+        assert!(images.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("images"));
+        let old: EventData = serde_json::from_str(
+            r#"{"type":"tool_result","tool_use_id":"t","content":"ok","is_error":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, EventData::ToolResult { ref images, .. } if images.is_empty()));
+
+        let r = ImageRef {
+            sha256: "ab".repeat(32),
+            media_type: "image/jpeg".into(),
+            size: 3,
+        };
+        assert_eq!(r.file_name(), format!("{}.jpg", "ab".repeat(32)));
+        let new = EventData::UserMessage {
+            text: String::new(),
+            origin: MessageOrigin::User,
+            images: vec![r],
+        };
+        let back: EventData = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&new).unwrap());
     }
 }

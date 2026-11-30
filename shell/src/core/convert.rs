@@ -271,13 +271,25 @@ fn task_label(description: &str) -> String {
     }
 }
 
+/// Where the shell finds the core's image blobs. A reference that is not a SHA-256 hash of
+/// an accepted image type is skipped, so an odd event can never point the system viewer at
+/// some other file.
+fn image_files(images: &[p::ImageRef]) -> Vec<ImageFile> {
+    let dir = super::blob_dir().unwrap_or_default();
+    images
+        .iter()
+        .filter(|r| r.sha256.len() == 64 && r.sha256.bytes().all(|b| b.is_ascii_hexdigit()) && p::image_ext(&r.media_type).is_some())
+        .map(|r| ImageFile { path: dir.join(r.file_name()), media_type: r.media_type.clone() })
+        .collect()
+}
+
 /// One core event as transcript events. Most events are one entry; a few lifecycle events are
 /// none (not interesting in a transcript) and a failed turn is two (usage plus the error).
 pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
     let seq = ev.seq;
     let sys = |text: String| vec![TranscriptEvent::System { text }];
     match &ev.data {
-        EventData::UserMessage { text, origin } => {
+        EventData::UserMessage { text, origin, images } => {
             let text = match origin {
                 MessageOrigin::User | MessageOrigin::Card => text.clone(),
                 MessageOrigin::ReviewComments => format!("(review comments)\n{text}"),
@@ -285,7 +297,12 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
                 MessageOrigin::UpdateRequest => format!("(update requested)\n{text}"),
                 MessageOrigin::Core => format!("(from the core)\n{text}"),
             };
-            vec![TranscriptEvent::UserMessage { id: format!("u{seq}"), text }]
+            let id = format!("u{seq}");
+            let mut out = vec![TranscriptEvent::UserMessage { id: id.clone(), text }];
+            if !images.is_empty() {
+                out.push(TranscriptEvent::Images { target: id, images: image_files(images) });
+            }
+            out
         }
         EventData::AssistantText { text, parent_tool_use_id } => {
             vec![TranscriptEvent::AssistantText { id: format!("a{seq}"), parent: parent_tool_use_id.clone(), delta: text.clone() }]
@@ -299,8 +316,12 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
             name: name.clone(),
             input: serde_json::to_string_pretty(input).unwrap_or_default(),
         }],
-        EventData::ToolResult { tool_use_id, content, is_error, .. } => {
-            vec![TranscriptEvent::ToolCallFinished { call_id: tool_use_id.clone(), result: content.clone(), is_error: *is_error }]
+        EventData::ToolResult { tool_use_id, content, is_error, images, .. } => {
+            let mut out = vec![TranscriptEvent::ToolCallFinished { call_id: tool_use_id.clone(), result: content.clone(), is_error: *is_error }];
+            if !images.is_empty() {
+                out.push(TranscriptEvent::Images { target: tool_use_id.clone(), images: image_files(images) });
+            }
+            out
         }
         EventData::TurnEnded { outcome, usage: u, duration_ms, error, result, partial, .. } => {
             let mut out = vec![TranscriptEvent::TurnEnded { usage: usage(u, duration_ms.unwrap_or(0)) }];

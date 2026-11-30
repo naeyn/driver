@@ -15,6 +15,7 @@
 //! | `@ask <json>`           | `AskUserQuestion` call with input `<json>` (`{"questions": [...]}`); asks the bridge (even with the classifier option) and answers with the CLI's wording: `ask: Your questions have been answered: "Q"="A". ...`, or `ask failed: <deny message>` |
 //! | `@plan <text>`          | `ExitPlanMode` call with `{"plan": <text>}`; `plan approved: ...` on allow, `plan not approved: <message>` on deny |
 //! | `@todo <text>`          | `TodoWrite` tool call (plan for the handoff brief)        |
+//! | `@image [<path>]`       | `Read` tool call whose result carries one 1x1 PNG image block |
 //! | `@sleep <ms>`           | waits; an interrupt ends the turn here                    |
 //! | `@fail <message>`       | ends the turn with an error                               |
 //! | `@bg`                   | starts a background task that finishes 300 ms after the turn, followed by a second turn |
@@ -22,6 +23,9 @@
 //! | `@exit <code>`          | the "process" exits with `code`                           |
 //! | `/goal [<condition>\|clear]` | (whole message) answers like Claude Code's `/goal`: `Goal set: <c>`, `Goal active: <c> (<n> turns)`, `Goal cleared: <c>` or `No goal set...`, as assistant text and [`AdapterEvent::CommandOutput`] |
 //! | anything else           | answered with `ack: <line>`                               |
+//!
+//! Images sent with a message arrive as one more line, `[<n> image(s)]` (answered with
+//! `ack`).
 //!
 //! Before each line it reports the running turn usage (10 input tokens, one output
 //! token per line done) as [`AdapterEvent::TurnUsage`].
@@ -257,7 +261,13 @@ struct FakeSession {
 
 #[async_trait]
 impl BackendSession for FakeSession {
-    async fn send(&self, text: &str) -> CoreResult<()> {
+    async fn send(&self, text: &str, images: &[crate::blobs::ImageData]) -> CoreResult<()> {
+        // The fake script sees images as a note after the text.
+        let text = match images.len() {
+            0 => text.to_string(),
+            n => format!("{text}\n[{n} image(s)]"),
+        };
+        let text = text.as_str();
         let g = self.input.lock().unwrap();
         match g.as_ref() {
             Some(tx) => tx
@@ -428,6 +438,15 @@ enum LineOutcome {
     Background,
 }
 
+/// A 1x1 PNG, the image `@image` reads.
+const FAKE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x05, 0x02, 0x00, 0x5f, 0xc8, 0xf1, 0xd2, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 impl Ctx {
     fn emit(&self, d: EventData) {
         let _ = self.tx.send(AdapterEvent::Record(d));
@@ -549,6 +568,7 @@ impl Ctx {
             is_error,
             parent_tool_use_id: None,
             permission: None,
+            images: Vec::new(),
         });
         (content, is_error)
     }
@@ -625,6 +645,7 @@ impl Ctx {
             } else {
                 "deny/bridge".into()
             }),
+            images: Vec::new(),
         });
         (content, is_error)
     }
@@ -678,6 +699,7 @@ impl Ctx {
             is_error: true,
             parent_tool_use_id: None,
             permission: Some("reject/classifier".into()),
+            images: Vec::new(),
         });
         self.emit(EventData::ClassifierDenied {
             tool_use_id: id,
@@ -769,8 +791,35 @@ impl Ctx {
                     is_error: false,
                     parent_tool_use_id: None,
                     permission: None,
+                    images: Vec::new(),
                 });
                 LineOutcome::Text(format!("plan: {rest}"))
+            }
+            "@image" => {
+                // A `Read` of a picture: the result carries one image block.
+                let id = self.tool_id();
+                let bytes = FAKE_PNG.to_vec();
+                self.emit(EventData::ToolCall {
+                    tool_use_id: id.clone(),
+                    name: "Read".into(),
+                    input: json!({"file_path": if rest.is_empty() { "shot.png" } else { rest }}),
+                    parent_tool_use_id: None,
+                });
+                let r = driver_proto::ImageRef {
+                    sha256: crate::blobs::sha256_hex(&bytes),
+                    media_type: "image/png".into(),
+                    size: bytes.len() as u64,
+                };
+                let _ = self.tx.send(AdapterEvent::Image { media_type: "image/png".into(), bytes });
+                self.emit(EventData::ToolResult {
+                    tool_use_id: id,
+                    content: "[image]".into(),
+                    is_error: false,
+                    parent_tool_use_id: None,
+                    permission: None,
+                    images: vec![r],
+                });
+                LineOutcome::Text("image read".into())
             }
             "@sleep" => {
                 let ms: u64 = rest.parse().unwrap_or(100);

@@ -490,6 +490,7 @@ fn interrupted_redirects(view: &LogView<'_>) -> Vec<Signal> {
                 EventData::UserMessage {
                     text,
                     origin: MessageOrigin::User,
+                    ..
                 } => {
                     if let Some((int_ev, paths)) = pending.take() {
                         if text.trim().is_empty() {

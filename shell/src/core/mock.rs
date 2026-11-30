@@ -232,6 +232,26 @@ impl Inner {
         }
     }
 
+    /// Keeps a message's images as files (as the core keeps blobs) and shows them under it.
+    fn push_images(&self, session: &str, message: &str, images: &[Attachment]) {
+        if images.is_empty() {
+            return;
+        }
+        let dir = fixtures::mock_blob_dir();
+        std::fs::create_dir_all(&dir).ok();
+        let files = images
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let ext = a.media_type.strip_prefix("image/").unwrap_or("png").replace("jpeg", "jpg");
+                let path = dir.join(format!("{message}-{i}.{ext}"));
+                std::fs::write(&path, &a.bytes).ok();
+                ImageFile { path, media_type: a.media_type.clone() }
+            })
+            .collect();
+        self.push_transcript(session, TranscriptEvent::Images { target: message.into(), images: files });
+    }
+
     fn push_transcript(&self, session: &str, event: TranscriptEvent) {
         let turn_ended = matches!(event, TranscriptEvent::TurnEnded { .. });
         let seq = {
@@ -1537,6 +1557,10 @@ impl CoreClient for MockCore {
     }
 
     fn send_message(&self, session: SessionId, text: String) -> CoreResult<()> {
+        self.send_message_with(session, text, Vec::new())
+    }
+
+    fn send_message_with(&self, session: SessionId, text: String, images: Vec<Attachment>) -> CoreResult<()> {
         let inner = &self.inner;
         let Some(s) = inner.session(&session) else {
             return ready(Err(anyhow::anyhow!("unknown session {session}")));
@@ -1549,7 +1573,8 @@ impl CoreClient for MockCore {
         }
         inner.cancel(&session);
         let id = inner.next_id("u");
-        inner.push_transcript(&session, TranscriptEvent::UserMessage { id, text: text.clone() });
+        inner.push_transcript(&session, TranscriptEvent::UserMessage { id: id.clone(), text: text.clone() });
+        inner.push_images(&session, &id, &images);
         let steps = if s.is_quick() { inner.quick_steps(&s, &text) } else { inner.question_steps(&session, &text).unwrap_or_else(|| inner.reply_steps(&text)) };
         inner.play(&session, steps);
         ready(Ok(()))
@@ -1671,8 +1696,19 @@ impl CoreClient for MockCore {
     }
 
     fn quick_send(&self, text: String, model: Option<String>, effort: Option<Effort>, advisor: Option<String>) -> CoreResult<SessionId> {
+        self.quick_send_with(text, Vec::new(), model, effort, advisor)
+    }
+
+    fn quick_send_with(
+        &self,
+        text: String,
+        images: Vec<Attachment>,
+        model: Option<String>,
+        effort: Option<Effort>,
+        advisor: Option<String>,
+    ) -> CoreResult<SessionId> {
         let inner = &self.inner;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && images.is_empty() {
             return ready(Err(CoreError { code: -32602, message: "empty message".into(), refusal: None }.into()));
         }
         let model = model.filter(|m| !m.trim().is_empty() && m != "default");
@@ -1682,11 +1718,11 @@ impl CoreClient for MockCore {
                 drop(self.set_session_options(s.id.clone(), model.map(Some), effort.map(Some), advisor));
             }
             let id = s.id.clone();
-            if matches!(s.state, SessionState::Interrupted | SessionState::Failed) {
+            if matches!(s.state, SessionState::Interrupted | SessionState::Failed) && images.is_empty() {
                 // Like the core: a cut-off chat goes on through its resume.
                 return self.resume_session(id.clone(), Some(text)).map(move |r| r.map(|()| id)).boxed();
             }
-            return self.send_message(id.clone(), text).map(move |r| r.map(|()| id)).boxed();
+            return self.send_message_with(id.clone(), text, images).map(move |r| r.map(|()| id)).boxed();
         }
         // The first message starts the chat, in the checkout, with the Pair preset.
         let id = inner.next_id("s");
@@ -1733,7 +1769,8 @@ impl CoreClient for MockCore {
         inner.state.lock().sessions.push(session.clone());
         inner.emit(CoreEvent::SessionUpserted(session.clone()));
         let uid = inner.next_id("u");
-        inner.push_transcript(&id, TranscriptEvent::UserMessage { id: uid, text: text.clone() });
+        inner.push_transcript(&id, TranscriptEvent::UserMessage { id: uid.clone(), text: text.clone() });
+        inner.push_images(&id, &uid, &images);
         let steps = inner.quick_steps(&session, &text);
         inner.play(&id, steps);
         ready(Ok(id))

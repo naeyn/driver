@@ -133,6 +133,9 @@ pub enum AdapterEvent {
     /// Output of a backend command run from a user message (not recorded; the text is
     /// also recorded as assistant text). Claude: local slash commands such as `goal`.
     CommandOutput { command: String, text: String },
+    /// An image of a tool result (checked type and size). The core stores it as a blob;
+    /// the `ToolResult` record that refers to it follows.
+    Image { media_type: String, bytes: Vec<u8> },
     /// A line on the backend's stderr (logged, not recorded).
     Stderr(String),
     /// The process ended. Always the last event.
@@ -273,7 +276,7 @@ pub async fn collect_side_answer(
     let StartedSession {
         handle, mut events, ..
     } = started;
-    handle.send(question).await?;
+    handle.send(question, &[]).await?;
     let collect = async {
         let mut said = String::new();
         let mut stderr: Vec<String> = Vec::new();
@@ -350,8 +353,9 @@ pub async fn collect_side_answer(
 /// One live backend process.
 #[async_trait]
 pub trait BackendSession: Send + Sync {
-    /// Send a user message. While a turn runs the backend queues it.
-    async fn send(&self, text: &str) -> CoreResult<()>;
+    /// Send a user message, with images (media type and base64) when it has any. While a
+    /// turn runs the backend queues it.
+    async fn send(&self, text: &str, images: &[crate::blobs::ImageData]) -> CoreResult<()>;
     /// End the running turn. The process stays alive and resumable.
     async fn interrupt(&self) -> CoreResult<()>;
     /// Answer an [`AdapterEvent::PermissionAsked`].

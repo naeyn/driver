@@ -120,8 +120,12 @@ methods! {
     SessionStart = "session.start" (SessionStartParams) -> Session;
     SessionList = "session.list" (SessionListParams) -> SessionListResult;
     SessionGet = "session.get" (SessionRef) -> Session;
-    /// Send a message. Resumes the backend when no process is live.
+    /// Send a message, optionally with images. Resumes the backend when no process is
+    /// live.
     SessionSend = "session.send" (SessionSendParams) -> Session;
+    /// Where an image blob ([`crate::ImageRef`]) is stored, for a client on the same
+    /// machine. `NotFound` when no blob has that hash.
+    BlobPath = "blob.path" (BlobPathParams) -> BlobPathResult;
     /// End the running turn; the session stays resumable.
     SessionInterrupt = "session.interrupt" (SessionRef) -> Session;
     /// End the session: kill the backend, mark it finished. A worktree with work in it
@@ -703,7 +707,37 @@ pub struct SessionStopParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSendParams {
     pub session_id: SessionId,
+    /// May be empty when `images` is not.
+    #[serde(default)]
     pub text: String,
+    /// Images sent with the message (at most [`crate::MAX_IMAGES_PER_MESSAGE`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
+}
+
+/// An image sent with a message: png, jpeg, gif or webp, at most
+/// [`crate::MAX_IMAGE_BYTES`] decoded. Anything else is refused with `InvalidParams`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInput {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// The bytes, standard base64.
+    pub data: String,
+}
+
+/// `blob.path`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPathParams {
+    /// [`crate::ImageRef::sha256`].
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPathResult {
+    /// Absolute path of the stored file.
+    pub path: String,
+    pub media_type: String,
+    pub size: u64,
 }
 
 /// Fields of [`SessionSetOptionsParams`]: absent leaves the value unchanged, `null`
@@ -746,7 +780,12 @@ pub struct QuickGetResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuickSendParams {
     pub project_id: ProjectId,
+    /// May be empty when `images` is not.
+    #[serde(default)]
     pub text: String,
+    /// As in [`SessionSendParams::images`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

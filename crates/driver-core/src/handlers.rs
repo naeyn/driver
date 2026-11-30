@@ -215,7 +215,19 @@ pub async fn dispatch(
         SessionGet => |p: SessionRef| async move { Ok(app.session(&p.session_id)?.snapshot()) },
         SessionSend => |p: SessionSendParams| async move {
             let s = app.session(&p.session_id)?;
-            sessions::send(app, &s, &p.text, MessageOrigin::User).await
+            // Checked and stored before anything else: a refused image changes nothing.
+            let images = app.blobs().ingest(&p.images)?;
+            sessions::send_with(app, &s, &p.text, &images, MessageOrigin::User).await
+        },
+        BlobPath => |p: BlobPathParams| async move {
+            match app.blobs().find(&p.sha256) {
+                Some((path, r)) => Ok(BlobPathResult {
+                    path: util::slash(&path),
+                    media_type: r.media_type,
+                    size: r.size,
+                }),
+                None => Err(CoreError::not_found(format!("blob {}", p.sha256))),
+            }
         },
         SessionInterrupt => |p: SessionRef| async move { sessions::interrupt(app, &app.session(&p.session_id)?).await },
         SessionStop => |p: SessionStopParams| async move {

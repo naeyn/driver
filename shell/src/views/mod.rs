@@ -2,6 +2,7 @@
 //! `crate::model`.
 
 pub mod agreement;
+pub mod attachments;
 pub mod audit_start;
 pub mod board;
 pub mod card_editor;
