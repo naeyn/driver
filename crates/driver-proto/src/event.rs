@@ -204,6 +204,11 @@ pub enum EventData {
         /// the cut and `cost_usd` is 0 when the backend reports cost only at the end.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
+        /// The backend started this turn itself because a background task (subagent,
+        /// background command) finished while the session was idle: no user message
+        /// asked for it. Its usage and cost are its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wakeup: bool,
     },
     RateLimit {
         status: String,

@@ -9,6 +9,10 @@
 //!   that started them. When they finish the CLI starts a new turn on its own
 //!   (`system/init` again, then a `result`). The parser tracks the running background
 //!   tasks so a [`EventData::TurnEnded`] can say how many are still pending.
+//!   That `result` carries `origin.kind = "task-notification"`; it ends as a
+//!   [`EventData::TurnEnded`] with `wakeup: true`. A notification the CLI settles
+//!   without a model call gives a `result` with `num_turns: 0` and no text; it ends
+//!   nothing and is dropped (see [`StreamParser::result`]).
 //! * An interrupt shows up as a user text item `[Request interrupted by user...]`
 //!   and/or a `terminal_reason` starting with `aborted`.
 //!
@@ -62,6 +66,8 @@ pub struct StreamParser {
     /// Summary of each tool call not answered yet (`Bash: cargo test`), for the
     /// classifier-denial event.
     calls: BTreeMap<String, (String, String)>,
+    /// A `system/init` opened a turn and nothing (assistant or user row) followed yet.
+    empty_turn: bool,
 }
 
 /// How the auto-mode classifier's refusal names its reason:
@@ -132,14 +138,18 @@ impl StreamParser {
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "system" => self.system(&v).into_iter().map(rec).collect(),
             "assistant" => {
+                self.empty_turn = false;
                 let mut out: Vec<Item> = self.assistant(&v).into_iter().map(rec).collect();
                 if let Some(u) = self.track_usage(&v) {
                     out.push(Item::TurnUsage(u));
                 }
                 out
             }
-            "user" => self.user(&v).into_iter().map(rec).collect(),
-            "result" => vec![rec(self.result(&v))],
+            "user" => {
+                self.empty_turn = false;
+                self.user(&v).into_iter().map(rec).collect()
+            }
+            "result" => self.result(&v).into_iter().map(rec).collect(),
             "rate_limit_event" => self.rate_limit(&v).into_iter().map(rec).collect(),
             "control_request" => vec![Item::ControlRequest {
                 request_id: s(&v, "request_id").unwrap_or_default(),
@@ -169,6 +179,7 @@ impl StreamParser {
                 // Every turn starts with an init; keep the long lists only once.
                 let first = !self.init_seen;
                 self.init_seen = true;
+                self.empty_turn = true;
                 let names = |key: &str| -> Vec<String> {
                     if !first {
                         return Vec::new();
@@ -470,7 +481,22 @@ impl StreamParser {
         })
     }
 
-    fn result(&mut self, v: &Value) -> EventData {
+    /// `TurnEnded` for a `result` line. `None` for a background-task notification the
+    /// CLI settled without a model call (`num_turns: 0`, no text, not an error) unless
+    /// an empty turn of its own is open: such a line ends nothing, so the user's turn,
+    /// the running usage and the cumulative cost baseline stay as they are (its cost,
+    /// if any, lands in the next turn's delta).
+    fn result(&mut self, v: &Value) -> Option<EventData> {
+        let wakeup = v.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification");
+        let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let no_op = wakeup
+            && !is_error
+            && v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) == 0
+            && s(v, "result").is_none_or(|r| r.trim().is_empty());
+        if no_op && !self.empty_turn {
+            return None;
+        }
+        self.empty_turn = false;
         let total = v
             .get("total_cost_usd")
             .and_then(Value::as_f64)
@@ -494,45 +520,20 @@ impl StreamParser {
         };
         self.turn_messages.clear();
         let terminal_reason = s(v, "terminal_reason");
-        let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let aborted = terminal_reason
             .as_deref()
             .is_some_and(|t| t.starts_with("aborted"));
         let outcome = if aborted || self.interrupted {
             TurnOutcome::Interrupted
-        } else if is_error || terminal_reason.as_deref() == Some("api_error") {
+        } else if is_error || terminal_reason.as_deref().is_some_and(is_error_reason) {
             TurnOutcome::Error
         } else {
             TurnOutcome::Completed
         };
         self.interrupted = false;
         let result = s(v, "result");
-        let error = if outcome == TurnOutcome::Error {
-            let errs: Vec<String> = v
-                .get("errors")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut msg = if errs.is_empty() {
-                result.clone().unwrap_or_else(|| "turn failed".into())
-            } else {
-                errs.join("; ")
-            };
-            if let Some(code) = v.get("api_error_status").and_then(Value::as_i64) {
-                msg = format!("{msg} (API status {code})");
-            }
-            if super::is_login_error(&msg) {
-                msg = super::login_message(&msg);
-            }
-            Some(msg)
-        } else {
-            None
-        };
-        EventData::TurnEnded {
+        let error = (outcome == TurnOutcome::Error).then(|| error_message(v, result.as_deref()));
+        Some(EventData::TurnEnded {
             outcome,
             result,
             usage,
@@ -547,7 +548,90 @@ impl StreamParser {
             background_pending: self.background_pending(),
             error,
             partial: false,
+            wakeup,
+        })
+    }
+}
+
+/// `terminal_reason`s that mean the turn failed, whatever `is_error` says.
+fn is_error_reason(r: &str) -> bool {
+    matches!(
+        r,
+        "api_error"
+            | "blocking_limit"
+            | "rapid_refill_breaker"
+            | "prompt_too_long"
+            | "image_error"
+            | "model_error"
+            | "malformed_tool_use_exhausted"
+    )
+}
+
+/// The error of a failed turn in plain words, from the `result` line's `subtype`,
+/// `terminal_reason`, `api_error_status`, `errors` and `result` together.
+///
+/// The CLI's own text (the `errors` list, else the result text) follows the
+/// explanation. Its `[ede_diagnostic] ...` lines are internal state dumps and are
+/// dropped. A failure not known here gives the CLI's text alone.
+fn error_message(v: &Value, result: Option<&str>) -> String {
+    let errs: Vec<&str> = v
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|e| !e.trim_start().starts_with("[ede_diagnostic]"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw = if errs.is_empty() {
+        result.map(str::trim).filter(|r| !r.is_empty()).map(str::to_string)
+    } else {
+        Some(errs.join("; "))
+    };
+    if let Some(r) = raw.as_deref().filter(|r| super::is_login_error(r)) {
+        return super::login_message(r);
+    }
+    let status = v.get("api_error_status").and_then(Value::as_i64);
+    let reason = v.get("terminal_reason").and_then(Value::as_str).unwrap_or("");
+    let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let plain: Option<String> = match (reason, subtype, status) {
+        ("blocking_limit" | "prompt_too_long", ..) => Some(
+            "The conversation no longer fits the model's context window. Compact it (send /compact) or start a new session.".into(),
+        ),
+        ("rapid_refill_breaker", ..) => Some(
+            "Automatic compaction kept refilling the context window right away, so Claude Code stopped. Send /compact with less in view, or start a new session.".into(),
+        ),
+        ("image_error", ..) => Some(
+            "An image in the conversation could not be processed (too large or an unsupported format).".into(),
+        ),
+        ("malformed_tool_use_exhausted", ..) => Some(
+            "The model's tool call could not be parsed, and the retry failed as well.".into(),
+        ),
+        ("max_turns", ..) | (_, "error_max_turns", _) => {
+            Some("The turn stopped at its maximum number of model calls.".into())
         }
+        (_, "error_max_budget_usd", _) => Some("The turn stopped at its spending limit.".into()),
+        (_, _, Some(429)) => Some(
+            "The API is rate limiting requests (HTTP 429). Wait a little, then resume.".into(),
+        ),
+        (_, _, Some(529)) => Some("The API is overloaded (HTTP 529). Try again in a moment.".into()),
+        (_, _, Some(c)) if (500..600).contains(&c) => Some(format!(
+            "The API had a server error (HTTP {c}). Try again in a moment."
+        )),
+        _ => None,
+    };
+    match (plain, raw) {
+        (Some(p), Some(r)) => format!("{p} Claude Code said: {r}"),
+        (Some(p), None) => p,
+        (None, Some(r)) => match status {
+            Some(c) => format!("{r} (API status {c})"),
+            None => r,
+        },
+        (None, None) => match status {
+            Some(c) => format!("turn failed (API status {c})"),
+            None => "turn failed".into(),
+        },
     }
 }
 
@@ -614,6 +698,7 @@ mod tests {
     fn every_fixture_parses_without_errors() {
         for f in [
             "acceptedits.jsonl",
+            "advisor.jsonl",
             "badmodel.jsonl",
             "badresume.jsonl",
             "interrupt-perm.jsonl",
@@ -878,5 +963,175 @@ mod tests {
             .filter(|d| matches!(d, EventData::RateLimit { .. }))
             .count();
         assert_eq!(rl, 1);
+    }
+
+    fn wakeups(items: &[Item]) -> Vec<bool> {
+        records(items)
+            .into_iter()
+            .filter_map(|d| match d {
+                EventData::TurnEnded { wakeup, .. } => Some(*wakeup),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn background_wakeup_is_marked() {
+        // The second turn of subagent.jsonl is the CLI's own turn after the background
+        // subagent finished (`origin.kind = task-notification`).
+        let (_, items) = parse_all("subagent.jsonl");
+        assert_eq!(wakeups(&items), vec![false, true]);
+        let t = turns(&items);
+        assert_eq!(t[1].0, TurnOutcome::Completed);
+        // its own usage and cost, not the user's turn again
+        assert_eq!(t[1].1.input_tokens, 4);
+        assert_eq!(t[1].1.cache_read_tokens, 36156);
+        assert!((t[1].1.cost_usd - (0.00831388 - 0.004025410000000001)).abs() < 1e-9);
+    }
+
+    fn line(v: serde_json::Value) -> String {
+        v.to_string()
+    }
+
+    fn assistant_line(id: &str, output: u64) -> String {
+        line(json!({"type":"assistant","message":{"id":id,"model":"claude-haiku-5-5","role":"assistant",
+            "content":[{"type":"text","text":"x"}],
+            "usage":{"input_tokens":2,"output_tokens":output,"cache_read_input_tokens":100,"cache_creation_input_tokens":10}}}))
+    }
+
+    fn result_line(total: f64, num_turns: u64, text: &str, origin: bool) -> String {
+        let mut v = json!({"type":"result","subtype":"success","is_error":false,"num_turns":num_turns,
+            "result":text,"total_cost_usd":total,"terminal_reason":"completed",
+            "usage":{"input_tokens":4,"output_tokens":7,"cache_read_input_tokens":200,"cache_creation_input_tokens":20}});
+        if origin {
+            v["origin"] = json!({"kind":"task-notification","producer":"session-task"});
+            v["usage"] = json!({"input_tokens":0,"output_tokens":0});
+        }
+        line(v)
+    }
+
+    #[test]
+    fn settled_notification_ends_nothing() {
+        let init = line(json!({"type":"system","subtype":"init","session_id":"s-1","tools":[]}));
+        let noop = result_line(0.004, 0, "", true);
+
+        // Between two turns, with no init of its own: dropped, cost baseline kept.
+        let mut p = StreamParser::new();
+        let mut items = Vec::new();
+        for l in [&init, &assistant_line("m1", 5), &result_line(0.004, 1, "ONE", false), &noop] {
+            items.extend(p.parse_line(l));
+        }
+        assert_eq!(turns(&items).len(), 1);
+        let mut items = Vec::new();
+        for l in [&init, &assistant_line("m2", 3), &result_line(0.01, 1, "TWO", false)] {
+            items.extend(p.parse_line(l));
+        }
+        let t = turns(&items);
+        assert_eq!(t.len(), 1);
+        assert!((t[0].1.cost_usd - 0.006).abs() < 1e-9);
+
+        // Inside the user's turn: the turn stays open, its running usage keeps growing
+        // and the next real result carries the whole cost.
+        let mut p = StreamParser::new();
+        let mut items = Vec::new();
+        for l in [&init, &assistant_line("m1", 5), &noop, &assistant_line("m2", 3)] {
+            items.extend(p.parse_line(l));
+        }
+        assert!(turns(&items).is_empty(), "the user's turn is not ended");
+        let running: Vec<&Usage> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::TurnUsage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(running.last().unwrap().output_tokens, 8, "m1 + m2");
+        let t = turns(&p.parse_line(&result_line(0.01, 2, "DONE", false)));
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, TurnOutcome::Completed);
+        assert!((t[0].1.cost_usd - 0.01).abs() < 1e-9);
+
+        // An init the CLI opened for the notification alone: the empty turn is closed
+        // (so the session does not stay running), as a wakeup with no turns.
+        let mut p = StreamParser::new();
+        let mut items = Vec::new();
+        for l in [&init, &noop] {
+            items.extend(p.parse_line(l));
+        }
+        let t = turns(&items);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, TurnOutcome::Completed);
+        assert_eq!(t[0].1.turns, 0);
+        assert_eq!(wakeups(&items), vec![true]);
+    }
+
+    #[test]
+    fn advisor_usage_is_the_executor_sum() {
+        // `--advisor sonnet`: `usage` is the sum of the executor's `message` iterations
+        // (2 + 2 input, 26 + 3 output, ...); the `advisor_message` iteration (sonnet) is
+        // not in it but is in `total_cost_usd`. Taking only the last `message` iteration
+        // would drop the executor's first request.
+        let (_, items) = parse_all("advisor.jsonl");
+        let t = turns(&items);
+        assert_eq!(t.len(), 1);
+        let u = t[0].1;
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_creation_tokens),
+            (4, 29, 47330, 12643)
+        );
+        assert!((u.cost_usd - 0.068328575).abs() < 1e-9);
+        assert_eq!(t[0].4.as_deref(), Some("51"));
+    }
+
+    fn error_of(v: serde_json::Value) -> (TurnOutcome, String) {
+        let mut p = StreamParser::new();
+        let t = turns(&p.parse_line(&v.to_string()));
+        (t[0].0, t[0].5.clone().unwrap_or_default())
+    }
+
+    #[test]
+    fn failed_turns_are_explained() {
+        let (o, e) = error_of(json!({"type":"result","subtype":"success","is_error":true,
+            "terminal_reason":"blocking_limit","result":"Prompt is too long","total_cost_usd":0}));
+        assert_eq!(o, TurnOutcome::Error);
+        assert!(e.starts_with("The conversation no longer fits the model's context window."), "{e}");
+        assert!(e.ends_with("Claude Code said: Prompt is too long"), "{e}");
+
+        // diagnostics dropped, status classified
+        let (o, e) = error_of(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "terminal_reason":"api_error","api_error_status":529,"total_cost_usd":0,
+            "errors":["[ede_diagnostic] result_type=assistant last_content_type=text stop_reason=null","Overloaded"]}));
+        assert_eq!(o, TurnOutcome::Error);
+        assert_eq!(e, "The API is overloaded (HTTP 529). Try again in a moment. Claude Code said: Overloaded");
+
+        let (_, e) = error_of(json!({"type":"result","subtype":"success","is_error":true,
+            "api_error_status":429,"result":"API Error: Request rejected (429)","total_cost_usd":0}));
+        assert!(e.starts_with("The API is rate limiting requests (HTTP 429)."), "{e}");
+
+        // only a diagnostic line: the explanation alone
+        let (_, e) = error_of(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "terminal_reason":"malformed_tool_use_exhausted","total_cost_usd":0,
+            "errors":["[ede_diagnostic] result_type=user last_content_type=tool_result stop_reason=tool_use"]}));
+        assert_eq!(e, "The model's tool call could not be parsed, and the retry failed as well.");
+
+        let (_, e) = error_of(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+            "terminal_reason":"max_turns","total_cost_usd":0}));
+        assert_eq!(e, "The turn stopped at its maximum number of model calls.");
+
+        // the reason alone makes it a failure, even without is_error
+        let (o, _) = error_of(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"rapid_refill_breaker","result":"","total_cost_usd":0}));
+        assert_eq!(o, TurnOutcome::Error);
+
+        // unknown: the CLI's own text
+        let (o, e) = error_of(json!({"type":"result","subtype":"success","is_error":true,
+            "terminal_reason":"something_new","api_error_status":418,"result":"Odd failure","total_cost_usd":0}));
+        assert_eq!(o, TurnOutcome::Error);
+        assert_eq!(e, "Odd failure (API status 418)");
+
+        // hooks stopping a turn are not failures
+        let (o, e) = error_of(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"hook_stopped","result":"","total_cost_usd":0}));
+        assert_eq!((o, e.as_str()), (TurnOutcome::Completed, ""));
     }
 }

@@ -3,8 +3,10 @@
 Observed behaviour of the Claude Code CLI as driven by `driver-core`
 (`crates/driver-core/src/adapter/claude/`, `src/bridge.rs`). Observed with Claude Code
 **2.1.302** on Windows 11 using the `haiku` alias, which resolves to
-`claude-haiku-5-5`. Re-check these points when the CLI changes; nothing here comes
-from a stability promise.
+`claude-haiku-5-5`. Points marked *(2.1.329)* were checked with CLI 2.1.329 on
+2026-11-30 (resume environment, steering priority, background wakeups, advisor usage,
+always-loaded MCP tools, failure reasons). Re-check these points when the CLI changes;
+nothing here comes from a stability promise.
 
 The line shapes are captured in `crates/driver-core/tests/fixtures/claude/*.jsonl`. The
 parser test `every_fixture_parses_without_errors` reads them. The real-CLI tests are in
@@ -29,6 +31,15 @@ claude -p --output-format stream-json --input-format stream-json --verbose
   `{"type":"user","message":{"role":"user","content":"<text>"}}`, one per line.
   Messages can be sent while a turn is running: they are queued, and the `result`
   reports `queued_turn_count`. When stdin closes, the process ends.
+- **Steering priority** *(2.1.329)*. A user message may carry `"priority"`:
+  `"now"`, `"next"` or `"later"`. Without one the CLI uses `"next"`. `"next"` waits for
+  the running tool call to finish and folds the message into the same turn: one
+  `result`, `num_turns` counts the extra model call. `"now"` aborts the running tool
+  call at once: the turn ends with `terminal_reason:"aborted_tools"` and an empty
+  `result`, and a second turn answers the message. Probed with a steer sent while a
+  Bash call ran: plain and `"next"` messages behaved the same (tool output kept, one
+  result); `"now"` gave two results. `session.send` sends no `priority`, which is
+  `"next"`.
 - **Session id.** `--session-id` must be a UUID, so the driver passes its own session
   id. `system/init.session_id` then equals it.
 - **`--resume <id>`** continues the conversation in a new process. The e2e test
@@ -37,6 +48,35 @@ claude -p --output-format stream-json --input-format stream-json --verbose
   `subtype:"error_during_execution"` and
   `errors:["No conversation found with session ID: …"]`, then exits. Fixture:
   `badresume.jsonl`.
+- **Resume environment** *(2.1.329)*. On `--resume` the core sets
+  `CLAUDE_CODE_RESUME_REASON=user_resume` and `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`
+  (`args::spawn_env`). Probed:
+
+  | Transcript before the resume | Env | What the next message did |
+  |---|---|---|
+  | process killed while a Bash call ran | set | One `result` with `num_turns:2` and `resume_reason:"user_resume"`: the CLI picked the cut-off turn up and answered the new message in the same turn. |
+  | user interrupt (`control_request` interrupt) | set | One normal turn. The interrupted turn was not run again. |
+  | finished turn | set | One normal turn. |
+  | failed request: last message is the CLI's `"model":"<synthetic>"` assistant row (unknown model, API error) | set | **Two results.** The CLI re-sent the failed prompt as a turn of its own, then answered the new message. |
+  | same | not set | One normal turn. |
+
+  So the core leaves the two variables out when the transcript's last `user` or
+  `assistant` row (sidechain rows and trailing metadata rows such as `last-prompt` and
+  `cost-state` skipped) is a `<synthetic>` assistant message. It reads only the last
+  64 KiB of `<config dir>/projects/<encoded workspace>/<id>.jsonl` (1 MiB when no
+  whole row fits), falling back to any project folder that holds `<id>.jsonl`.
+  `session.resume` after a cut-off still sends its "continue" message. With the
+  variables set, the CLI folds the cut-off turn into that message's turn and sends
+  one result, not two.
+- **`MCP_CONNECTION_NONBLOCKING` is left unset** *(2.1.329)*. By default the CLI does
+  not wait for MCP servers before the first turn; `0` makes it connect every server
+  first. That would guard a resumed turn that calls `mcp__driver__*` at once, but it
+  waits for *every* server, the user's claude.ai connectors included: on this machine
+  init came after 3.7 s instead of 0.65 s on each `--resume` spawn. No failed first
+  call to the bridge has been seen without it, so the core does not set it. If one
+  shows up ("server disconnected" right after a resume), the CLI also knows an
+  `alwaysLoad` key for a server entry in the MCP config, which would wait for that
+  server only (not probed yet).
 - **`--effort <level>`** (CLI 2.1.302, from `claude --help`) sets the reasoning
   effort: `low`, `medium`, `high`, `xhigh`, `max`. The core only passes values of
   `driver_proto::Effort`, and passes no flag when neither the session nor the
@@ -48,7 +88,18 @@ claude -p --output-format stream-json --input-format stream-json --verbose
   prompt (answer briefly, do only what is asked).
 - **Unknown model.** The result has `subtype:"success"` but `is_error:true`,
   `terminal_reason:"api_error"`, `total_cost_usd:0`, and an explanatory `result`
-  text. Fixture: `badmodel.jsonl`.
+  text. Fixture: `badmodel.jsonl`. The transcript gets an assistant row with
+  `"model":"<synthetic>"` and `isApiErrorMessage:true` (see Resume environment).
+- **Advisor** *(2.1.329)*. `--advisor <model>` (hidden flag). The result's
+  `usage.iterations[]` lists every request of the turn: `{"type":"message"}` for the
+  executor and `{"type":"advisor_message","model":…}` for the advisor. The top-level
+  `usage` is the **sum of the executor's `message` iterations**: in `advisor.jsonl`,
+  input 4 = 2 + 2, output 29 = 26 + 3, cache read 47330 = 17425 + 29905. The advisor's
+  tokens are not in it (31487 input on sonnet), but they are in `total_cost_usd` and
+  `modelUsage`. The core keeps the top-level `usage`: it is not double-counted, and
+  the last `message` iteration alone would drop the executor's first request. So
+  `turn_ended.usage` tokens are the executor's, and `cost_usd` includes the advisor.
+  Assistant rows carry no `iterations`.
 - **Environment.** Remove `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT`. A core started
   from inside a Claude Code session would otherwise pass them on, and the child would
   act as a nested session.
@@ -65,7 +116,7 @@ claude -p --output-format stream-json --input-format stream-json --verbose
 | `system/init` | **Sent once per turn**, not once per process. It is sent again when a background task finishes and the CLI starts a turn on its own. Fields: `session_id`, `model`, `tools`, `mcp_servers:[{name,status,source}]` (status `connected` for the bridge), `permissionMode`, `cwd`, `claude_code_version`. Maps to `backend_init`. |
 | `assistant` | `message.content[]` contains `text`, `thinking` and `tool_use{id,name,input}`. `parent_tool_use_id` is set for subagent output. |
 | `user` | Contains `tool_result{tool_use_id,content,is_error}` (content is a string or an array of text items). `tool_result_meta[] {id, permission_decision{decision,source,reason_type?}, non_execution_kind?}` says how the CLI decided, for example `accept/config`. `reason_type` is `mode`, `rule`, `subcommandResults` or `classifier`; `non_execution_kind` is `permission-rule` for a refused call and `automode-blocked` for a classifier refusal (§4b). An interrupt appears as the text `[Request interrupted by user]` or `[Request interrupted by user for tool use]`. |
-| `result` | Ends a turn. Fields: `subtype` (`success`, `error_during_execution`), `is_error`, `result` (final text), `stop_reason`, `terminal_reason` (`completed`, `aborted_streaming`, `aborted_tools`, `api_error`), `num_turns`, `usage`, `modelUsage`, `permission_denials[]`, `total_cost_usd`. |
+| `result` | Ends a turn. Fields: `subtype` (`success`, `error_during_execution`, `error_max_turns`, …), `is_error`, `result` (final text), `errors[]`, `api_error_status`, `stop_reason`, `terminal_reason` (see Failed turns), `num_turns`, `usage`, `modelUsage`, `permission_denials[]`, `total_cost_usd`, `origin` (see Wakeups), `resume_reason`. |
 | `rate_limit_event` | `rate_limit_info{status,resetsAt (unix s),rateLimitType,unifiedWindows{five_hour{utilization,resetsAt},…}}`. Only status changes are recorded. |
 | `system/task_started`, `task_progress`, `task_updated`, `task_notification`, `background_tasks_changed` | Subagents and background tasks. `is_backgrounded` tasks outlive the turn that started them. |
 | `system/thinking_tokens`, `system/commands_changed` | Ignored. |
@@ -77,6 +128,46 @@ the difference from the previous `result`. A new process (after a resume) starts
 from 0. In some runs an interrupted turn reported 0. The parser treats a decrease as
 "no cost" and does not count it. In the e2e runs, interrupted turns reported their
 real share (about $0.004).
+
+**Wakeups** *(2.1.329)*. When a background task (a backgrounded subagent or
+command) finishes while no turn runs, the CLI starts a turn of its own: `system/init`,
+then the model's answer, then a `result` with
+`origin:{"kind":"task-notification",…}`. Its `usage` is that turn's own, and the cost
+delta is that turn's own plus the background subagent's spend (`subagent.jsonl`).
+The parser maps it to `turn_ended` with `wakeup: true`. The core treats it like any
+other turn end: its usage is added, and the session goes back to idle (the wakeup's
+`system/init` had set it running). For implementer worktrees, the end of the work is
+then queued for review, because the user's turn ended with `background_pending > 0`.
+The CLI can also settle a notification without a model
+call. It then sends a `result` with `num_turns:0`, an empty `result` and the same
+`origin`. That ends nothing. If no `system/init` of its own came before it, the
+parser drops it: no `turn_ended`, the cost baseline and the running turn's usage are
+kept, and a user's turn in flight stays open. If such an init came first (and nothing
+after it), the empty turn is closed as a wakeup with zero turns, so the session does
+not stay `running`. The CLI code emits these, but none was observed: the parser test
+uses a synthetic line.
+
+**Failed turns** *(2.1.329)*. `turn_ended.error` explains the failure from `subtype`,
+`terminal_reason`, `api_error_status` and `is_error` together. The CLI's own text
+follows as "Claude Code said: …". Its `[ede_diagnostic] result_type=… stop_reason=…`
+lines in `errors[]` are internal and dropped. A failure not listed below gives the
+CLI's text alone, plus `(API status N)`. Reasons are from strings in the CLI binary;
+only `api_error` and the interrupts were observed:
+
+| `terminal_reason` / status | Meaning | Outcome |
+|---|---|---|
+| `blocking_limit`, `prompt_too_long` | The conversation no longer fits the context window (not a usage limit). Compact or start a new session. | error |
+| `rapid_refill_breaker` | Automatic compaction kept refilling the context, so the CLI stopped | error |
+| `image_error` | An image could not be processed | error |
+| `malformed_tool_use_exhausted` | The model's tool call could not be parsed, and the retry failed too | error |
+| `model_error` | Other request failures (for example, the model policy) | error, CLI text |
+| `api_error` + 429 / 529 / 5xx | Rate limited / overloaded / server error | error |
+| `max_turns`, subtype `error_max_turns` | The turn reached its maximum number of model calls | error when `is_error` is set |
+| subtype `error_max_budget_usd` | The turn reached its spending limit | error when `is_error` is set |
+| `aborted_streaming`, `aborted_tools` | Interrupt (§3) or a `"now"` steer | interrupted |
+| `hook_stopped`, `stop_hook_prevented`, `tool_deferred`, `background_requested`, `completed` | Not failures (the first four from CLI strings, not observed) | completed |
+
+Login failures keep their own message (log in, then resume).
 
 The e2e cost was below $0.01 per test, about $0.03 for the first four. The three
 gateway tests of 2026-11-17 cost $0.0076, $0.0088 and $0.0058 (§5).
@@ -120,6 +211,13 @@ progress resets any other timer has not been verified.
 `permission_prompt` and the gateway `driver` (§4a). Its `initialize` result carries a
 one-line `instructions` text that says `permission_prompt` is internal and points to
 the `driver` tool.
+
+**Always loaded** *(2.1.329)*. Both tools are listed with
+`"_meta":{"anthropic/alwaysLoad":true}`. When tool search is on
+(`ENABLE_TOOL_SEARCH`, or automatically with many tools), the CLI defers MCP tools: the
+model sees only their names until it searches for them. A tool with this `_meta` is
+loaded up front. Probed under `ENABLE_TOOL_SEARCH=true`: the marked tool was not
+deferred.
 
 **`tools/call`**: `params.arguments = {tool_name, input, tool_use_id}`, plus
 `params._meta = {"claudecode/toolUseId": …, progressToken: …}`.
@@ -419,6 +517,14 @@ The change to the test: it now answers any extra request during each step. Witho
 this, when haiku retries a denied write another way, the test would wait forever.
 
 Model output varies, so these tests check outcomes, not exact tool sequences.
+
+The 2.1.329 points of §1 to §4 are covered without the CLI: parser tests
+`background_wakeup_is_marked`, `settled_notification_ends_nothing`,
+`advisor_usage_is_the_executor_sum` (fixture `advisor.jsonl`) and
+`failed_turns_are_explained` in `adapter/claude/stream.rs`;
+`failed_request_is_found_at_the_transcript_tail` and
+`resume_sets_resume_env_and_waits_for_mcp` in `adapter/claude/args.rs`;
+`listed_tools_are_always_loaded` in `bridge.rs`.
 
 | Test | Covers |
 |---|---|

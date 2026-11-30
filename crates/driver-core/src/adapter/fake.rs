@@ -802,6 +802,7 @@ impl Ctx {
             background_pending,
             error,
             partial: false,
+            wakeup: false,
         });
     }
 

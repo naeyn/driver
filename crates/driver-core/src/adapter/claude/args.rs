@@ -239,6 +239,97 @@ pub const BTW_SYSTEM_HINT: &str = "The user is asking a quick side question abou
      conversation. Answer the side question briefly; do not change anything (no edits, no \
      commands), and do not continue the task.";
 
+/// Environment for a session's `claude` process.
+///
+/// On `--resume` the CLI is told that the user is resuming
+/// (`CLAUDE_CODE_RESUME_REASON=user_resume`) and that a turn cut off in the middle (the
+/// process died while a tool ran) may be picked up again
+/// (`CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`). The CLI then answers the cut-off turn and
+/// the new message in one turn and stamps `resume_reason` on the result. A turn the
+/// user interrupted, or a finished one, is not run again.
+///
+/// The exception is a transcript whose last message is the CLI's own `<synthetic>`
+/// assistant row (a failed request: unknown model, API error). With the flag set the
+/// CLI re-sends the failed prompt as an extra turn before the new message, so the flag
+/// is left out there.
+///
+/// `MCP_CONNECTION_NONBLOCKING=0` (wait for every MCP server before the first turn) is
+/// deliberately not set: it waits for the user's claude.ai connectors too, about 3 s on
+/// each resume, and no failed first call to the bridge has been seen without it.
+pub fn spawn_env(spec: &SessionSpec) -> Vec<(String, String)> {
+    let Some(id) = spec.resume.as_deref() else {
+        return Vec::new();
+    };
+    let mut env = Vec::new();
+    let failed = transcript_path(&spec.workspace, id).is_some_and(|p| ends_in_failed_request(&p));
+    if !failed {
+        env.push(("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into()));
+        env.push(("CLAUDE_CODE_RESUME_REASON".into(), "user_resume".into()));
+    }
+    env
+}
+
+/// `<config>/projects/<encoded workspace>/<id>.jsonl`, else the first project folder
+/// that holds `<id>.jsonl` (the CLI shortens very long folder names).
+fn transcript_path(workspace: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let projects = driver_audit::history::claude_config_dir()?.join("projects");
+    let file = format!("{id}.jsonl");
+    let ws = workspace.to_string_lossy();
+    let ws = ws.strip_prefix(r"\\?\").unwrap_or(&ws);
+    let direct = projects
+        .join(driver_audit::history::encode_project_path(ws.trim_end_matches(['/', '\\'])))
+        .join(&file);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(&projects)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&file))
+        .find(|p| p.is_file())
+}
+
+/// The transcript's last conversation row (`user` or `assistant`, not a sidechain) is
+/// an assistant message with `"model":"<synthetic>"`. Only the tail is read; rows the
+/// CLI appends after it (`last-prompt`, `cost-state`, ...) are skipped.
+fn ends_in_failed_request(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    for tail in [64 * 1024u64, 1024 * 1024] {
+        let start = len.saturating_sub(tail);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if start > 0 && !lines.is_empty() {
+            lines.remove(0); // cut in the middle
+        }
+        for line in lines.iter().rev() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let kind = v.get("type").and_then(|t| t.as_str());
+            if !matches!(kind, Some("user" | "assistant")) || v.get("isSidechain") == Some(&json!(true)) {
+                continue;
+            }
+            return kind == Some("assistant")
+                && v.pointer("/message/model").and_then(|m| m.as_str()) == Some("<synthetic>");
+        }
+        if start == 0 {
+            break;
+        }
+    }
+    false
+}
+
 /// Command line for a `/btw` side question: a throwaway fork of the conversation
 /// (`--fork-session --no-session-persistence`, so the session's own transcript is not
 /// touched and nothing is saved), read-only tools, no MCP servers (so no bridge and no
@@ -302,6 +393,45 @@ mod tests {
             permission_classifier: false,
             project_root: dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn failed_request_is_found_at_the_transcript_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.jsonl");
+        let user = r#"{"type":"user","message":{"role":"user","content":"Reply with ONE"}}"#;
+        let failed = r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"There's an issue with the selected model"}]},"isApiErrorMessage":true}"#;
+        let ok = r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"ONE"}]}}"#;
+        let side = r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-5-5","content":[]}}"#;
+        let meta = r#"{"type":"last-prompt"}
+{"type":"cost-state"}"#;
+        let write = |rows: &[&str]| std::fs::write(&p, rows.join("\n") + "\n").unwrap();
+        write(&[user, failed, meta]);
+        assert!(ends_in_failed_request(&p));
+        write(&[user, failed, side, meta]);
+        assert!(ends_in_failed_request(&p));
+        write(&[user, failed, user, ok, meta]);
+        assert!(!ends_in_failed_request(&p));
+        write(&[user]);
+        assert!(!ends_in_failed_request(&p));
+        // a long transcript: only the tail is read, the cut first line is ignored
+        let filler = format!(r#"{{"type":"user","message":{{"content":"{}"}}}}"#, "x".repeat(200 * 1024));
+        write(&[&filler, user, failed, meta]);
+        assert!(ends_in_failed_request(&p));
+        assert!(!ends_in_failed_request(&dir.path().join("missing.jsonl")));
+    }
+
+    #[test]
+    fn resume_sets_resume_env_and_waits_for_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(spawn_env(&spec(dir.path(), Preset::Pair, None)).is_empty());
+        // no transcript found: resume as interrupted
+        let env = spawn_env(&spec(dir.path(), Preset::Pair, Some("no-such-session-0000")));
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("MCP_CONNECTION_NONBLOCKING"), None);
+        assert_eq!(get("CLAUDE_CODE_RESUME_INTERRUPTED_TURN"), Some("1"));
+        assert_eq!(get("CLAUDE_CODE_RESUME_REASON"), Some("user_resume"));
+        assert!(transcript_path(dir.path(), "../x").is_none());
     }
 
     /// Values of a variadic flag.

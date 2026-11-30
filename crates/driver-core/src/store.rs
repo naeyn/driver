@@ -351,6 +351,7 @@ mod tests {
                     background_pending: 0,
                     error: None,
                     partial: false,
+                    wakeup: false,
                 },
             )
             .unwrap();

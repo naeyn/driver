@@ -129,6 +129,20 @@ pub fn tool_schema() -> Value {
     })
 }
 
+/// The `tools/list` answer. Both tools carry `_meta: {"anthropic/alwaysLoad": true}`:
+/// when tool search is on, Claude Code defers MCP tools (the model sees only their
+/// names until it searches for them) unless a tool asks to be loaded up front. The
+/// permission tool must never be deferred, and the driver tool is the session's way
+/// to its card. The standing cost estimate (`bridge.gateway.served`) uses the schemas
+/// without it: `_meta` is read by the CLI, not part of the model's tool definition.
+pub fn listed_tools() -> Value {
+    let always = |mut t: Value| {
+        t["_meta"] = json!({"anthropic/alwaysLoad": true});
+        t
+    };
+    json!({"tools": [always(tool_schema()), always(crate::gateway::driver_tool_schema())]})
+}
+
 /// The text payload Claude Code expects from a permission-prompt tool.
 pub fn decision_text(behavior: Behavior, message: Option<&str>, updated_input: &Value) -> String {
     match behavior {
@@ -379,10 +393,7 @@ fn handle(state: &Arc<State>, msg: Value) {
             );
         }
         ("tools/list", Some(id)) => {
-            state.reply(
-                &id,
-                json!({"tools": [tool_schema(), crate::gateway::driver_tool_schema()]}),
-            );
+            state.reply(&id, listed_tools());
             tokio::spawn(served(
                 state.clone(),
                 vec![TOOL_NAME.to_string(), crate::gateway::GATEWAY_TOOL.to_string()],
@@ -486,6 +497,18 @@ pub async fn run(session: SessionId, socket: String) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_tools_are_always_loaded() {
+        let list = listed_tools();
+        let tools = list["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [TOOL_NAME, crate::gateway::GATEWAY_TOOL]);
+        for t in tools {
+            assert_eq!(t["_meta"], json!({"anthropic/alwaysLoad": true}), "{t}");
+        }
+        assert!(tool_schema().get("_meta").is_none());
+    }
 
     #[test]
     fn decision_payloads() {

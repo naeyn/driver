@@ -284,7 +284,8 @@ impl BackendAdapter for ClaudeAdapter {
             .bin()
             .ok_or_else(|| CoreError::backend(not_found_message()))?;
         let inv = args::build(&spec)?;
-        let mut started = process::spawn(&bin, inv.args, &spec.workspace, Vec::new()).await?;
+        let env = args::spawn_env(&spec);
+        let mut started = process::spawn(&bin, inv.args, &spec.workspace, env).await?;
         started.classifier = inv.classifier;
         if let Some(reason) = inv.notice {
             started

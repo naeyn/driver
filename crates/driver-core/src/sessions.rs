@@ -1103,6 +1103,7 @@ fn record_cut_off_turn(app: &App, s: &SessionEntry, running: Usage, why: &str) {
             background_pending: 0,
             error: None,
             partial: true,
+            wakeup: false,
         },
     );
     s.update(app, |r| add_usage(&mut r.usage, &usage));
