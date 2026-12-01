@@ -2,7 +2,7 @@
 //! the Start session dialog.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, button::Button, button::ButtonVariant, button::ButtonVariants as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, button::Button, button::ButtonVariant, button::ButtonVariants as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
@@ -60,6 +60,8 @@ pub struct BoardView {
     board_scroll: ScrollHandle,
     /// The empty board's "describe the work" prompt (reverse mode); made on first render.
     reverse_prompt: Option<Entity<InputState>>,
+    /// Steps are folded into their parent card ([`model::fold`]): only the parent shows.
+    fold_steps: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -89,8 +91,19 @@ impl BoardView {
             pending_select: None,
             board_scroll: ScrollHandle::new(),
             reverse_prompt: None,
+            fold_steps: false,
             _subs: subs,
         }
+    }
+
+    fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        self.fold_steps = !self.fold_steps;
+        self.sync_cursor(cx);
+        cx.notify();
+    }
+
+    fn open_plan(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.emit(Nav::Go(Route::Plan(id.to_string())));
     }
 
     fn reverse_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -185,8 +198,21 @@ impl BoardView {
             )
     }
 
+    /// The columns as shown: with folded steps left out.
     fn cols(&self, cx: &App) -> Vec<Vec<CardId>> {
-        model::columns(&self.store.read(cx).cards)
+        let cards = &self.store.read(cx).cards;
+        let full = model::columns(cards);
+        if self.fold_steps { model::fold(&full, cards) } else { full }
+    }
+
+    /// An index counted on the shown column (without `moved`) as the core counts it.
+    fn core_index(&self, moved: &str, column: Column, index: usize, cx: &App) -> usize {
+        if !self.fold_steps {
+            return index;
+        }
+        let cards = &self.store.read(cx).cards;
+        let full = model::columns(cards);
+        model::unfold_index(&full, &model::fold(&full, cards), moved, column, index)
     }
 
     /// Keeps the cursor on the selected card after the board changes.
@@ -195,7 +221,8 @@ impl BoardView {
         if let Some(id) = self.pending_select.take() {
             if Cursor::of(&cols, &id).is_some() {
                 self.selected = Some(id);
-            } else {
+            } else if self.store.read(cx).card(&id).is_none() {
+                // Not arrived yet. A card that arrived folded away is not waited for.
                 self.pending_select = Some(id);
             }
         }
@@ -227,6 +254,7 @@ impl BoardView {
         let cols = self.cols(cx);
         let Some(id) = self.cursor.card(&cols).cloned() else { return };
         if let Some((column, index)) = model::move_target(&cols, self.cursor, dir) {
+            let index = self.core_index(&id, column, index, cx);
             self.move_card(id, column, index, cx);
         }
     }
@@ -356,6 +384,34 @@ impl BoardView {
         if blocks > 0 {
             meta = meta.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("blocks {blocks}")));
         }
+        // Plans: a step names its parent; a parent shows how far its steps are (click: the plan).
+        let parent = card.parent.as_ref().and_then(|p| store.card(p));
+        if let Some(p) = parent {
+            meta = meta.child(div().text_xs().text_color(theme.muted_foreground).truncate().max_w(px(160.)).child(format!("step of {}", p.title)));
+        }
+        let progress = model::plan_progress(&store.cards, &card.id);
+        if let Some((done, all)) = progress {
+            let plan_id = card.id.clone();
+            meta = meta.child(
+                h_flex()
+                    .id(SharedString::from(format!("plan-{}", card.id)))
+                    .gap_1()
+                    .px_1p5()
+                    .rounded(px(4.))
+                    .bg(theme.primary.opacity(0.1))
+                    .text_xs()
+                    .text_color(theme.primary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.primary.opacity(0.2)))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open the plan").build(window, cx))
+                    .child(Icon::new(X::Workflow).xsmall().text_color(theme.primary))
+                    .child(format!("{done}/{all} done"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_plan(&plan_id, cx);
+                    })),
+            );
+        }
         // Ready cards that still wait on others are listed but de-emphasized.
         let dim = column == Column::Ready && !blocked_by.is_empty();
         if card.agent_authored {
@@ -392,6 +448,8 @@ impl BoardView {
         let menu_id = card.id.clone();
         let menu_weak = weak.clone();
         let has_session = card.session_id.is_some();
+        let has_plan = progress.is_some();
+        let parent_plan = parent.map(|p| (p.id.clone(), p.title.clone()));
         let theme = cx.theme();
         div()
             .id(SharedString::from(format!("card-{}", card.id)))
@@ -429,6 +487,7 @@ impl BoardView {
             .on_drop(cx.listener(move |this, d: &DraggedCard, _, cx| {
                 let cols = this.cols(cx);
                 let ix = model::drop_index(&cols, &d.id, column, index);
+                let ix = this.core_index(&d.id, column, ix, cx);
                 this.move_card(d.id.clone(), column, ix, cx);
             }))
             .context_menu(move |menu, _, _| {
@@ -452,6 +511,18 @@ impl BoardView {
                 }
                 let w = menu_weak.clone();
                 let i = menu_id.clone();
+                menu = menu.item(PopupMenuItem::new(if has_plan { "Open plan" } else { "Plan steps…" }).on_click(move |_, _, cx| {
+                    w.update(cx, |b, cx| b.open_plan(&i, cx)).ok();
+                }));
+                if let Some((pid, ptitle)) = parent_plan.clone() {
+                    let w = menu_weak.clone();
+                    let label = format!("Open plan of \"{}\"", truncate_chars(&ptitle, 32));
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        w.update(cx, |b, cx| b.open_plan(&pid, cx)).ok();
+                    }));
+                }
+                let w = menu_weak.clone();
+                let i = menu_id.clone();
                 menu = menu.item(PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
                     w.update(cx, |b, cx| b.delete_card(&i, window, cx)).ok();
                 }));
@@ -463,7 +534,8 @@ impl BoardView {
                         .disabled(target == column)
                         .on_click(move |_, _, cx| {
                             w.update(cx, |b, cx| {
-                                let len = b.cols(cx)[target.index()].len();
+                                // The end of the full column, folded steps included.
+                                let len = model::columns(&b.store.read(cx).cards)[target.index()].len();
                                 b.move_card(i.clone(), target, len, cx);
                             })
                             .ok();
@@ -540,10 +612,19 @@ impl BoardView {
                             .on_drop(cx.listener(move |this, d: &DraggedCard, _, cx| {
                                 let cols = this.cols(cx);
                                 let ix = model::drop_index(&cols, &d.id, column, len);
+                                let ix = this.core_index(&d.id, column, ix, cx);
                                 this.move_card(d.id.clone(), column, ix, cx);
                             })),
                     ),
             )
+    }
+}
+
+/// `s` cut to `n` characters, with "…" when cut.
+pub fn truncate_chars(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_string(),
     }
 }
 
@@ -558,6 +639,7 @@ impl Render for BoardView {
         let focused = self.focus.contains_focused(window, cx);
         let columns: Vec<_> = Column::ALL.iter().map(|c| self.render_column(*c, &cols[c.index()], focused, cx).into_any_element()).collect();
         let total = self.store.read(cx).cards.len();
+        let has_plans = self.store.read(cx).cards.iter().any(|c| c.parent.is_some());
         let has_commits = self.store.read(cx).project.as_ref().is_none_or(|p| p.has_commits);
         // Wide enough for every column at its minimum: the scroll area then scrolls instead of
         // clipping the last columns of a narrow window.
@@ -605,6 +687,18 @@ impl Render for BoardView {
                 .child(key_hint("s", "start session", cx))
                 // Narrow windows keep the header on one line; the palette lists them all.
                 .when(!narrow, |d| d.child(key_hint("alt-right", "move", cx)).child(key_hint("delete", "delete", cx)))
+                .when(has_plans, |d| {
+                    d.child(
+                        Button::new("fold-steps")
+                            .ghost()
+                            .small()
+                            .icon(X::ListTree)
+                            .label(if self.fold_steps { "Show steps" } else { "Fold steps" })
+                            .selected(self.fold_steps)
+                            .tooltip("Show only the parent of cards that are steps of a plan")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+                    )
+                })
                 .child(
                     Button::new("new-card")
                         .primary()

@@ -1093,6 +1093,9 @@ impl CoreClient for RealCore {
                 acceptance: draft.acceptance_md,
                 state: draft.column.map(cv::column_to_proto),
                 depends_on: draft.depends_on.unwrap_or_default().into_iter().map(Into::into).collect(),
+                parent: draft.parent.flatten().map(Into::into),
+                model: draft.model.flatten(),
+                effort: draft.effort.flatten(),
             };
             let card = inner.call::<m::CardCreate>(params).await?;
             inner.emit(CoreEvent::CardUpserted(cv::card(&card, 0)));
@@ -1112,6 +1115,9 @@ impl CoreClient for RealCore {
                 description: Some(draft.description_md),
                 acceptance: Some(draft.acceptance_md),
                 depends_on: draft.depends_on.map(|d| d.into_iter().map(Into::into).collect()),
+                parent: draft.parent.map(|p| p.map(Into::into)),
+                model: draft.model,
+                effort: draft.effort,
             };
             let mut card = inner.call::<m::CardUpdate>(params).await?;
             if let Some(col) = draft.column.map(cv::column_to_proto) {

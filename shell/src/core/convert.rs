@@ -147,6 +147,9 @@ pub fn card(c: &p::board::Card, position: usize) -> Card {
         created_by_session: (c.author == p::board::Author::Agent).then(|| c.sessions.first().map(|s| s.0.clone())).flatten(),
         follows: c.follows.as_ref().map(|f| f.0.clone()),
         depends_on: c.depends_on.iter().map(|d| d.0.clone()).collect(),
+        parent: c.parent.as_ref().map(|p| p.0.clone()),
+        model: c.model.clone(),
+        effort: c.effort,
     }
 }
 

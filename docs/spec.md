@@ -1,4 +1,4 @@
-<!-- Plain-text export of the spec doc https://claude.ai/artifact/XT466D6CgD8F2ZHJ3CCvaj (rev 58, 2026-11-16). Tables are flattened: one cell per line, row by row. -->
+<!-- Plain-text export of the spec doc https://claude.ai/artifact/XT466D6CgD8F2ZHJ3CCvaj (rev 58, 2026-11-16), plus the section "Task plans and project workflows" copied by hand from rev 69 (2026-12-01). Open suggestions in the doc are not included. Tables are flattened: one cell per line, row by row. -->
 # Agentic Driver — Spec v0.1
  · 
 
@@ -467,6 +467,222 @@ Oversized tool results on disk
 A result exceeds the threshold
 With the session's worktree, or after 7 days
 At every start the core compares what is on disk with what it knows, looking for worktrees, branches, refs and processes without a live session or an open review. Leftovers from a crash are removed automatically if they hold nothing unmerged. A worktree with uncommitted or unmerged changes is never deleted silently: it appears in the inbox, where you open it as a review, keep it or delete it.
+
+## Task plans and project workflows
+Kanban is a good default, but projects and tasks need different flows. This section adds two things on top of the board. You edit and watch both in one graph editor.
+Task plans. A card can be split into child cards that depend on each other. An orchestrator session may draft the plan and run it. You see it and change it at any time.
+
+Project workflows. A project can name its own stages (say triage, spec, build, verify) on top of the five card states. Each stage carries defaults for sessions started in it.
+
+That gives three graphs, each with its own data:
+Graph
+Nodes and edges
+Stored in
+Who edits
+Card dependencies
+cards, depends_on
+card files (exists)
+you; agents on their own cards
+Task plan
+one card's children, depends_on between them
+card files, new key parent
+you; agents on their own cards
+Project workflow
+stages, transitions
+.driver/workflow.toml (new)
+you; agents only by proposal
+A plan is part of the dependency graph, shown one card at a time.
+This reverses the non-goal "Orchestration by the app" and changes the decision "Agent interaction". Both changes are laid as suggestions next to their text. Choices marked Assumed until vetoed were made while writing this section, not by you.
+Plans are child cards
+A plan is the set of cards whose parent names one card. New on Card:
+parent (header key parent: card-12): the card this one is part of. It must exist. A card cannot be its own parent or ancestor; this is refused with -32602 and the message names the path, as for depends_on. Deleting a card clears parent on its children, which stay on the board as plain cards.
+
+model and effort (header keys model, effort): the card's recipe. A session started on the card without its own model or effort uses these before the project defaults.
+
+A card carries no preset. Presets stay user-only, in the working agreement's per-card overrides (agreement.cards), so no agent can choose how much autonomy a child gets.
+The plan's edges are the children's depends_on links to each other, and the existing cycle check applies. Dependencies on cards outside the plan are allowed and are drawn at the edge of the plan.
+Methods:
+card.create and card.update take parent, model and effort (null clears).
+
+card.list {parent} lists one card's children.
+
+Gateway: board.create {parent, model?, effort?} and board.update {parent?, model?, effort?} work as today, on the agent's own cards that are not done. board.plan {card_id?} (read; default: the session's card) returns the children in dependency order, each with its state, blocked_by, recipe and the state of its sessions.
+
+Session.parent_session (new) names the orchestrator session that started a session.
+
+On the board, a child shows in its column with its parent's title. The parent shows "3/5 done" and opens its plan. A filter folds children into their parent.
+Assumed until vetoed: a parent never moves to done on its own. When its last child goes to done, the inbox offers to move it. Plans may nest, since a child can have children of its own. The graph shows one level, and you open a child's plan from its node.
+The plan graph
+You open the graph from a card ("Plan"). It shows the card's children as nodes, laid out left to right by dependency, with their depends_on links as arrows. The graph is live. Each node shows the card's state and its session (working, waiting for you, in review, failed), updated from card.updated and session.updated.
+You edit in place:
+add a child, which is author: user;
+
+draw an arrow from one node to another to add a dependency, or select an arrow and delete it. A cycle is refused, and the refusal shows on the arrow you drew;
+
+edit a node's title, description, acceptance, model and effort in the side panel;
+
+delete a child that has no session yet;
+
+start a child, or all unblocked children that have not started.
+
+What you can change depends on the child's state:
+Child
+You can change
+No session yet
+everything
+Running (in_progress)
+text and dependencies, which change the card but not the running conversation. Model and effort apply from the next message, as with session.set_options. Anything bigger means stopping and starting again.
+review or done
+nothing in the plan; the card itself as usual
+Assumed until vetoed: when you edit an agent's card, it becomes yours (author: user). The orchestrator can then no longer rewrite it, but it may still start it. Today the author never changes after a card is created.
+When you change a plan that an orchestrator runs, the orchestrator is told before its next message. A core message lists the nodes and arrows you added, removed or changed.
+Nodes are laid out automatically. Positions you drag are kept in app data, per card. They are view state, not part of the repo.
+Orchestrator sessions
+An orchestrator is a session on a parent card. It drafts the plan, starts sessions on the children and follows them. You start it like any session, with session.start {card_id, tool_scope: "plan"}. The new plan scope has the work scope's board tools plus these:
+Tool
+Effect
+plan.start {card_id, prompt?}
+Starts a session on a child of the orchestrator's card, exactly as if you pressed Start on it: the card's agreement override or else the project's default preset, the card's model and effort, the project's backend. Refused for a card that is not a direct child, is blocked, is in review or done, or has an open session. Also refused when the session cap is reached, as session.start is.
+plan.status
+Read: each child's state, session state and changeset, and its session's last message cut to a short summary.
+plan.send {card_id, text}
+A message to a child's idle session (new origin: orchestrator).
+plan.stop {card_id}
+session.stop of a child's session. Its work goes to review as usual.
+When a child's session queues a changeset, fails, finishes or waits for you, the core tells the orchestrator. Notices are batched into one core message while the orchestrator is idle. Child transcripts are not copied in; plan.status gives summaries.
+Rules:
+Permission requests and questions from children come to you, never to the orchestrator.
+
+The orchestrator never reviews, merges or discards, and no tool moves a card to done.
+
+Children count against session_cap. Their usage also counts under the orchestrator in usage.summary.
+
+Stopping the orchestrator stops its running children, and their work goes to review. Cleanup covers child worktrees like any other.
+
+Assumed until vetoed: the orchestrator does not edit code itself. It runs as an Advisor in the checkout and only reads. At most three children run at once per orchestrator (project setting plan_parallel).
+
+Assumed until vetoed: an optional gate, off by default. With plan_approval on, plan.start is refused until you press "Approve plan" on the parent. Editing the plan afterwards needs no new approval.
+
+Each child lands in the review queue on its own, like any changeset. An implementer's worktree branches from the checkout's current branch when the session starts, so a child sees a sibling's work only after that sibling is merged. Only independent children run in parallel: a child that depends on another starts after you have merged the first. That is the cost of separate reviews. Folding children into one plan branch that you review once is step 4 below.
+Project workflows
+This part is provisional. A project may define its stages in .driver/workflow.toml. Without the file, the board shows today's five columns.
+Stages sit on top of the five card states, which stay the core's anchors. The core keeps moving Card.state on its events exactly as today, and every stage names the state it belongs to. A card gains stage (header key). On the board its column is its stage, grouped under the stage's state. A stage is also a bundle of defaults for sessions started in it.
+```toml
+[[stage]]
+id = "triage"
+state = "backlog"
+
+[[stage]]
+id = "spec"
+state = "ready"
+preset = "advisor"
+effort = "high"
+prompt = "Write the acceptance notes before any code."
+gate = "user"        # only your edges leave this stage
+
+[[stage]]
+id = "build"
+state = "in_progress"
+preset = "implementer"
+
+[[stage]]
+id = "review"
+state = "review"
+
+[[stage]]
+id = "done"
+state = "done"
+
+[[edge]]
+from = "triage"
+to = "spec"
+by = "agent"          # user, agent or core
+
+[[edge]]
+from = "spec"
+to = "build"
+by = "core"
+on = "session_started"
+```
+Each edge says who may move a card along it: user (the shell), agent (the gateway's board.move), or core on the event named in on. A core event lands on the stage named by a core edge from the card's current stage for that event. Without such an edge, it lands on the first stage of the event's state.
+The core events come from the automatic transitions in the RPC reference:
+Event
+State
+session_started (not a Reviewer); session_resumed on a ready card
+in_progress
+changeset_queued
+review
+merged
+done
+discarded
+card_to, default ready
+released: the last session finished without work, or a non-implementing session failed
+card_to, default ready
+adopted (reverse mode)
+in_progress (Reviewer: ready)
+focused / unfocused
+in_progress / ready
+included
+the state of the session's card
+Other places name a state and keep doing so:
+card_to of stop and discard (ready, backlog, done);
+
+init cards (ready or backlog);
+
+agents' board.create and board.move (ready and backlog only);
+
+board.list {actionable} (unblocked ready cards);
+
+depends_on, which done satisfies.
+
+Each of these picks the first stage of its state unless a stage is named.
+The editor checks the file before saving it, and the core refuses a file that fails these checks:
+every stage names one of the five states, and every state has a stage;
+
+each core event, from each stage where it can happen, lands on exactly one stage;
+
+no agent edge leaves a gate = "user" stage or ends in a stage outside ready and backlog;
+
+every stage can reach a done stage;
+
+ids are unique, and edges name existing stages.
+
+The file is user-only, a protected path like project.toml. An agent changes it only through instructions.propose. It uses the same graph widget as plans: stages are nodes, and edges are arrows labelled with who takes them. The live overlay counts the cards in each stage.
+Two cases are not covered yet:
+a stage after the merge, such as "deployed", because a merge ends the card;
+
+a verdict on a card with no changeset, such as a design to sign off, because review needs a changeset.
+
+Trust boundary additions
+.driver/workflow.toml is user-only; agents propose changes.
+
+Presets never come from an agent. A card has no preset key, and plan.start takes none.
+
+An orchestrator, like every session, writes only agent cards. Cards you wrote or edited are yours.
+
+Permission requests and questions from child sessions come to you.
+
+No new tool reviews, merges, discards or sets done.
+
+An agent's board.create {parent} may name any card that is not done. Adding a child does not change the parent card.
+
+Build order and open questions
+parent, model and effort on cards, children on the board, and the plan graph, first as a view and then as an editor.
+
+Orchestrator sessions: the plan scope, the plan.* tools, notices, usage counted under the orchestrator, and stopping children with it.
+
+Project workflows, in the same editor.
+
+If separate reviews are too noisy: children merge into one plan branch without review, and you review the plan once.
+
+Open questions:
+Should plans nest, or stay one level deep?
+
+Should you limit which models an agent may put on a card, because of cost?
+
+Does the orchestrator need child transcripts, or are summaries enough?
+
+How should a stage after the merge, and a verdict without a changeset, work (see above)?
 
 ## Skills, guidelines and the audit loop
 The agent improves the project's instructions only through proposals, and the audit that produces them runs only when you start it.

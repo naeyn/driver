@@ -70,6 +70,9 @@ fn card(id: &str, title: &str, column: Column, rank: i64, agent: bool, session: 
         created_by_session: None,
         follows: None,
         depends_on: Vec::new(),
+        parent: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -100,6 +103,12 @@ pub fn cards() -> Vec<Card> {
     // Relations: c-109 waits on c-107 (c-113 is done); c-112 waits on c-107 and c-110.
     cards[8].depends_on = vec!["c-107".into(), "c-113".into()];
     cards[11].depends_on = vec!["c-107".into(), "c-110".into()];
+    // A plan: c-111's steps are c-107, c-109, c-110, c-112 and c-113 (done).
+    for ix in [6, 8, 9, 11, 12] {
+        cards[ix].parent = Some("c-111".into());
+    }
+    cards[11].model = Some("sonnet".into());
+    cards[11].effort = Some(Effort::High);
     cards
 }
 

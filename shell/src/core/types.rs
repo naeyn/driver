@@ -281,6 +281,11 @@ pub struct Card {
     /// Cards that must be done before this one. Only this is stored; "blocks" and "blocked by"
     /// are derived (`model::board`).
     pub depends_on: Vec<CardId>,
+    /// The card this one is a step of; a card's plan is its children.
+    pub parent: Option<CardId>,
+    /// Model and effort for sessions started on this card without their own.
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
 }
 
 /// Fields the user edits in the card editor.
@@ -292,6 +297,10 @@ pub struct CardDraft {
     pub column: Option<Column>,
     /// `None`: unchanged (edit) or none (create).
     pub depends_on: Option<Vec<CardId>>,
+    /// `None`: unchanged (edit) or none (create); `Some(None)` clears.
+    pub parent: Option<Option<CardId>>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<Effort>>,
 }
 
 // ---------------------------------------------------------------------------------------------

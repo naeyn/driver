@@ -4,6 +4,7 @@
 //! `DRIVER_DATA_DIR` select), so an isolated test run never moves the user's own window. The
 //! mock core (screenshots, UI work) neither reads nor writes it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
@@ -21,6 +22,10 @@ pub struct UiState {
     /// How much of the agent's work session transcripts show.
     #[serde(default)]
     pub transcript_visibility: Visibility,
+    /// Where the user moved steps in plan graphs: `"{project id}/{card id}"` → step id → x, y.
+    /// Steps not listed are laid out by what they wait on.
+    #[serde(default)]
+    pub plan_positions: BTreeMap<String, BTreeMap<String, [f32; 2]>>,
 }
 
 /// Restore bounds in logical pixels, plus whether the window was maximized.
@@ -129,10 +134,12 @@ mod tests {
         assert_eq!(p.state, UiState::default());
         p.remember_bounds(WindowBounds::Maximized(Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(700.)))));
         p.state.view = Some("sessions".into());
+        p.state.plan_positions.insert("p-1/c-111".into(), BTreeMap::from([("c-107".to_string(), [32., 120.])]));
         p.flush();
         let q = UiPrefs::load(true, Some(&dir));
         assert_eq!(q.state, p.state);
         assert!(q.state.window.unwrap().maximized);
+        assert_eq!(q.state.plan_positions["p-1/c-111"]["c-107"], [32., 120.]);
         let partial: UiState = serde_json::from_str(r#"{"view":"inbox"}"#).unwrap();
         assert_eq!(partial.view.as_deref(), Some("inbox"));
         assert!(partial.window.is_none());

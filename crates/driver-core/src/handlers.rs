@@ -18,6 +18,7 @@ use crate::agreement;
 use crate::app::{App, ProjectCtx};
 use crate::audit;
 use crate::auth::Role;
+use crate::board;
 use crate::cleanup;
 use crate::connections;
 use crate::error::{CoreError, CoreResult};
@@ -183,6 +184,10 @@ pub async fn dispatch(
             let ctx = app.project(&p.project_id)?;
             let mut cards = ctx.board.list()?;
             cards.retain(|c| p.state.is_none_or(|s| c.state == s));
+            if let Some(parent) = &p.parent {
+                let kids = board::children(&cards, parent);
+                cards = board::plan_order(&kids).into_iter().cloned().collect();
+            }
             Ok(CardListResult { cards })
         },
         CardGet => |p: CardRef| async move { app.project(&p.project_id)?.board.get(&p.card_id) },
@@ -646,6 +651,10 @@ async fn card_create(app: &Arc<App>, p: CardCreateParams) -> CoreResult<Card> {
     let card = {
         let _g = ctx.board_lock.lock().unwrap();
         let deps = ctx.board.check_depends_on(None, &p.depends_on)?;
+        if let Some(parent) = &p.parent {
+            ctx.board.check_parent(None, parent)?;
+        }
+        let model = p.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
         let card = ctx.board.create(
             &p.title,
             &p.description,
@@ -653,10 +662,15 @@ async fn card_create(app: &Arc<App>, p: CardCreateParams) -> CoreResult<Card> {
             p.state,
             Author::User,
         )?;
-        if deps.is_empty() {
+        if deps.is_empty() && p.parent.is_none() && model.is_none() && p.effort.is_none() {
             card
         } else {
-            ctx.board.update(&card.id, |c| c.depends_on = deps)?
+            ctx.board.update(&card.id, |c| {
+                c.depends_on = deps;
+                c.parent = p.parent;
+                c.model = model;
+                c.effort = p.effort;
+            })?
         }
     };
     app.record(
@@ -682,9 +696,21 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
             Some(d) => Some(ctx.board.check_depends_on(Some(&p.card_id), d)?),
             None => None,
         };
+        if let Some(Some(parent)) = &p.parent {
+            ctx.board.check_parent(Some(&p.card_id), parent)?;
+        }
         ctx.board.update(&p.card_id, |c| {
             if let Some(d) = deps {
                 c.depends_on = d;
+            }
+            if let Some(parent) = p.parent {
+                c.parent = parent;
+            }
+            if let Some(m) = p.model {
+                c.model = m.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            }
+            if let Some(e) = p.effort {
+                c.effort = e;
             }
             if let Some(t) = p.title {
                 c.title = t.trim().to_string();
@@ -722,7 +748,8 @@ async fn card_delete(app: &Arc<App>, p: CardRef) -> CoreResult<Empty> {
             "a session is working on this card; stop it first",
         ));
     }
-    // Cards that depended on it lose the dependency (no dangling ids on disk).
+    // Cards that depended on it lose the dependency, and its children their parent (no
+    // dangling ids on disk).
     let dependents = {
         let _g = ctx.board_lock.lock().unwrap();
         ctx.board.delete(&p.card_id)?;

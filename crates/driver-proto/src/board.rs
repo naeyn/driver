@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{CardId, SessionId};
+use crate::session::Effort;
 use crate::Timestamp;
 
 /// Columns of the board.
@@ -85,4 +86,16 @@ pub struct Card {
     /// yet, are derived from the whole board. Ids of deleted cards are dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<CardId>,
+    /// The card this one is part of (header key `parent`): its plan is the set of cards
+    /// naming it. Never a cycle; cleared on the children when the parent is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<CardId>,
+    /// Model for sessions started on this card without their own (header key `model`);
+    /// before the project's `default_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort for sessions started on this card without their own (header key
+    /// `effort`); before the project's `default_effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }

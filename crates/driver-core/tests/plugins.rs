@@ -1172,3 +1172,134 @@ async fn board_dependencies_filter_refuse_cycles_and_warn() {
     assert!(has(&format!("Warning: blocked by {a} · First · ready")), "{t:?}");
     assert_eq!(core.shutdown().await, 0);
 }
+
+/// Plans: `parent` on cards (RPC and gateway), cycles and unknown parents refused,
+/// `card.list {parent}` in dependency order, `null` clears, a session started on a card
+/// takes the card's model and effort, `board.plan` reads the plan, and deleting the
+/// parent frees its children.
+#[tokio::test(flavor = "multi_thread")]
+async fn card_plans_parent_model_effort() {
+    let f = Fixture::new();
+    let core = start_core(&f).await;
+    let pid = s(&core.open_project(&f).await["id"]).to_string();
+    let plan = core
+        .call("card.create", json!({"project_id": pid, "title": "Plan", "state": "ready"}))
+        .await;
+    let p = s(&plan["id"]).to_string();
+    let second = core
+        .call(
+            "card.create",
+            json!({"project_id": pid, "title": "Second", "state": "ready", "parent": p,
+                   "model": "sonnet", "effort": "high"}),
+        )
+        .await;
+    let b = s(&second["id"]).to_string();
+    assert_eq!(second["parent"], p.as_str());
+    assert_eq!(second["model"], "sonnet");
+    assert_eq!(second["effort"], "high");
+    let first = core
+        .call(
+            "card.create",
+            json!({"project_id": pid, "title": "First", "state": "ready", "parent": p}),
+        )
+        .await;
+    let a = s(&first["id"]).to_string();
+    core.call("card.update", json!({"project_id": pid, "card_id": b, "depends_on": [a]}))
+        .await;
+    let e = core
+        .call_err(
+            "card.create",
+            json!({"project_id": pid, "title": "Orphan", "parent": "card-missing"}),
+        )
+        .await;
+    assert!(e.message.contains("there is no card card-missing"), "{e:?}");
+    assert!(cards(&core, &pid).await.iter().all(|c| c["title"] != "Orphan"));
+    let e = core
+        .call_err("card.update", json!({"project_id": pid, "card_id": p, "parent": b}))
+        .await;
+    assert!(e.message.contains("would make a cycle"), "{e:?}");
+
+    let listed = core
+        .call("card.list", json!({"project_id": pid, "parent": p}))
+        .await["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| s(&c["title"]).to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, ["First", "Second"]);
+
+    // The session's own choice wins; without one, the card's model and effort.
+    let sess = core
+        .call(
+            "session.start",
+            json!({"project_id": pid, "backend": "fake", "preset": "pair", "card_id": b,
+                   "prompt": format!("@driver call {{\"tool\":\"board.plan\",\"arguments\":{{\"card_id\":\"{p}\"}}}}\n\
+                                      @driver call {{\"tool\":\"board.create\",\"arguments\":{{\"title\":\"Third\",\"parent\":\"{p}\",\"model\":\"haiku\",\"effort\":\"low\"}}}}")}),
+        )
+        .await;
+    assert_eq!(sess["model"], "sonnet");
+    assert_eq!(sess["effort"], "high");
+    let sid = s(&sess["id"]).to_string();
+    core.wait_state(&sid, &["idle"]).await;
+    let t = texts(&core, &sid).await;
+    let has = |needle: &str| t.iter().any(|x| x.contains(needle));
+    assert!(has(&format!("Plan of {p} \"Plan\" [ready]: 0/2 done.")), "{t:?}");
+    assert!(
+        t.iter().any(|x| x.find(&format!("{a} [ready] First"))
+            < x.find(&format!("{b} [in_progress] Second blocked_by: {a} model: sonnet effort: high session: {sid}"))
+            && x.contains(&format!("{a} [ready] First"))),
+        "{t:?}"
+    );
+    assert!(has(&format!("It is a step of {p}.")), "{t:?}");
+    let third = cards(&core, &pid)
+        .await
+        .into_iter()
+        .find(|c| c["title"] == "Third")
+        .expect("the agent's step");
+    assert_eq!(third["parent"], p.as_str());
+    assert_eq!(third["model"], "haiku");
+    let c = s(&third["id"]).to_string();
+
+    // The agent clears its own card's effort; the user clears a model.
+    send(
+        &core,
+        &sid,
+        &format!("@driver call {{\"tool\":\"board.update\",\"arguments\":{{\"card_id\":\"{c}\",\"effort\":null}}}}"),
+    )
+    .await;
+    assert!(core.card_get(&pid, &c).await.get("effort").is_none());
+    let cleared = core
+        .call("card.update", json!({"project_id": pid, "card_id": b, "model": null}))
+        .await;
+    assert!(cleared.get("model").is_none(), "{cleared}");
+    assert_eq!(cleared["effort"], "high");
+
+    // An agent adds no steps to a finished card; the user still may.
+    let old = core
+        .call("card.create", json!({"project_id": pid, "title": "Old", "state": "ready"}))
+        .await;
+    let o = s(&old["id"]).to_string();
+    core.call("card.move", json!({"project_id": pid, "card_id": o, "state": "done"}))
+        .await;
+    send(
+        &core,
+        &sid,
+        &format!("@driver call {{\"tool\":\"board.create\",\"arguments\":{{\"title\":\"Late\",\"parent\":\"{o}\"}}}}"),
+    )
+    .await;
+    let t = texts(&core, &sid).await;
+    assert!(t.iter().any(|x| x.contains(&format!("parent: {o} is done"))), "{t:?}");
+    assert!(cards(&core, &pid).await.iter().all(|c| c["title"] != "Late"));
+    let late = core
+        .call("card.create", json!({"project_id": pid, "title": "Late", "parent": o}))
+        .await;
+    assert_eq!(late["parent"], o.as_str());
+    core.stop(&sid).await;
+
+    core.call("card.delete", json!({"project_id": pid, "card_id": p})).await;
+    let left = cards(&core, &pid).await;
+    assert!(left.iter().all(|c| c["parent"] != p.as_str()), "{left:?}");
+    assert!(left.iter().filter(|c| ["First", "Second", "Third"].contains(&s(&c["title"]))).all(|c| c.get("parent").is_none()));
+    assert_eq!(core.shutdown().await, 0);
+}

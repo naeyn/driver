@@ -676,11 +676,16 @@ pub async fn start_with(
         title,
         backend: backend.clone(),
         preset,
+        // The session's own choice, then the card's, then the project's.
         model: params
             .model
             .clone()
+            .or_else(|| card.as_ref().and_then(|c| c.model.clone()))
             .or_else(|| settings.default_model.clone()),
-        effort: params.effort.or(settings.default_effort),
+        effort: params
+            .effort
+            .or_else(|| card.as_ref().and_then(|c| c.effort))
+            .or(settings.default_effort),
         advisor_model: params
             .advisor_model
             .clone()

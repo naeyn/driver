@@ -35,6 +35,7 @@ use crate::views::plugins::PluginsView;
 use crate::views::skills::SkillsView;
 use crate::views::usage::UsageView;
 use crate::views::palette::{self, Cmd};
+use crate::views::plan::PlanView;
 use crate::views::quick::{QuickChatView, QuickEvent};
 use crate::views::start_session::StartSessionForm;
 use crate::views::project::{SettingsView, WelcomeView};
@@ -49,6 +50,7 @@ pub struct Workspace {
     route: Route,
     sidebar: Entity<Sidebar>,
     board: Entity<BoardView>,
+    plan: Entity<PlanView>,
     sessions: Entity<SessionsView>,
     session_views: HashMap<SessionId, Entity<SessionView>>,
     review_queue: Entity<ReviewQueueView>,
@@ -115,6 +117,8 @@ fn parse_route(s: &str) -> Option<Route> {
         _ => {
             if let Some(id) = s.strip_prefix("session:") {
                 Route::Session(id.to_string())
+            } else if let Some(id) = s.strip_prefix("plan:") {
+                Route::Plan(id.to_string())
             } else {
                 let id = s.strip_prefix("review:")?;
                 Route::Review(id.to_string())
@@ -143,6 +147,7 @@ fn route_name(r: &Route) -> String {
         Route::Usage => "usage".into(),
         Route::Session(id) => format!("session:{id}"),
         Route::Review(id) => format!("review:{id}"),
+        Route::Plan(id) => format!("plan:{id}"),
     }
 }
 
@@ -152,6 +157,7 @@ impl Workspace {
         let store = cx.new(|cx| Store::new(core, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), cx));
         let board = cx.new(|cx| BoardView::new(store.clone(), cx));
+        let plan = cx.new(|cx| PlanView::new(store.clone(), window, cx));
         let sessions = cx.new(|cx| SessionsView::new(store.clone(), cx));
         let review_queue = cx.new(|cx| ReviewQueueView::new(store.clone(), cx));
         let inbox = cx.new(|cx| InboxView::new(store.clone(), window, cx));
@@ -229,6 +235,7 @@ impl Workspace {
         }));
         subs.push(cx.subscribe_in(&sidebar, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&board, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
+        subs.push(cx.subscribe_in(&plan, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&sessions, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&review_queue, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&inbox, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
@@ -262,6 +269,7 @@ impl Workspace {
             route: Route::Welcome,
             sidebar,
             board,
+            plan,
             sessions,
             session_views: HashMap::new(),
             review_queue,
@@ -320,6 +328,7 @@ impl Workspace {
                 let route = match self.initial_route.take() {
                     Some(Route::Session(id)) if self.store.read(cx).session(&id).is_none() => Route::Board,
                     Some(Route::Review(id)) if !self.store.read(cx).changesets.iter().any(|c| c.id == id) => Route::Board,
+                    Some(Route::Plan(id)) if self.store.read(cx).card(&id).is_none() => Route::Board,
                     None => Route::Board,
                     Some(r) => r,
                 };
@@ -683,6 +692,7 @@ impl Workspace {
             Route::Review(id) => {
                 self.ensure_review_view(id, window, cx);
             }
+            Route::Plan(id) => self.plan.update(cx, |v, cx| v.show(id.clone(), cx)),
             // Views over core state that is not pushed: fetch it again when shown.
             Route::Plugins => self.plugins.update(cx, |v, cx| v.refresh(cx)),
             Route::Connections => self.connections.update(cx, |v, cx| v.refresh(cx)),
@@ -744,6 +754,7 @@ impl Workspace {
     fn view_focus(&self, cx: &App) -> FocusHandle {
         match &self.route {
             Route::Board => self.board.focus_handle(cx),
+            Route::Plan(_) => self.plan.focus_handle(cx),
             Route::Sessions => self.sessions.focus_handle(cx),
             Route::Session(id) => match self.session_views.get(id) {
                 Some(v) => v.focus_handle(cx),
@@ -1089,6 +1100,7 @@ impl Workspace {
         }
         match self.route.clone() {
             Route::Board => c(&self.board),
+            Route::Plan(_) => c(&self.plan),
             Route::Sessions => c(&self.sessions),
             Route::Session(id) => match self.session_views.get(&id) {
                 Some(v) => c(v),

@@ -25,6 +25,8 @@ pub fn tab_leaves(d: Div) -> Div {
 pub enum Route {
     Welcome,
     Board,
+    /// A card's plan: its steps as a graph.
+    Plan(CardId),
     Sessions,
     Session(SessionId),
     ReviewQueue,

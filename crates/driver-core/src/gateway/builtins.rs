@@ -2,8 +2,8 @@
 //!
 //! | tool | presets | scopes | changes |
 //! |---|---|---|---|
-//! | `board.list`, `board.get` | all | all | nothing |
-//! | `board.create` | all | work, quick | adds an agent-authored card (never `done`); a quick chat's card waits for a task session |
+//! | `board.list`, `board.get`, `board.plan` | all | all | nothing |
+//! | `board.create` | all | work, quick | adds an agent-authored card (never `done`), maybe as a step of any card (`parent`); a quick chat's card waits for a task session |
 //! | `board.update`, `board.move` | all | work, quick | only agent-authored cards; never to/from `done` |
 //! | `board.focus` | advisor, pair, implementer | work | the session's current card |
 //! | `board.include` | advisor, pair, implementer | work | adds a card to the session's work; it moves with the current card |
@@ -46,10 +46,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use driver_proto::methods::SessionListParams;
+use driver_proto::methods::{double_option, SessionListParams};
 use driver_proto::{
-    Author, Card, CardId, CardState, CardsMode, EventData, PluginState, Preset, SessionId,
-    ToolScope, WorkspaceKind,
+    Author, Card, CardId, CardState, CardsMode, Effort, EventData, PluginState, Preset,
+    SessionId, ToolScope, WorkspaceKind,
 };
 use driver_proto::{McpScope, McpSetEnabledParams, McpTransport};
 use serde::de::DeserializeOwned;
@@ -133,6 +133,21 @@ fn card_json(c: &Card, cards: &[Card]) -> Value {
     if !blocks.is_empty() {
         v["blocks"] = json!(blocks);
     }
+    if let Some(parent) = &c.parent {
+        v["parent"] = json!(match cards.iter().find(|x| &x.id == parent) {
+            Some(x) => card_line(x),
+            None => format!("{parent} · (deleted)"),
+        });
+    }
+    if let Some(pr) = plan_progress(cards, &c.id) {
+        v["plan"] = json!(pr);
+    }
+    if let Some(m) = &c.model {
+        v["model"] = json!(m);
+    }
+    if let Some(e) = c.effort {
+        v["effort"] = json!(e.as_str());
+    }
     v
 }
 
@@ -173,6 +188,7 @@ fn defs() -> Vec<ToolDef> {
     let state_agent = json!({"type": "string", "enum": ["ready", "backlog"]});
     let card_id = json!({"type": "string"});
     let card_ids = json!({"type": "array", "items": {"type": "string"}});
+    let effort = json!({"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]});
     let no_focus = Access::Presets(vec![Preset::Advisor, Preset::Pair, Preset::Implementer]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
     // Board tools that take cards on (focus, include): task sessions only. A quick chat
@@ -198,8 +214,15 @@ fn defs() -> Vec<ToolDef> {
         )
         .read_only(),
         ToolDef::new(
+            "board.plan",
+            "Read a card's plan: the cards whose parent it is, in dependency order, with state, open dependencies, model, effort and their latest session's state.\ncard_id: default this session's card.",
+            schema(json!({"card_id": card_id}), &[]),
+            handler(|cx, a| async move { board_plan(&cx, parse(a)?) }),
+        )
+        .read_only(),
+        ToolDef::new(
             "board.create",
-            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.\nWhen the card follows up an earlier card (a fix for it, or the rest of its work), set follows to that card's id. depends_on: ids of cards that must be done first.",
+            "Create a card (one per distinct unit of work).\nThe card is marked as written by an agent. In a reverse-mode session the first card you create becomes this session's card. Set this_session: true for every further card you will also work on in this session: it then moves with this session's card on the board (in progress, review, done). Other cards go to state ready (default) or backlog for later sessions. Cards are never created done.\nWhen the card follows up an earlier card (a fix for it, or the rest of its work), set follows to that card's id. depends_on: ids of cards that must be done first.\nTo split a card into steps, create one card per step with parent set to that card's id; the steps are its plan (board.plan). model and effort: what sessions on this card run with unless started with their own.",
             schema(
                 json!({
                     "title": {"type": "string"},
@@ -208,7 +231,10 @@ fn defs() -> Vec<ToolDef> {
                     "state": state_agent,
                     "this_session": {"type": "boolean", "description": "You will work on this card in this session too (default false)."},
                     "follows": {"type": "string", "description": "Id of the earlier card this one follows up."},
-                    "depends_on": card_ids.clone()
+                    "depends_on": card_ids.clone(),
+                    "parent": {"type": "string", "description": "Id of the card this one is a step of."},
+                    "model": {"type": "string"},
+                    "effort": effort.clone()
                 }),
                 &["title"],
             ),
@@ -217,7 +243,7 @@ fn defs() -> Vec<ToolDef> {
         .scopes(work_or_quick.clone()),
         ToolDef::new(
             "board.update",
-            "Edit the title, description, acceptance notes or dependencies of a card an agent created.\ndepends_on replaces the dependencies; add_depends_on and remove_depends_on change them. Cards the user wrote and done cards cannot be edited.",
+            "Edit the title, description, acceptance notes, dependencies, parent, model or effort of a card an agent created.\ndepends_on replaces the dependencies; add_depends_on and remove_depends_on change them. parent, model and effort: null clears them. Cards the user wrote and done cards cannot be edited.",
             schema(
                 json!({
                     "card_id": card_id,
@@ -226,7 +252,10 @@ fn defs() -> Vec<ToolDef> {
                     "acceptance": {"type": "string"},
                     "depends_on": card_ids.clone(),
                     "add_depends_on": card_ids.clone(),
-                    "remove_depends_on": card_ids
+                    "remove_depends_on": card_ids,
+                    "parent": {"type": ["string", "null"]},
+                    "model": {"type": ["string", "null"]},
+                    "effort": {"type": ["string", "null"], "enum": [null, "low", "medium", "high", "xhigh", "max"]}
                 }),
                 &["card_id"],
             ),
@@ -454,6 +483,12 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
         } else if also.contains(&c.id) {
             s.push_str(" <- this session (included)");
         }
+        if let Some(parent) = &c.parent {
+            s.push_str(&format!(" step of {parent}"));
+        }
+        if let Some(pr) = plan_progress(&all, &c.id) {
+            s.push_str(&format!(" plan: {pr}"));
+        }
         let open: Vec<&str> = crate::board::blocked_by(&all, c)
             .into_iter()
             .map(|b| b.id.as_str())
@@ -478,6 +513,78 @@ fn board_get(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
     let cards = cx.project.board.list().unwrap_or_default();
     Ok(ToolOutput::json(&card_json(&c, &cards)))
 }
+
+#[derive(Deserialize)]
+struct PlanArgs {
+    #[serde(default, alias = "id")]
+    card_id: Option<CardId>,
+}
+
+/// `done/total` of the children of `id`, when it has any.
+fn plan_progress(cards: &[Card], id: &CardId) -> Option<String> {
+    let kids = crate::board::children(cards, id);
+    if kids.is_empty() {
+        return None;
+    }
+    let done = kids.iter().filter(|c| c.state == CardState::Done).count();
+    Some(format!("{done}/{} done", kids.len()))
+}
+
+fn board_plan(cx: &CallCtx, a: PlanArgs) -> CoreResult<ToolOutput> {
+    let p = &cx.project;
+    let id = a.card_id.or_else(|| cx.session.snapshot().card_id).ok_or_else(|| {
+        CoreError::invalid_params("card_id: this session has no card; name the card whose plan to read")
+    })?;
+    let cards = p.board.list()?;
+    let parent = cards
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| CoreError::not_found(format!("card {id}")))?;
+    let kids = crate::board::children(&cards, &id);
+    if kids.is_empty() {
+        return Ok(ToolOutput::text(format!(
+            "Card {id} \"{}\" has no plan: no card has it as parent.",
+            parent.title
+        )));
+    }
+    let sessions = cx.app.sessions_of(Some(&p.id));
+    let mut s = format!(
+        "Plan of {id} \"{}\" [{}]: {}.\n",
+        parent.title,
+        parent.state.as_str(),
+        plan_progress(&cards, &id).unwrap_or_default()
+    );
+    for c in crate::board::plan_order(&kids) {
+        s.push_str(&format!("{} [{}] {}", c.id, c.state.as_str(), c.title));
+        if c.author == Author::Agent {
+            s.push_str(" (agent)");
+        }
+        let open: Vec<&str> = crate::board::blocked_by(&cards, c)
+            .into_iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        if !open.is_empty() && c.state != CardState::Done {
+            s.push_str(&format!(" blocked_by: {}", open.join(",")));
+        }
+        if let Some(m) = &c.model {
+            s.push_str(&format!(" model: {m}"));
+        }
+        if let Some(e) = c.effort {
+            s.push_str(&format!(" effort: {}", e.as_str()));
+        }
+        if let Some(sid) = c.sessions.last() {
+            match sessions.iter().find(|x| &x.id == sid) {
+                Some(x) => s.push_str(&format!(" session: {sid} ({})", x.snapshot().state.as_str())),
+                None => s.push_str(&format!(" session: {sid}")),
+            }
+        }
+        if let Some(pr) = plan_progress(&cards, &c.id) {
+            s.push_str(&format!(" plan: {pr}"));
+        }
+        s.push('\n');
+    }
+    Ok(ToolOutput::text(s.trim_end().to_string()))
+}
 #[derive(Deserialize)]
 struct CreateArgs {
     title: String,
@@ -496,6 +603,13 @@ struct CreateArgs {
     /// Cards that must be done first.
     #[serde(default)]
     depends_on: Vec<CardId>,
+    /// The card this one is a step of.
+    #[serde(default)]
+    parent: Option<CardId>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<Effort>,
 }
 
 /// Target column of an agent move or extra card: ready or backlog only.
@@ -523,6 +637,18 @@ fn reviewer_takes_no_cards(rec: &driver_proto::Session) -> CoreResult<()> {
     Ok(())
 }
 
+/// An agent's `parent`: the core's checks, and the parent is not done (a finished card gets no
+/// new steps from an agent; you may still add them).
+fn agent_parent(p: &ProjectCtx, id: Option<&CardId>, parent: &CardId) -> CoreResult<()> {
+    p.board.check_parent(id, parent)?;
+    if p.board.get(parent).is_ok_and(|c| c.state == CardState::Done) {
+        return Err(CoreError::invalid_params(format!(
+            "parent: {parent} is done; an agent cannot add steps to a finished card"
+        )));
+    }
+    Ok(())
+}
+
 fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if a.title.trim().is_empty() {
         return Err(CoreError::invalid_params("title is empty"));
@@ -536,6 +662,10 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             .map_err(|_| CoreError::invalid_params(format!("follows: there is no card {f}")))?;
     }
     let deps = p.board.check_depends_on(None, &a.depends_on)?;
+    if let Some(parent) = &a.parent {
+        agent_parent(p, None, parent)?;
+    }
+    let model = a.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
     let _g = ADOPT.lock().unwrap();
     let rec = s.snapshot();
     // A quick chat writes cards down for task sessions; it never works on them.
@@ -577,6 +707,9 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
                 }
                 c.follows = a.follows.clone();
                 c.depends_on = deps;
+                c.parent = a.parent.clone();
+                c.model = model;
+                c.effort = a.effort;
             })
             .unwrap_or(c)
     };
@@ -597,6 +730,9 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     );
     if let Some(f) = &card.follows {
         msg.push_str(&format!(" It follows up {f}."));
+    }
+    if let Some(parent) = &card.parent {
+        msg.push_str(&format!(" It is a step of {parent}."));
     }
     if !card.depends_on.is_empty() {
         let deps: Vec<&str> = card.depends_on.iter().map(|d| d.as_str()).collect();
@@ -678,6 +814,13 @@ struct UpdateArgs {
     add_depends_on: Vec<CardId>,
     #[serde(default)]
     remove_depends_on: Vec<CardId>,
+    /// Absent: unchanged; `null`: cleared.
+    #[serde(default, deserialize_with = "double_option::deserialize")]
+    parent: Option<Option<CardId>>,
+    #[serde(default, deserialize_with = "double_option::deserialize")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option::deserialize")]
+    effort: Option<Option<Effort>>,
 }
 
 fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
@@ -707,9 +850,21 @@ fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
         } else {
             None
         };
+        if let Some(Some(parent)) = &a.parent {
+            agent_parent(p, Some(&a.card_id), parent)?;
+        }
         p.board.update(&a.card_id, |c| {
             if let Some(d) = deps {
                 c.depends_on = d;
+            }
+            if let Some(parent) = a.parent {
+                c.parent = parent;
+            }
+            if let Some(m) = a.model {
+                c.model = m.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            }
+            if let Some(e) = a.effort {
+                c.effort = e;
             }
             if let Some(t) = a.title {
                 c.title = t.trim().to_string();

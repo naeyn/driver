@@ -13,6 +13,7 @@ pub mod import;
 pub mod inbox;
 pub mod instructions;
 pub mod palette;
+pub mod plan;
 pub mod plugins;
 pub mod project;
 pub mod proposal;

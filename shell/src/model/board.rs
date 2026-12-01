@@ -173,6 +173,156 @@ pub fn check_depends_on(cards: &[Card], id: Option<&str>, deps: &[CardId]) -> Re
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Plans: a card's plan is the cards whose `parent` is that card.
+
+/// The cards whose parent is `id`, in board order.
+pub fn children<'a>(cards: &'a [Card], id: &str) -> Vec<&'a Card> {
+    let mut v: Vec<&Card> = cards.iter().filter(|c| c.parent.as_deref() == Some(id)).collect();
+    v.sort_by(|a, b| a.column.index().cmp(&b.column.index()).then(a.rank.cmp(&b.rank)).then_with(|| a.id.cmp(&b.id)));
+    v
+}
+
+/// "n/m done" for a card with a plan; `None` without one.
+pub fn plan_progress(cards: &[Card], id: &str) -> Option<(usize, usize)> {
+    let kids = children(cards, id);
+    (!kids.is_empty()).then(|| (kids.iter().filter(|c| c.column == Column::Done).count(), kids.len()))
+}
+
+/// Like the core: each child after the siblings it depends on, otherwise in the given order.
+/// Dependencies outside the plan are ignored; a cycle keeps the given order for what is left.
+pub fn plan_order<'a>(cards: &[&'a Card]) -> Vec<&'a Card> {
+    let mut left: Vec<&Card> = cards.to_vec();
+    let mut out: Vec<&Card> = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let ready = left.iter().position(|c| {
+            c.depends_on.iter().all(|d| !left.iter().any(|o| &o.id == d) || out.iter().any(|o| &o.id == d))
+        });
+        match ready {
+            Some(ix) => out.push(left.remove(ix)),
+            None => {
+                out.append(&mut left);
+            }
+        }
+    }
+    out
+}
+
+/// The core's checks on a new `parent` (the mock core uses it): it exists, is not the card
+/// itself and is not one of its descendants.
+pub fn check_parent(cards: &[Card], id: Option<&str>, parent: &str) -> Result<(), String> {
+    if Some(parent) == id {
+        return Err(format!("parent: {parent} cannot be its own parent"));
+    }
+    if !cards.iter().any(|c| c.id == parent) {
+        return Err(format!("parent: there is no card {parent}"));
+    }
+    if let Some(id) = id {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut at = Some(parent);
+        while let Some(cur) = at {
+            if cur == id {
+                return Err(format!("parent: {parent} would make a cycle"));
+            }
+            if seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            at = cards.iter().find(|c| c.id == cur).and_then(|c| c.parent.as_deref());
+        }
+    }
+    Ok(())
+}
+
+/// Cards `id` may be a step of: not itself, not one of its own steps (at any depth). In board order.
+pub fn parent_candidates<'a>(cards: &'a [Card], id: Option<&str>) -> Vec<&'a Card> {
+    let mut v: Vec<&Card> = cards.iter().filter(|c| check_parent(cards, id, &c.id).is_ok()).collect();
+    v.sort_by(|a, b| a.column.index().cmp(&b.column.index()).then(a.rank.cmp(&b.rank)).then_with(|| a.id.cmp(&b.id)));
+    v
+}
+
+/// Where each child sits in its plan graph: `(card, column, row)`. The column is the longest
+/// chain of siblings the child waits on (0: waits on none); the row is its place in that column,
+/// in plan order. A cycle cannot loop: only siblings placed before count.
+pub fn plan_layout<'a>(kids: &[&'a Card]) -> Vec<(&'a Card, usize, usize)> {
+    let mut depth: Vec<(&'a str, usize)> = Vec::new();
+    let mut rows: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    for c in plan_order(kids) {
+        let d = c.depends_on.iter().filter_map(|d| depth.iter().find(|(id, _)| *id == d.as_str()).map(|(_, n)| n + 1)).max().unwrap_or(0);
+        depth.push((c.id.as_str(), d));
+        if rows.len() <= d {
+            rows.resize(d + 1, 0);
+        }
+        out.push((c, d, rows[d]));
+        rows[d] += 1;
+    }
+    out
+}
+
+/// What the plan graph lets you change on a step, by its state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StepEdit {
+    /// In review or done: nothing.
+    Locked,
+    /// A session was started on it: its text and what it waits on.
+    TextAndDeps,
+    /// Not started: everything, and it may be deleted.
+    All,
+}
+
+pub fn step_edit(card: &Card) -> StepEdit {
+    match card.column {
+        Column::Review | Column::Done => StepEdit::Locked,
+        _ if card.session_id.is_some() => StepEdit::TextAndDeps,
+        _ => StepEdit::All,
+    }
+}
+
+/// The steps "Start all" starts, in plan order: not started, not in review or done, and not
+/// waiting on an open card.
+pub fn startable<'a>(cards: &'a [Card], parent: &str) -> Vec<&'a Card> {
+    plan_order(&children(cards, parent)).into_iter().filter(|c| step_edit(c) == StepEdit::All && blocked_by(cards, c).is_empty()).collect()
+}
+
+/// An arrow drawn from `from` to `to` in a plan: `to` waits on `from`. Returns `to`'s new
+/// `depends_on` (its others kept, also those outside the plan), or why it cannot be drawn.
+pub fn link(cards: &[Card], from: &str, to: &str) -> Result<Vec<CardId>, String> {
+    let target = cards.iter().find(|c| c.id == to).ok_or_else(|| format!("There is no card {to}."))?;
+    if from == to {
+        return Err("A step cannot wait on itself.".into());
+    }
+    if step_edit(target) == StepEdit::Locked {
+        return Err(format!("#{to} is in {}; what it waits on is settled.", target.column.label().to_lowercase()));
+    }
+    if target.depends_on.iter().any(|d| d == from) {
+        return Err(format!("#{to} already waits on #{from}."));
+    }
+    if reaches(cards, from, to) {
+        return Err(format!("#{from} already waits on #{to}, so this would make a cycle."));
+    }
+    let mut deps = target.depends_on.clone();
+    deps.push(from.to_string());
+    Ok(deps)
+}
+
+/// The board with steps folded into their parent: a card whose parent is on the board is left out.
+pub fn fold(cols: &[Vec<CardId>], cards: &[Card]) -> Vec<Vec<CardId>> {
+    let folded = |id: &CardId| {
+        cards.iter().find(|c| &c.id == id).and_then(|c| c.parent.as_ref()).is_some_and(|p| cards.iter().any(|c| &c.id == p))
+    };
+    cols.iter().map(|col| col.iter().filter(|id| !folded(id)).cloned().collect()).collect()
+}
+
+/// A move target counted on the folded board (`index` within `column`, without `moved`) as the
+/// index the core takes: within the full column, without `moved`. The card lands before the
+/// visible card it was put before, or at the end.
+pub fn unfold_index(full: &[Vec<CardId>], folded: &[Vec<CardId>], moved: &str, column: Column, index: usize) -> usize {
+    let all: Vec<&CardId> = full[column.index()].iter().filter(|c| *c != moved).collect();
+    let shown: Vec<&CardId> = folded[column.index()].iter().filter(|c| *c != moved).collect();
+    shown.get(index).and_then(|before| all.iter().position(|c| c == before)).unwrap_or(all.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +410,89 @@ mod tests {
         assert!(check_depends_on(&cards, Some("c-107"), &["c-107".into()]).unwrap_err().contains("itself"));
         assert!(check_depends_on(&cards, Some("c-107"), &["c-109".into()]).unwrap_err().contains("cycle"));
         assert!(check_depends_on(&cards, None, &["c-999".into()]).unwrap_err().contains("no card"));
+    }
+
+    // The fixture plan: c-111's steps are c-107, c-109, c-110, c-112 and c-113 (done); c-109
+    // waits on c-107 (and c-113), c-112 on c-107 and c-110.
+
+    #[test]
+    fn plans_list_order_and_lay_out_steps() {
+        let cards = fixtures::cards();
+        assert_eq!(ids(children(&cards, "c-111")), ["c-110", "c-112", "c-107", "c-109", "c-113"]);
+        assert_eq!(plan_progress(&cards, "c-111"), Some((1, 5)));
+        assert_eq!(plan_progress(&cards, "c-107"), None);
+        let kids = children(&cards, "c-111");
+        assert_eq!(ids(plan_order(&kids)), ["c-110", "c-107", "c-112", "c-113", "c-109"]);
+        let layout: Vec<(&str, usize, usize)> = plan_layout(&kids).into_iter().map(|(c, col, row)| (c.id.as_str(), col, row)).collect();
+        assert_eq!(layout, [("c-110", 0, 0), ("c-107", 0, 1), ("c-112", 1, 0), ("c-113", 0, 2), ("c-109", 1, 1)]);
+        // A longer chain pushes a step further right: c-110 now waits on c-112.
+        let mut chain = cards.clone();
+        chain.iter_mut().find(|c| c.id == "c-110").unwrap().depends_on = vec!["c-107".into()];
+        chain.iter_mut().find(|c| c.id == "c-112").unwrap().depends_on = vec!["c-110".into()];
+        let kids = children(&chain, "c-111");
+        let cols: Vec<(&str, usize)> = plan_layout(&kids).into_iter().map(|(c, col, _)| (c.id.as_str(), col)).collect();
+        assert!(cols.contains(&("c-107", 0)) && cols.contains(&("c-110", 1)) && cols.contains(&("c-112", 2)), "{cols:?}");
+        // A cycle (stored before the core refused such edits) still lays out every step once.
+        let mut cyc = cards.clone();
+        cyc.iter_mut().find(|c| c.id == "c-107").unwrap().depends_on = vec!["c-109".into()];
+        let kids = children(&cyc, "c-111");
+        let mut laid: Vec<&str> = plan_layout(&kids).into_iter().map(|(c, ..)| c.id.as_str()).collect();
+        laid.sort();
+        assert_eq!(laid, ["c-107", "c-109", "c-110", "c-112", "c-113"]);
+    }
+
+    #[test]
+    fn step_edits_follow_state_and_start_all_skips_waiting_steps() {
+        let cards = fixtures::cards();
+        let card = |id: &str| cards.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(step_edit(card("c-107")), StepEdit::All);
+        assert_eq!(step_edit(card("c-108")), StepEdit::TextAndDeps, "a session was started");
+        assert_eq!(step_edit(card("c-104")), StepEdit::Locked, "in review");
+        assert_eq!(step_edit(card("c-113")), StepEdit::Locked, "done");
+        // c-109 and c-112 wait on open steps; c-113 is done.
+        assert_eq!(ids(startable(&cards, "c-111")), ["c-110", "c-107"]);
+        assert!(startable(&cards, "c-107").is_empty());
+    }
+
+    #[test]
+    fn drawn_arrows_add_a_dependency_or_say_why_not() {
+        let cards = fixtures::cards();
+        // Kept: c-113 (done) and c-107; added: c-110.
+        assert_eq!(link(&cards, "c-110", "c-109").unwrap(), ["c-107", "c-113", "c-110"]);
+        assert!(link(&cards, "c-109", "c-107").unwrap_err().contains("cycle"));
+        assert!(link(&cards, "c-107", "c-109").unwrap_err().contains("already waits"));
+        assert!(link(&cards, "c-107", "c-113").unwrap_err().contains("done"));
+        assert!(link(&cards, "c-107", "c-107").unwrap_err().contains("itself"));
+        assert!(link(&cards, "c-107", "c-999").unwrap_err().contains("no card"));
+    }
+
+    #[test]
+    fn parents_refuse_cycles() {
+        let cards = fixtures::cards();
+        assert!(check_parent(&cards, Some("c-110"), "c-111").is_ok());
+        assert!(check_parent(&cards, Some("c-111"), "c-107").unwrap_err().contains("cycle"));
+        assert!(check_parent(&cards, Some("c-107"), "c-107").unwrap_err().contains("own parent"));
+        assert!(check_parent(&cards, None, "c-999").unwrap_err().contains("no card"));
+        let cand = ids(parent_candidates(&cards, Some("c-111")));
+        assert!(!cand.contains(&"c-111") && !cand.contains(&"c-107") && cand.contains(&"c-101"), "{cand:?}");
+    }
+
+    #[test]
+    fn folded_board_hides_steps_and_moves_land_right() {
+        let cards = fixtures::cards();
+        let full = cols();
+        let folded = fold(&full, &cards);
+        assert_eq!(folded[Column::Backlog.index()], ["c-111"]);
+        assert_eq!(folded[Column::Ready.index()], ["c-108"]);
+        assert_eq!(folded[Column::Done.index()], ["c-114"]);
+        assert_eq!(folded[Column::InProgress.index()], full[Column::InProgress.index()]);
+        // Ready is c-107, c-108, c-109 in full; only c-108 shows.
+        assert_eq!(unfold_index(&full, &folded, "c-102", Column::Ready, 0), 1, "before c-108");
+        assert_eq!(unfold_index(&full, &folded, "c-102", Column::Ready, 1), 3, "at the end");
+        assert_eq!(unfold_index(&full, &folded, "c-108", Column::Ready, 0), 2, "c-108 itself is not counted");
+        // A step whose parent was deleted shows again.
+        let mut orphan = cards.clone();
+        orphan.retain(|c| c.id != "c-111");
+        assert!(fold(&columns(&orphan), &orphan)[Column::Ready.index()].contains(&"c-107".to_string()));
     }
 }

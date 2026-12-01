@@ -62,6 +62,9 @@ Plan limits added the method `usage.limits`.
 Images added `SessionSendParams.images` and `QuickSendParams.images` (`ImageInput`), the
 method `blob.path` (`BlobPathParams` / `BlobPathResult`), `ImageRef` and the `images`
 field of the events `user_message` and `tool_result`.
+Task plans added `Card.parent`, `Card.model` and `Card.effort`, the same three fields on
+`CardCreateParams` and `CardUpdateParams` (`null` clears on update),
+`CardListParams.parent` and the gateway tool `board.plan`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -322,12 +325,12 @@ Most of the time goes to git processes, at about 25 ms each on Windows.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `card.list` | `{project_id, state?}` → `{cards}` | In **board order** (§6). |
+| `card.list` | `{project_id, state?, parent?}` → `{cards}` | In **board order** (§6). With `parent`: only that card's children (its plan), in dependency order (see Plans below). |
 | `card.get` | `{project_id, card_id}` → `Card` | |
-| `card.create` | `{project_id, title, description?, acceptance?, state?, depends_on?}` → `Card` | Default column `backlog`; `done` is refused. Appended at the end of the column. `depends_on`: see Dependencies below. |
-| `card.update` | `{project_id, card_id, title?, description?, acceptance?, depends_on?}` → `Card` | `depends_on` replaces the list (`[]` clears it). |
+| `card.create` | `{project_id, title, description?, acceptance?, state?, depends_on?, parent?, model?, effort?}` → `Card` | Default column `backlog`; `done` is refused. Appended at the end of the column. `depends_on`: see Dependencies below; `parent`, `model`, `effort`: see Plans below. |
+| `card.update` | `{project_id, card_id, title?, description?, acceptance?, depends_on?, parent?, model?, effort?}` → `Card` | `depends_on` replaces the list (`[]` clears it). `parent`, `model`, `effort`: `null` clears them. |
 | **`card.move`** | `{project_id, card_id, state, index?}` → `Card` | Changes column and/or position. Clients act for the user, so `done` is allowed. See §6 for `index`. |
-| `card.delete` | `{project_id, card_id}` → `{}` | Also removes the card from every `depends_on` naming it (each such card gets `card.updated`). |
+| `card.delete` | `{project_id, card_id}` → `{}` | Also removes the card from every `depends_on` naming it and clears `parent` on its children (each such card gets `card.updated`). |
 
 Automatic transitions:
 
@@ -387,6 +390,13 @@ notifications. What an agent may do:
   shows `depends_on` and `blocks` as `id · title · state` lines; `board.focus`,
   `board.include` and reverse-mode adoption of a blocked card succeed with a
   warning naming the open dependencies.
+- Plans (see below): `board.create {parent, model?, effort?}` adds a step to any
+  card's plan, the user's cards included; `board.update {parent?, model?, effort?}`
+  changes them on agent cards (`null` clears). `board.plan {card_id?}` (default: the
+  session's card) reads a plan: one row per child in dependency order with state,
+  `blocked_by`, model, effort and the latest session with its state, plus `n/m done`.
+  `board.list` rows name the parent (`step of <id>`) and a card's own plan progress
+  (`plan: n/m done`); `board.get` shows `parent`, `plan`, `model` and `effort`.
 - No gateway tool sets `done`, deletes a card or edits a card the user wrote.
 
 **Dependencies.** `Card.depends_on` (header key `depends_on: [card-a, card-b]`)
@@ -399,6 +409,19 @@ still dangling (a hand edit) counts as satisfied. Being blocked is advice only: 
 method refuses to start or move a blocked card. Since only the user (`card.move`)
 or a merge sets `done`, agents never see a card become unblocked; the shell tells the
 user which cards a move to `done` unblocked.
+
+**Plans.** `Card.parent` (header key `parent: card-12`) makes a card a step of
+another; a card's *plan* is its children. Setting it refuses (-32602) an unknown card,
+the card itself and any of its descendants (the message names the path). An agent's
+`board.create` / `board.update` also refuses a parent that is done; the user may still
+add steps to it. Deleting a card clears `parent` on its children. A plan's order is the dependency order among
+the children (`depends_on` between them; dependencies on other cards are ignored for
+the order), otherwise board order. Plans may nest. The parent never moves on its own
+because its children are done. `Card.model` (header key `model`) and `Card.effort`
+(header key `effort`) are what `session.start` on the card uses when the session has
+no `model` / `effort` of its own, before the project's `default_model` /
+`default_effort`. An `effort` the core cannot read is kept in the file as written and
+ignored.
 
 ### Working agreement (user-only state in app data, never in the repo)
 
@@ -637,9 +660,9 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
-| `board.list {state?, query?, actionable?}`, `board.get {card_id}` | all | all | read; `actionable`: unblocked `ready` cards only (see Board) |
-| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?}` | all | `work`, `quick` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first |
-| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?}`, `board.move {card_id, state, index?}` | all | `work`, `quick` | agent cards only (see Board) |
+| `board.list {state?, query?, actionable?}`, `board.get {card_id}`, `board.plan {card_id?}` | all | all | read; `actionable`: unblocked `ready` cards only; `board.plan`: a card's children in dependency order (see Board) |
+| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?, parent?, model?, effort?}` | all | `work`, `quick` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first; `parent` the card it is a step of |
+| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?, parent?, model?, effort?}`, `board.move {card_id, state, index?}` | all | `work`, `quick` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
 | `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
 | `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |

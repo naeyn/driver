@@ -471,6 +471,9 @@ impl Inner {
                 created_by_session: Some(session.to_string()),
                 follows: None,
                 depends_on: draft.depends_on.unwrap_or_default(),
+                parent: draft.parent.flatten(),
+                model: draft.model.flatten(),
+                effort: draft.effort.flatten(),
             };
             st.cards.push(card.clone());
             card
@@ -498,6 +501,9 @@ impl Inner {
                 created_by_session: Some(session.to_string()),
                 follows: None,
                 depends_on: draft.depends_on.unwrap_or_default(),
+                parent: draft.parent.flatten(),
+                model: draft.model.flatten(),
+                effort: draft.effort.flatten(),
             };
             st.cards.push(card.clone());
             card
@@ -989,7 +995,7 @@ impl Inner {
     fn reverse_steps(&self, prompt: &str) -> Vec<Step> {
         let short: String = prompt.lines().next().unwrap_or("").chars().take(60).collect();
         let short = if short.trim().is_empty() { "New work".to_string() } else { short.trim().to_string() };
-        let card = |title: String, column: Column, description: &str| CardDraft { title, description_md: description.into(), acceptance_md: String::new(), column: Some(column), depends_on: None };
+        let card = |title: String, column: Column, description: &str| CardDraft { title, description_md: description.into(), acceptance_md: String::new(), column: Some(column), ..Default::default() };
         let mut steps = vec![
             Step::Wait(400),
             Step::Event(TranscriptEvent::UserMessage { id: "u1".into(), text: prompt.to_string() }),
@@ -1312,6 +1318,13 @@ impl CoreClient for MockCore {
         if let Err(e) = crate::model::board::check_depends_on(&self.inner.state.lock().cards, None, &deps) {
             return ready(Err(anyhow::anyhow!(e)));
         }
+        let parent = draft.parent.flatten();
+        if let Some(p) = &parent {
+            if let Err(e) = crate::model::board::check_parent(&self.inner.state.lock().cards, None, p) {
+                return ready(Err(anyhow::anyhow!(e)));
+            }
+        }
+        let model = draft.model.flatten().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
         let id = self.inner.next_id("c");
         let column = draft.column.unwrap_or(Column::Backlog);
         let card = {
@@ -1329,6 +1342,9 @@ impl CoreClient for MockCore {
                 created_by_session: None,
                 follows: None,
                 depends_on: deps,
+                parent,
+                model,
+                effort: draft.effort.flatten(),
             };
             st.cards.push(card.clone());
             card
@@ -1346,12 +1362,26 @@ impl CoreClient for MockCore {
                 return ready(Err(anyhow::anyhow!(e)));
             }
         }
+        if let Some(Some(p)) = &draft.parent {
+            if let Err(e) = crate::model::board::check_parent(&self.inner.state.lock().cards, Some(&id), p) {
+                return ready(Err(anyhow::anyhow!(e)));
+            }
+        }
         self.inner.update_card(&id, |c| {
             c.title = draft.title;
             c.description_md = draft.description_md;
             c.acceptance_md = draft.acceptance_md;
             if let Some(deps) = draft.depends_on {
                 c.depends_on = deps;
+            }
+            if let Some(p) = draft.parent {
+                c.parent = p;
+            }
+            if let Some(m) = draft.model {
+                c.model = m.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            }
+            if let Some(e) = draft.effort {
+                c.effort = e;
             }
         });
         if let Some(column) = draft.column {
@@ -1426,10 +1456,24 @@ impl CoreClient for MockCore {
             return ready(Err(anyhow::anyhow!("unknown card {id}")));
         }
         self.inner.emit(CoreEvent::CardRemoved(id.clone()));
-        // Like the core: the deleted card leaves every `depends_on` naming it.
-        let dependents: Vec<CardId> = self.inner.state.lock().cards.iter().filter(|c| c.depends_on.contains(&id)).map(|c| c.id.clone()).collect();
-        for d in dependents {
-            self.inner.update_card(&d, |c| c.depends_on.retain(|x| x != &id));
+        // Like the core: the deleted card leaves every `depends_on` naming it, and its steps lose
+        // their parent.
+        let touched: Vec<CardId> = self
+            .inner
+            .state
+            .lock()
+            .cards
+            .iter()
+            .filter(|c| c.depends_on.contains(&id) || c.parent.as_ref() == Some(&id))
+            .map(|c| c.id.clone())
+            .collect();
+        for d in touched {
+            self.inner.update_card(&d, |c| {
+                c.depends_on.retain(|x| x != &id);
+                if c.parent.as_ref() == Some(&id) {
+                    c.parent = None;
+                }
+            });
         }
         ready(Ok(()))
     }
@@ -1468,6 +1512,7 @@ impl CoreClient for MockCore {
         let project_effort = inner.state.lock().project.as_ref().and_then(|p| p.settings.default_effort);
         let permission_classifier = request.permission_classifier.unwrap_or(project_classifier)
             && matches!(request.preset, Preset::Pair | Preset::Implementer);
+        let model_choice = Some(request.model.clone()).filter(|m| !m.is_empty() && m != "default").or_else(|| card.as_ref().and_then(|c| c.model.clone()));
         let title = match (&card, reverse) {
             (Some(c), _) => c.title.clone(),
             (None, true) => request.extra_prompt.as_deref().and_then(|p| p.lines().next()).map(|l| l.chars().take(60).collect()).unwrap_or_else(|| "New session".into()),
@@ -1479,9 +1524,10 @@ impl CoreClient for MockCore {
             title: title.clone(),
             backend: request.backend,
             preset: request.preset,
-            model: request.model.clone(),
-            model_choice: Some(request.model.clone()).filter(|m| !m.is_empty() && m != "default"),
-            effort: request.effort.or(project_effort),
+            // Like the core: the session's own choice, then the card's, then the project's.
+            model: model_choice.clone().unwrap_or_else(|| request.model.clone()),
+            model_choice,
+            effort: request.effort.or(card.as_ref().and_then(|c| c.effort)).or(project_effort),
             advisor_model: request.advisor_model.clone().filter(|a| !a.trim().is_empty()),
             state: SessionState::Starting,
             workspace,
@@ -3273,7 +3319,7 @@ impl CoreClient for MockCore {
                     audit::SuggestedCardState::Ready => Column::Ready,
                     audit::SuggestedCardState::Backlog => Column::Backlog,
                 })),
-                depends_on: None,
+                ..Default::default()
             };
             ids.push(inner.init_card(&session, draft));
         }
@@ -3291,7 +3337,7 @@ impl CoreClient for MockCore {
                 description_md: description,
                 acceptance_md: format!("- `.driver/plugins/{}/plugin.toml` validates\n- The plugin activates and its tools answer", s.name),
                 column: Some(Column::Backlog),
-                depends_on: None,
+                ..Default::default()
             };
             ids.push(inner.init_card(&session, draft));
         }

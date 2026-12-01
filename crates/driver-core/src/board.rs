@@ -12,6 +12,9 @@
 //! order: 2048
 //! follows: card-0a1b2c3d
 //! depends_on: [card-9f8e7d6c]
+//! parent: card-5e6f7a8b
+//! model: "sonnet"
+//! effort: high
 //! ---
 //! Free-form description.
 //!
@@ -26,7 +29,7 @@
 
 use std::path::{Path, PathBuf};
 
-use driver_proto::{Author, Card, CardId, CardState, SessionId};
+use driver_proto::{Author, Card, CardId, CardState, Effort, SessionId};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -179,6 +182,9 @@ impl Board {
             order: Some(self.end_of(state, None)?),
             follows: None,
             depends_on: Vec::new(),
+            parent: None,
+            model: None,
+            effort: None,
         };
         self.write(&CardFile {
             card,
@@ -354,17 +360,86 @@ impl Board {
         check_depends_on(&self.list()?, id, deps)
     }
 
-    /// Remove `id` from every card's `depends_on` (the card was deleted). Returns the
-    /// cards it rewrote.
+    /// Remove `id` from every card's `depends_on` and clear `parent` where it names `id`
+    /// (the card was deleted). Returns the cards it rewrote.
     pub fn drop_dependency(&self, id: &CardId) -> CoreResult<Vec<Card>> {
         let mut out = Vec::new();
         for c in self.list()? {
-            if c.depends_on.contains(id) {
-                out.push(self.update(&c.id, |c| c.depends_on.retain(|d| d != id))?);
+            let child = c.parent.as_ref() == Some(id);
+            if c.depends_on.contains(id) || child {
+                out.push(self.update(&c.id, |c| {
+                    c.depends_on.retain(|d| d != id);
+                    if child {
+                        c.parent = None;
+                    }
+                })?);
             }
         }
         Ok(out)
     }
+
+    /// [`check_parent`] against the cards on disk.
+    pub fn check_parent(&self, id: Option<&CardId>, parent: &CardId) -> CoreResult<()> {
+        check_parent(&self.list()?, id, parent)
+    }
+}
+
+/// Validate `parent` as the parent of card `id` (`None`: a card not created yet): it
+/// exists, and it is not `id` or one of `id`'s descendants.
+pub fn check_parent(cards: &[Card], id: Option<&CardId>, parent: &CardId) -> CoreResult<()> {
+    if Some(parent) == id {
+        return Err(CoreError::invalid_params(format!(
+            "parent: {parent} cannot be its own parent"
+        )));
+    }
+    if !cards.iter().any(|c| &c.id == parent) {
+        return Err(CoreError::invalid_params(format!(
+            "parent: there is no card {parent}"
+        )));
+    }
+    // A new card has no children, so it cannot close a cycle.
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let mut chain = vec![parent.clone()];
+    let mut at = parent;
+    while let Some(up) = cards.iter().find(|c| &c.id == at).and_then(|c| c.parent.as_ref()) {
+        if chain.contains(up) {
+            break; // a loop written by hand that does not involve `id`
+        }
+        chain.push(up.clone());
+        if up == id {
+            let path: Vec<&str> = chain.iter().map(|c| c.as_str()).collect();
+            return Err(CoreError::invalid_params(format!(
+                "parent: {parent} would make a cycle ({id} -> {})",
+                path.join(" -> ")
+            )));
+        }
+        at = up;
+    }
+    Ok(())
+}
+
+/// The children of `id` (cards whose `parent` is `id`), in board order.
+pub fn children<'a>(cards: &'a [Card], id: &CardId) -> Vec<&'a Card> {
+    cards.iter().filter(|c| c.parent.as_ref() == Some(id)).collect()
+}
+
+/// `cards` (the children of one card) in dependency order: each card after the ones it
+/// depends on among them, otherwise in the given order. Dependencies on other cards are
+/// ignored; a hand-written cycle keeps the remaining cards in the given order.
+pub fn plan_order<'a>(cards: &[&'a Card]) -> Vec<&'a Card> {
+    let mut out: Vec<&'a Card> = Vec::with_capacity(cards.len());
+    let mut left: Vec<&'a Card> = cards.to_vec();
+    while !left.is_empty() {
+        let ready = left.iter().position(|c| {
+            c.depends_on
+                .iter()
+                .all(|d| !left.iter().any(|o| &o.id == d))
+        });
+        out.push(left.remove(ready.unwrap_or(0)));
+    }
+    out
 }
 
 /// Validate `deps` as the dependencies of card `id` (`None`: a card not created yet):
@@ -540,6 +615,9 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
         order: None,
         follows: None,
         depends_on: Vec::new(),
+        parent: None,
+        model: None,
+        effort: None,
     };
     let mut extra = Vec::new();
     for (k, v) in header {
@@ -570,6 +648,18 @@ pub fn parse(text: &str) -> Result<CardFile, String> {
             "depends_on" => {
                 card.depends_on = parse_list(&v).into_iter().map(CardId::new).collect();
             }
+            "parent" => {
+                let p = unquote(&v);
+                card.parent = (!p.is_empty()).then(|| CardId::new(p));
+            }
+            "model" => {
+                let m = unquote(&v);
+                card.model = (!m.is_empty()).then_some(m);
+            }
+            "effort" => match Effort::parse(&unquote(&v).to_ascii_lowercase()) {
+                Some(e) => card.effort = Some(e),
+                None => extra.push((k, v)), // keep a hand-written value we cannot read
+            },
             _ => extra.push((k, v)),
         }
     }
@@ -629,6 +719,15 @@ pub fn render(cf: &CardFile) -> String {
     if !c.depends_on.is_empty() {
         let deps: Vec<&str> = c.depends_on.iter().map(|d| d.as_str()).collect();
         s.push_str(&format!("depends_on: [{}]\n", deps.join(", ")));
+    }
+    if let Some(p) = &c.parent {
+        s.push_str(&format!("parent: {p}\n"));
+    }
+    if let Some(m) = &c.model {
+        s.push_str(&format!("model: {}\n", quote(m)));
+    }
+    if let Some(e) = c.effort {
+        s.push_str(&format!("effort: {}\n", e.as_str()));
     }
     for (k, v) in &cf.extra {
         s.push_str(&format!("{k}: {v}\n"));
@@ -903,5 +1002,99 @@ mod tests {
         let changed = board.drop_dependency(&a.id).unwrap();
         assert_eq!(changed.len(), 1);
         assert!(board.get(&b.id).unwrap().depends_on.is_empty());
+    }
+
+    #[test]
+    fn parent_model_and_effort_round_trip() {
+        let text = "---\nid: card-2\ntitle: Step\nstate: ready\ncreated: x\nparent: card-1\nmodel: \"sonnet\"\neffort: high\n---\n";
+        let cf = parse(text).unwrap();
+        assert_eq!(cf.card.parent, Some(CardId::new("card-1")));
+        assert_eq!(cf.card.model.as_deref(), Some("sonnet"));
+        assert_eq!(cf.card.effort, Some(Effort::High));
+        assert!(cf.extra.is_empty());
+        let out = render(&cf);
+        assert!(out.contains("parent: card-1\n"), "{out}");
+        assert!(out.contains("model: \"sonnet\"\n"), "{out}");
+        assert!(out.contains("effort: high\n"), "{out}");
+        assert_eq!(parse(&out).unwrap().card, cf.card);
+        // Unset: nothing written. An effort we cannot read is kept as it was.
+        let cf = parse("---\nid: card-3\ntitle: x\nstate: ready\ncreated: x\neffort: Huge\n---\n")
+            .unwrap();
+        assert_eq!(cf.card.effort, None);
+        assert_eq!(cf.extra, [("effort".to_string(), "Huge".to_string())]);
+        let out = render(&cf);
+        assert!(!out.contains("parent") && !out.contains("model"), "{out}");
+        assert!(out.contains("effort: Huge\n"), "{out}");
+    }
+
+    #[test]
+    fn parent_rejects_self_unknown_and_cycles() {
+        let child = |id: &str, parent: Option<&str>| {
+            let mut c = card(id, CardState::Ready, &[]);
+            c.parent = parent.map(CardId::new);
+            c
+        };
+        let cards = vec![
+            child("a", None),
+            child("b", Some("a")),
+            child("c", Some("b")),
+        ];
+        let id = |s: &str| CardId::new(s);
+        let err = |r: CoreResult<()>| r.unwrap_err().to_string();
+        assert!(err(check_parent(&cards, Some(&id("a")), &id("a"))).contains("its own parent"));
+        assert!(err(check_parent(&cards, Some(&id("a")), &id("zz"))).contains("no card zz"));
+        let e = err(check_parent(&cards, Some(&id("a")), &id("c")));
+        assert!(e.contains("cycle (a -> c -> b -> a)"), "{e}");
+        assert!(err(check_parent(&cards, Some(&id("a")), &id("b"))).contains("cycle"));
+        // Fine: a sibling, a new card, moving up a level.
+        assert!(check_parent(&cards, Some(&id("c")), &id("a")).is_ok());
+        assert!(check_parent(&cards, None, &id("c")).is_ok());
+        // A loop already on disk (hand edit) does not hang the check.
+        let looped = vec![child("x", Some("y")), child("y", Some("x")), child("z", None)];
+        assert!(check_parent(&looped, Some(&id("z")), &id("x")).is_ok());
+    }
+
+    #[test]
+    fn plan_order_puts_dependencies_first() {
+        let cards = vec![
+            card("p", CardState::Ready, &[]),
+            card("c", CardState::Ready, &["b", "outside"]),
+            card("a", CardState::Ready, &[]),
+            card("b", CardState::Ready, &["a"]),
+        ];
+        let mut cards = cards;
+        for c in cards.iter_mut().skip(1) {
+            c.parent = Some(CardId::new("p"));
+        }
+        let kids = children(&cards, &CardId::new("p"));
+        let ids = |v: Vec<&Card>| v.into_iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(kids.clone()), ["c", "a", "b"]);
+        assert_eq!(ids(plan_order(&kids)), ["a", "b", "c"]);
+        // A hand-written cycle keeps the given order for what is left.
+        let mut looped = vec![card("x", CardState::Ready, &["y"]), card("y", CardState::Ready, &["x"])];
+        for c in &mut looped {
+            c.parent = Some(CardId::new("p"));
+        }
+        let kids = children(&looped, &CardId::new("p"));
+        assert_eq!(ids(plan_order(&kids)), ["x", "y"]);
+    }
+
+    #[test]
+    fn deleting_a_parent_frees_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new(dir.path());
+        let p = board
+            .create("Plan", "", "", Some(CardState::Ready), Author::User)
+            .unwrap();
+        let s = board
+            .create("Step", "", "", Some(CardState::Ready), Author::Agent)
+            .unwrap();
+        board.check_parent(Some(&s.id), &p.id).unwrap();
+        board.update(&s.id, |c| c.parent = Some(p.id.clone())).unwrap();
+        assert_eq!(board.get(&s.id).unwrap().parent, Some(p.id.clone()));
+        board.delete(&p.id).unwrap();
+        let changed = board.drop_dependency(&p.id).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(board.get(&s.id).unwrap().parent, None);
     }
 }

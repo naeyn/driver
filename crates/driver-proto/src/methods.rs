@@ -547,6 +547,9 @@ pub struct CardListParams {
     /// Only cards in this column.
     #[serde(default)]
     pub state: Option<CardState>,
+    /// Only the children of this card (its plan), in dependency order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<CardId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -574,6 +577,15 @@ pub struct CardCreateParams {
     /// Cards this one depends on (see [`Card::depends_on`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<CardId>,
+    /// The card this one is part of (see [`Card::parent`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<CardId>,
+    /// See [`Card::model`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// See [`Card::effort`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -590,6 +602,16 @@ pub struct CardUpdateParams {
     /// unknown cards and cycles are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depends_on: Option<Vec<CardId>>,
+    /// Sets the card's parent; `null` clears it. Unknown cards, the card itself and
+    /// its descendants are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub parent: Option<Option<CardId>>,
+    /// `null` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub model: Option<Option<String>>,
+    /// `null` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub effort: Option<Option<Effort>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

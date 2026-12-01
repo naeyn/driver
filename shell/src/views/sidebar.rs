@@ -43,6 +43,7 @@ impl Sidebar {
         let active = match (&self.route, &route) {
             (Route::Session(_), Route::Sessions) => true,
             (Route::Review(_), Route::ReviewQueue) => true,
+            (Route::Plan(_), Route::Board) => true,
             (a, b) => a == b,
         };
         let theme = cx.theme();

@@ -70,6 +70,12 @@ pub fn model_options() -> Vec<SharedString> {
     MODELS.iter().map(|m| if *m == "default" { "Default".into() } else { (*m).into() }).collect()
 }
 
+/// "This card asks for …" under the pickers, when the card names a model or effort.
+fn card_run_note(card: &Card) -> Option<String> {
+    let parts: Vec<String> = card.model.iter().map(|m| format!("model {m}")).chain(card.effort.map(|e| format!("effort {}", e.as_str()))).collect();
+    (!parts.is_empty()).then(|| format!("This card asks for {}; \"Default\" keeps that.", parts.join(" and ")))
+}
+
 type Started = Rc<dyn Fn(SessionId, &mut App)>;
 
 pub struct StartSessionForm {
@@ -104,12 +110,18 @@ impl StartSessionForm {
         let settings = store.read(cx).project.as_ref().map(|p| p.settings.clone());
         let preset = settings.as_ref().map_or(Preset::Implementer, |s| s.default_preset);
         let classifier = settings.as_ref().is_some_and(|s| s.permission_classifier);
-        let model_ix = settings.as_ref().and_then(|s| MODELS.iter().position(|m| *m == s.default_model)).unwrap_or(0);
+        // A card's own model and effort come first. A model the picker does not list stays on
+        // "Default", which lets the core apply the card's.
+        let card_model = card.as_ref().and_then(|c| c.model.clone());
+        let model_ix = match card_model.as_deref() {
+            Some(m) => MODELS.iter().position(|x| *x == m).unwrap_or(0),
+            None => settings.as_ref().and_then(|s| MODELS.iter().position(|m| *m == s.default_model)).unwrap_or(0),
+        };
         let backends: Vec<SharedString> = Backend::ALL.iter().map(|b| b.label().into()).collect();
         let backend_ix = settings.as_ref().and_then(|s| Backend::ALL.iter().position(|b| *b == s.default_backend)).unwrap_or(0);
         let backend = cx.new(|cx| SelectState::new(backends, Some(IndexPath::new(backend_ix)), window, cx));
         let model = cx.new(|cx| SelectState::new(model_options(), Some(IndexPath::new(model_ix)), window, cx));
-        let effort_ix = effort_index(settings.as_ref().and_then(|s| s.default_effort));
+        let effort_ix = effort_index(card.as_ref().and_then(|c| c.effort).or_else(|| settings.as_ref().and_then(|s| s.default_effort)));
         let effort = cx.new(|cx| SelectState::new(effort_options(), Some(IndexPath::new(effort_ix)), window, cx));
         let advisor_ix = advisor_index(settings.as_ref().and_then(|s| s.default_advisor_model.as_deref()));
         let advisor = cx.new(|cx| SelectState::new(advisor_options(), Some(IndexPath::new(advisor_ix)), window, cx));
@@ -314,6 +326,7 @@ impl Render for StartSessionForm {
                     .child(v_flex().flex_1().gap_1p5().child(section_label("Effort", cx)).child(Select::new(&self.effort).small()))
                     .child(v_flex().flex_1().gap_1p5().child(section_label("Advisor", cx)).child(Select::new(&self.advisor).small())),
             )
+            .children(self.card.as_ref().and_then(card_run_note).map(|n| div().text_xs().text_color(cx.theme().muted_foreground).child(n)))
             .child(
                 v_flex().gap_1p5().child(section_label("Preset", cx)).child(
                     h_flex()
