@@ -69,6 +69,9 @@ pub struct SessionEntry {
     /// The backend's latest main-conversation message id ([`AdapterEvent::ResumePoint`]),
     /// kept with the turn's checkpoint.
     pub(crate) resume_point: Mutex<Option<String>>,
+    /// The running stop came from this session's orchestrator (`plan.stop`, or the
+    /// orchestrator itself stopping): it is not told about it. Set by every stop.
+    pub(crate) quiet_stop: AtomicBool,
 }
 
 fn kv_compiled(sid: &SessionId) -> String {
@@ -203,6 +206,7 @@ impl SessionEntry {
             classifier_check: AtomicBool::new(false),
             limit_hit: Mutex::new(None),
             resume_point: Mutex::new(None),
+            quiet_stop: AtomicBool::new(false),
         })
     }
 
@@ -296,13 +300,15 @@ impl SessionEntry {
         app.record(
             &self.project,
             Some(&self.id),
-            EventData::SessionStateChanged { from, to, reason },
+            EventData::SessionStateChanged { from, to, reason: reason.clone() },
         );
         g.state = to;
         if to == SessionState::Running {
             g.error = None;
         }
-        self.commit(app, &mut g);
+        let stopping = g.stopping;
+        let rec = self.commit(app, &mut g);
+        crate::plan::on_state(app, &rec, stopping, reason.as_deref());
         true
     }
 
@@ -317,16 +323,20 @@ impl SessionEntry {
     ) {
         let mut g = self.rec.lock().unwrap();
         let from = g.state;
+        let stopping = g.stopping;
         if from != to {
             app.record(
                 &self.project,
                 Some(&self.id),
-                EventData::SessionStateChanged { from, to, reason },
+                EventData::SessionStateChanged { from, to, reason: reason.clone() },
             );
             g.state = to;
         }
         f(&mut g);
-        self.commit(app, &mut g);
+        let rec = self.commit(app, &mut g);
+        if from != to {
+            crate::plan::on_state(app, &rec, stopping, reason.as_deref());
+        }
     }
 
     fn handle(&self) -> Option<Arc<dyn BackendSession>> {
@@ -397,8 +407,14 @@ fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
             w.path
         )),
     }
+    if rec.tool_scope.is_plan() {
+        s.push_str(&format!(
+            "You are the orchestrator of card {}: its plan is the cards whose parent it is (its steps; board.plan lists them in dependency order). You change no files yourself; sessions on the steps do the work. Start a step's session with plan.start (only a direct step that is not blocked, not in review or done and has no open session; a few run at once), read where every step stands with plan.status, answer or redirect a step's idle session with plan.send, and stop one with plan.stop (its work goes to the user's review). You may add, edit and order steps with board.create (parent defaults to your card), board.update and board.move. Agentic Driver tells you in a message when a step's session queues work for review, ends a turn with nothing for review, fails, finishes or waits for the user, and what the user changed in the plan; until then end your turn instead of polling. The user reviews and merges every step's work: you never review, merge or discard it, and no tool sets a card done. A step that waits on another starts once that one is merged (done). Permission requests and questions from steps go to the user, not to you.\n",
+            rec.card_id.as_ref().map_or("?", |c| c.as_str()),
+        ));
+    }
     if rec.tool_scope.is_quick() {
-        s.push_str("This is a quick chat: the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked. When an idea for further work comes up, you may write it down as cards (board.create; board.update and board.move to refine them; split a larger idea into several cards with depends_on between them), but never implement a card here: it waits on the board for a task session. Tell the user which cards you created.\n");
+        s.push_str("This is a quick chat:the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked. When an idea for further work comes up, you may write it down as cards (board.create; board.update and board.move to refine them; split a larger idea into several cards with depends_on between them), but never implement a card here: it waits on the board for a task session. Tell the user which cards you created.\n");
     }
     s.push_str("Every tool call is checked against the project's working agreement; a denied call comes back with a reason. Do not try to work around a denial. Never write to the .driver/ folder (except .driver/plugins/ when you build a plugin) or to Agentic Driver's app data.\n");
     if rec.tool_scope.is_work() {
@@ -426,6 +442,9 @@ pub struct StartOpts {
     pub kv: Vec<(String, String)>,
     /// Images sent with the first message (stored blobs).
     pub images: Vec<ImageRef>,
+    /// The orchestrator starting this session (`plan.start`): set on the record and
+    /// in `session_started`. Never from a client.
+    pub parent_session: Option<SessionId>,
 }
 
 /// `session.start`. `extra` holds the optional fields of the params object that are
@@ -487,12 +506,40 @@ pub async fn start_with(
             "cards: \"create\" needs a prompt",
         ));
     }
-    let preset = agreement::session_preset(
-        &agreement_now,
-        settings.default_preset,
-        params.preset,
-        card.as_ref().map(|c| &c.id),
-    );
+    // An orchestrator is an advisor whatever the card's override or the project's
+    // default preset say: it changes no files.
+    let plan = extra.tool_scope.is_some_and(|t| t.is_plan());
+    let preset = match (plan, params.preset) {
+        (true, p) => p.unwrap_or(Preset::Advisor),
+        (false, p) => agreement::session_preset(
+            &agreement_now,
+            settings.default_preset,
+            p,
+            card.as_ref().map(|c| &c.id),
+        ),
+    };
+    if plan {
+        if card.is_none()
+            || cards.is_some()
+            || params.review_changeset.is_some()
+            || preset != Preset::Advisor
+        {
+            return Err(CoreError::invalid_params(
+                "an orchestrator (tool_scope: plan) is an advisor session on a card",
+            ));
+        }
+        if let Some(c) = &card {
+            if let Some(o) = app.sessions_of(Some(&p.id)).into_iter().find(|o| {
+                let r = o.snapshot();
+                r.tool_scope.is_plan() && r.card_id.as_ref() == Some(&c.id) && !r.state.is_final()
+            }) {
+                return Err(CoreError::invalid_state(format!(
+                    "session {} already runs the plan of {}; stop it first",
+                    o.id, c.id
+                )));
+            }
+        }
+    }
     let quick = extra.tool_scope.is_some_and(|t| t.is_quick());
     if quick
         && (card.is_some()
@@ -723,6 +770,7 @@ pub async fn start_with(
                 pending: true,
                 ..SessionGoal::default()
             }),
+        parent_session: opts.parent_session.clone(),
     };
     let s = SessionEntry::new(p.clone(), rec.clone(), compiled.clone(), Vec::new());
     s.set_compiled(compiled);
@@ -744,6 +792,7 @@ pub async fn start_with(
             card_id: rec.card_id.clone(),
             workspace,
             tool_scope: rec.tool_scope,
+            parent_session: rec.parent_session.clone(),
         },
     );
     s.update(app, |_| {});
@@ -779,6 +828,12 @@ pub async fn start_with(
         }
     }
     if let Some(c) = &card {
+        if plan {
+            first.push_str(&format!(
+                "Run the plan of card {}: read it with board.plan, start the steps that can start with plan.start, then end your turn until news arrives. If the card has no steps yet, split it into steps first (board.create, with depends_on where one step needs another's work).\n\n",
+                c.id
+            ));
+        }
         first.push_str(&board::card_prompt(c));
     }
     if let Some(cs) = &review_cs {
@@ -1344,6 +1399,16 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                     )),
                 ),
             };
+            // What a step's orchestrator hears when this turn ended without queueing.
+            let step_note = match outcome {
+                _ if limit.is_some() => Some("it stopped at a usage limit".to_string()),
+                TurnOutcome::Completed if background_pending > 0 => {
+                    Some("its background tasks are still running".to_string())
+                }
+                TurnOutcome::Completed => None,
+                TurnOutcome::Interrupted => Some("its turn was interrupted".to_string()),
+                TurnOutcome::Error => reason.as_deref().map(|r| format!("its turn failed: {r}")),
+            };
             s.set_state(app, to, reason);
             if let Some((resets_at, limit_type)) = limit {
                 crate::limits::stopped(app, s, resets_at, limit_type);
@@ -1352,6 +1417,11 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                 send_pending_goal(app, s);
             }
             let rec = s.snapshot();
+            if rec.tool_scope.is_plan() {
+                // An orchestrator's turn ended: news that came during it goes out now.
+                app.plan.kick(&s.id);
+            }
+            let step = rec.parent_session.is_some();
             if rec.tool_scope.is_audit_like() {
                 // Audit / init: token gate, audit bookkeeping.
                 crate::audit::on_turn_end(app, s, outcome);
@@ -1384,20 +1454,36 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                     if let Some((n, at)) = checkpoint {
                         crate::review::checkpoint::take(&app, &s, n, at).await;
                     }
-                    if let Err(e) = flow::on_turn_end(&app, &s, final_text.as_deref()).await {
-                        tracing::warn!("session {}: queueing the changeset failed: {e}", s.id);
-                        app.record(
-                            &s.project,
-                            Some(&s.id),
-                            EventData::Error {
-                                message: format!("could not queue the changes for review: {e}"),
-                            },
-                        );
+                    match flow::on_turn_end(&app, &s, final_text.as_deref()).await {
+                        Ok(cs) if step => crate::plan::step_turn_ended(&app, &s, cs.as_ref(), None),
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("session {}: queueing the changeset failed: {e}", s.id);
+                            app.record(
+                                &s.project,
+                                Some(&s.id),
+                                EventData::Error {
+                                    message: format!("could not queue the changes for review: {e}"),
+                                },
+                            );
+                            if step {
+                                let note = format!(
+                                    "its work could not be queued for review: {}",
+                                    util::one_line(&e.to_string(), 200)
+                                );
+                                crate::plan::step_turn_ended(&app, &s, None, Some(note));
+                            }
+                        }
                     }
                     // A target update (accepted proposal) that waited for this turn.
                     crate::review::propagate::drain_pending(&app, &s).await;
                 });
-            } else if rec.workspace.kind == WorkspaceKind::Worktree {
+                return;
+            }
+            if step {
+                crate::plan::step_turn_ended(app, s, None, step_note);
+            }
+            if rec.workspace.kind == WorkspaceKind::Worktree {
                 let (app, s) = (app.clone(), s.clone());
                 tokio::spawn(async move {
                     if let Some((n, at)) = checkpoint {
@@ -1564,6 +1650,23 @@ pub async fn send_with(
             return Err(e);
         }
     };
+    // An orchestrator hears what happened in its plan before any other message: the
+    // news goes first, as its own core message.
+    let mut wire = None;
+    if rec.tool_scope.is_plan() && origin != MessageOrigin::Core {
+        if let Some(news) = crate::plan::take_news(app, s, false) {
+            app.record(
+                &s.project,
+                Some(&s.id),
+                EventData::UserMessage {
+                    text: news.clone(),
+                    origin: MessageOrigin::Core,
+                    images: Vec::new(),
+                },
+            );
+            wire = Some(format!("{news}\n\n{text}"));
+        }
+    }
     app.record(
         &s.project,
         Some(&s.id),
@@ -1573,6 +1676,7 @@ pub async fn send_with(
             images: images.to_vec(),
         },
     );
+    let text = wire.as_deref().unwrap_or(text);
     // A new message supersedes a usage-limit stop (and its armed timer).
     crate::limits::clear(app, s);
     // A message sent while the agent waits for an answer or a permission is queued by
@@ -1762,7 +1866,37 @@ async fn end_process(live: Option<Live>, busy: bool) {
 /// branch at once. If queueing fails the session stays `idle` with the error, and the
 /// worktree is kept. The last update has `stopping: false`. `card_to`: where the
 /// session's cards go when it finishes without work for review (see [`card_destination`]).
+/// An orchestrator takes the open sessions it started on its plan's steps with it: they
+/// stop the same way (their work goes to review, cards without work back to ready).
 pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>, card_to: CardState) -> CoreResult<Session> {
+    let now = stop_one(app, s, card_to, false).await?;
+    if now.tool_scope.is_plan() {
+        for step in app.sessions_of(Some(&s.project.id)) {
+            let r = step.snapshot();
+            if r.parent_session.as_ref() == Some(&s.id) && !r.state.is_final() && !r.stopping {
+                if let Err(e) = stop_one(app, &step, CardState::Ready, true).await {
+                    tracing::warn!("session {}: cannot stop step session {}: {e}", s.id, step.id);
+                }
+            }
+        }
+    }
+    Ok(now)
+}
+
+/// `plan.stop`: [`stop`] a step's session without telling its orchestrator about it.
+pub(crate) async fn stop_for_orchestrator(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+) -> CoreResult<Session> {
+    stop_one(app, s, CardState::Ready, true).await
+}
+
+async fn stop_one(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    card_to: CardState,
+    quiet: bool,
+) -> CoreResult<Session> {
     let rec = s.snapshot();
     if rec.state == SessionState::Finished || (rec.stopping && rec.state != SessionState::TakenOver)
     {
@@ -1778,6 +1912,7 @@ pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>, card_to: CardState) -> 
     // exit is not reported as an error.
     let live = s.take_live();
     permissions::cancel_session(app, &s.project, &s.id, "stopped by the user");
+    s.quiet_stop.store(quiet, Ordering::SeqCst);
     let now = s.update(app, |r| {
         r.stopping = true;
         // A stopped session is not resumed at a usage-limit reset.
@@ -1819,6 +1954,7 @@ async fn finish_stop(
                     r.stopping = false
                 });
                 tracing::info!(session = %s.id, changeset = %cs.id, "stopped; work queued for review");
+                crate::plan::step_stopped(app, s, None);
                 return;
             }
             Ok(_) => {}
@@ -1841,6 +1977,7 @@ async fn finish_stop(
                         r.stopping = false;
                     },
                 );
+                crate::plan::step_stopped(app, s, Some(msg));
                 return;
             }
         }
@@ -1858,6 +1995,7 @@ async fn finish_stop(
     forget_session_kv(s);
     tracing::info!(session = %s.id, project = %s.project.id, "stopped; finished");
     release_card_to(app, s, card_to);
+    crate::plan::step_stopped(app, s, None);
     crate::audit::session_finished(app, s);
 }
 

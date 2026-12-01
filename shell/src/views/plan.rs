@@ -31,6 +31,58 @@ use crate::model::board::{self as model, StepEdit};
 use crate::store::{self, Store};
 use crate::ui_state::UiPrefs;
 
+/// Asks, then starts an orchestrator of `card`'s plan with the project's defaults (the card's model
+/// and effort first): an advisor in the checkout that starts sessions on the steps as they
+/// unblock and follows them. `started` runs on the calling view once the start is sent.
+pub fn confirm_orchestrator<V: 'static>(
+    weak: WeakEntity<V>,
+    store: Entity<Store>,
+    card: Card,
+    started: impl Fn(&mut V, &mut Context<V>) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(settings) = store.read(cx).project.as_ref().map(|p| p.settings.clone()) else { return };
+    let parallel = settings.plan_parallel.unwrap_or(DEFAULT_PLAN_PARALLEL).max(1);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let (weak, store, card, settings, started) = (weak.clone(), store.clone(), card.clone(), settings.clone(), started.clone());
+        alert
+            .title(format!("Orchestrate \"{}\"?", truncate_chars(&card.title, 48)))
+            .description(format!(
+                "An orchestrator session follows this card's plan: it starts a session on each step as the step unblocks \
+                 (at most {parallel} at once, \"Steps at once\" in Settings), adds or changes steps when needed and tells \
+                 you how far it got. It changes no files and never merges: the steps' permission requests and questions \
+                 come to you, and their work waits for your review."
+            ))
+            .ok_text("Start")
+            .show_cancel(true)
+            .centered()
+            .on_ok(move |_, _, cx| {
+                let request = StartSession {
+                    card_id: Some(card.id.clone()),
+                    backend: settings.default_backend,
+                    preset: Preset::Advisor,
+                    model: "default".into(),
+                    effort: None,
+                    advisor_model: settings.default_advisor_model.clone(),
+                    extra_prompt: None,
+                    create_cards: false,
+                    permission_classifier: None,
+                    goal: None,
+                    orchestrate: true,
+                };
+                let (store, started) = (store.clone(), started.clone());
+                weak.update(cx, |v, cx| {
+                    let fut = store.read(cx).core().start_session(request);
+                    store::fire(&store, cx, "Starting the orchestrator", fut);
+                    started(v, cx);
+                })
+                .ok();
+                true
+            })
+    });
+}
+
 const NODE_W: f32 = 200.;
 const NODE_H: f32 = 64.;
 const GAP_X: f32 = 80.;
@@ -593,10 +645,48 @@ impl PlanView {
                                 create_cards: false,
                                 permission_classifier: None,
                                 goal: None,
+                                orchestrate: false,
                             };
                             let fut = this.store.read(cx).core().start_session(request);
                             store::fire(&this.store, cx, "Starting a step", fut);
                         }
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    fn open_orchestrator(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = &self.card else { return };
+        if let Some(s) = model::orchestrator(&self.store.read(cx).sessions, plan).map(|s| s.id.clone()) {
+            cx.emit(Nav::Go(Route::Session(s)));
+        }
+    }
+
+    /// Stop with confirmation: the orchestrator and the step sessions it started stop.
+    fn stop_orchestrator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = &self.card else { return };
+        let Some(id) = model::orchestrator(&self.store.read(cx).sessions, plan).map(|s| s.id.clone()) else { return };
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let weak = weak.clone();
+            let id = id.clone();
+            alert
+                .title("Stop the orchestrator?")
+                .description(
+                    "The orchestrator stops, and so do the step sessions it started. Work a step already finished stays \
+                     queued for review; steps not started stay in the plan.",
+                )
+                .ok_text("Stop")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .centered()
+                .on_ok(move |_, _, cx| {
+                    let id = id.clone();
+                    weak.update(cx, |this, cx| {
+                        let fut = this.store.read(cx).core().stop_session(id, None);
+                        store::fire(&this.store, cx, "Stopping the orchestrator", fut);
                     })
                     .ok();
                     true
@@ -1086,26 +1176,11 @@ impl PlanView {
                 .into_any_element(),
         )
     }
-}
 
-impl Render for PlanView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_positions(cx);
-        self.sync_panel(window, cx);
-        let root = v_flex().size_full().track_focus(&self.focus);
-        let plan = self.card.as_ref().and_then(|id| self.store.read(cx).card(id)).cloned();
-        let Some(plan) = plan else {
-            return root.child(page_header("Plan", None, cx)).child(
-                empty_state(X::Workflow, "This card is gone", "It was deleted, or it belongs to another project.", cx).child(
-                    Button::new("plan-back")
-                        .outline()
-                        .small()
-                        .label("Back to the board")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Board)))),
-                ),
-            );
-        };
-        let (subtitle, startable, up) = {
+    /// The header's buttons, built in a frame of their own: inlined into `render`, they push the debug build past
+    /// the main thread's stack.
+    fn render_header(&self, plan: &Card, cx: &mut Context<Self>) -> AnyElement {
+        let (subtitle, startable, up, orchestrator) = {
             let store = self.store.read(cx);
             let subtitle = match model::plan_progress(&store.cards, &plan.id) {
                 Some((done, all)) => format!("{done}/{all} steps done"),
@@ -1113,7 +1188,8 @@ impl Render for PlanView {
             };
             let startable = model::startable(&store.cards, &plan.id).len();
             let up = plan.parent.as_ref().and_then(|p| store.card(p)).map(|p| (p.id.clone(), p.title.clone()));
-            (subtitle, startable, up)
+            let orchestrator = model::orchestrator(&store.sessions, &plan.id).map(|s| (s.state, s.stopping));
+            (subtitle, startable, up, orchestrator)
         };
         let arranged = !self.positions.is_empty() || self.pan != (0., 0.);
         let mut header = page_header(plan.title.clone(), Some(subtitle.into()), cx).child(
@@ -1144,6 +1220,46 @@ impl Render for PlanView {
                     .on_click(cx.listener(|this, _, _, cx| this.reset_layout(cx))),
             );
         }
+        header = match orchestrator {
+            Some((state, stopping)) => {
+                let label = if stopping { "Orchestrator: stopping".to_string() } else { format!("Orchestrator: {}", state.label().to_lowercase()) };
+                header
+                    .child(pill(label, state_color(state, cx), cx))
+                    .child(
+                        Button::new("plan-orch-open")
+                            .ghost()
+                            .small()
+                            .icon(X::SquareArrowOutUpRight)
+                            .label("Open")
+                            .tooltip("Open the orchestrator's session")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_orchestrator(cx))),
+                    )
+                    .child(
+                        Button::new("plan-orch-stop")
+                            .ghost()
+                            .small()
+                            .icon(X::CircleStop)
+                            .label("Stop")
+                            .disabled(stopping)
+                            .tooltip("Stop the orchestrator and the step sessions it started")
+                            .on_click(cx.listener(|this, _, window, cx| this.stop_orchestrator(window, cx))),
+                    )
+            }
+            None => header.child(
+                Button::new("plan-orchestrate")
+                    .outline()
+                    .small()
+                    .icon(X::Sparkles)
+                    .label("Orchestrate")
+                    .tooltip("Start a session that runs this plan: it starts the steps as they unblock")
+                    .on_click(cx.listener({
+                        let plan = plan.clone();
+                        move |this, _, window, cx| {
+                            confirm_orchestrator(cx.weak_entity(), this.store.clone(), plan.clone(), |_, _| {}, window, cx);
+                        }
+                    })),
+            ),
+        };
         header = header
             .child(
                 Button::new("plan-start-all")
@@ -1163,7 +1279,28 @@ impl Render for PlanView {
                     .label("Add step")
                     .on_click(cx.listener(|this, _, window, cx| this.add_step(window, cx))),
             );
+        header.into_any_element()
+    }
+}
 
+impl Render for PlanView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_positions(cx);
+        self.sync_panel(window, cx);
+        let root = v_flex().size_full().track_focus(&self.focus);
+        let plan = self.card.as_ref().and_then(|id| self.store.read(cx).card(id)).cloned();
+        let Some(plan) = plan else {
+            return root.child(page_header("Plan", None, cx)).child(
+                empty_state(X::Workflow, "This card is gone", "It was deleted, or it belongs to another project.", cx).child(
+                    Button::new("plan-back")
+                        .outline()
+                        .small()
+                        .label("Back to the board")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Board)))),
+                ),
+            );
+        };
+        let header = self.render_header(&plan, cx);
         let has_steps = model::plan_progress(&self.store.read(cx).cards, &plan.id).is_some();
         let body = if has_steps {
             h_flex().flex_1().min_h_0().w_full().child(self.render_field(cx)).children(self.render_panel(cx))

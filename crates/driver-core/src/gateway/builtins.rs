@@ -3,10 +3,14 @@
 //! | tool | presets | scopes | changes |
 //! |---|---|---|---|
 //! | `board.list`, `board.get`, `board.plan` | all | all | nothing |
-//! | `board.create` | all | work, quick | adds an agent-authored card (never `done`), maybe as a step of any card (`parent`); a quick chat's card waits for a task session |
-//! | `board.update`, `board.move` | all | work, quick | only agent-authored cards; never to/from `done` |
+//! | `board.create` | all | work, quick, plan | adds an agent-authored card (never `done`), maybe as a step of any card (`parent`; an orchestrator's default: its card); a quick chat's or orchestrator's card waits for a session |
+//! | `board.update`, `board.move` | all | work, quick, plan | only agent-authored cards; never to/from `done` |
 //! | `board.focus` | advisor, pair, implementer | work | the session's current card |
 //! | `board.include` | advisor, pair, implementer | work | adds a card to the session's work; it moves with the current card |
+//! | `plan.start` | advisor | plan | starts a session on a direct step of the orchestrator's card, as Start would |
+//! | `plan.status` | advisor | plan | nothing |
+//! | `plan.send` | advisor | plan | sends a message to a step's idle session |
+//! | `plan.stop` | advisor | plan | stops a step's session (its work goes to review) |
 //! | `session.info` | all | all | nothing |
 //! | `plugin.list`, `plugin.status` | all | all | nothing |
 //! | `plugin.scaffold` | pair, implementer | work | writes `.driver/plugins/<name>/` in the workspace |
@@ -23,7 +27,9 @@
 //! | `init.submit` | all | init | stores the init outcome for the user to apply |
 //!
 //! The `audit.*`, `init.*` and `instructions.propose` tools live in [`crate::audit`]
-//! ([`crate::audit::tools`]). Audit and init sessions
+//! ([`crate::audit::tools`]), the `plan.*` tools in [`crate::plan`]. Orchestrators
+//! (scope `plan`) have no `board.focus` or `board.include`: they never take a step on
+//! themselves. Audit and init sessions
 //! change nothing on the board: what they find goes through proposals and the init
 //! outcome, which only the user applies.
 //!
@@ -181,6 +187,7 @@ pub fn register(reg: &ToolRegistry) {
         }
     }
     crate::audit::register_tools(reg);
+    crate::plan::register_tools(reg);
 }
 
 fn defs() -> Vec<ToolDef> {
@@ -195,6 +202,8 @@ fn defs() -> Vec<ToolDef> {
     // may write cards for ideas that come up, but never works on them.
     let work = Scopes::Only(vec![ToolScope::Work]);
     let work_or_quick = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]);
+    // Writing cards: also orchestrators, which shape their plan's steps.
+    let card_writers = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick, ToolScope::Plan]);
     vec![
         ToolDef::new(
             "board.list",
@@ -240,7 +249,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_create(&cx, parse(a)?) }),
         )
-        .scopes(work_or_quick.clone()),
+        .scopes(card_writers.clone()),
         ToolDef::new(
             "board.update",
             "Edit the title, description, acceptance notes, dependencies, parent, model or effort of a card an agent created.\ndepends_on replaces the dependencies; add_depends_on and remove_depends_on change them. parent, model and effort: null clears them. Cards the user wrote and done cards cannot be edited.",
@@ -261,7 +270,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_update(&cx, parse(a)?) }),
         )
-        .scopes(work_or_quick.clone()),
+        .scopes(card_writers.clone()),
         ToolDef::new(
             "board.move",
             "Move a card an agent created to ready or backlog (index: position in the column, 0 = top).\nOnly the core moves cards to in_progress or review, and only a merge or the user sets done. To work on a card, use board.focus or board.include. Moving a card this session included takes it out of this session's work.",
@@ -271,7 +280,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { board_move(&cx, parse(a)?) }),
         )
-        .scopes(work_or_quick.clone()),
+        .scopes(card_writers),
         ToolDef::new(
             "board.focus",
             "Make a card this session's current card (it goes to in_progress; the previous one back to ready).\nAn implementer session makes one changeset: switching is refused once its changes are queued for review.",
@@ -662,17 +671,30 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             .map_err(|_| CoreError::invalid_params(format!("follows: there is no card {f}")))?;
     }
     let deps = p.board.check_depends_on(None, &a.depends_on)?;
-    if let Some(parent) = &a.parent {
+    // An orchestrator adds steps to its own card's plan unless it names another parent.
+    let orchestrator = s.snapshot().tool_scope.is_plan();
+    let parent = match (&a.parent, orchestrator) {
+        (Some(x), _) => Some(x.clone()),
+        (None, true) => s.snapshot().card_id,
+        (None, false) => None,
+    };
+    if let Some(parent) = &parent {
         agent_parent(p, None, parent)?;
     }
     let model = a.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
     let _g = ADOPT.lock().unwrap();
     let rec = s.snapshot();
-    // A quick chat writes cards down for task sessions; it never works on them.
+    // A quick chat writes cards down for task sessions; it never works on them. Nor
+    // does an orchestrator: sessions it starts with plan.start do.
     let quick = rec.tool_scope.is_quick();
     if quick && a.this_session {
         return Err(CoreError::invalid_params(
             "a quick chat does not work on cards: create the card without this_session; a task session picks it up",
+        ));
+    }
+    if orchestrator && a.this_session {
+        return Err(CoreError::invalid_params(
+            "an orchestrator does not work on cards itself: create the step without this_session and start it with plan.start",
         ));
     }
     let adopt = rec.cards == Some(CardsMode::Create)
@@ -697,17 +719,17 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             Some(state),
             Author::Agent,
         )?;
-        // Linked to the session that created it (not a quick chat: it never works on
-        // the card) and to the card it follows up.
+        // Linked to the session that created it (not a quick chat or an orchestrator:
+        // they never work on the card) and to the card it follows up.
         let id = c.id.clone();
         p.board
             .update(&id, |c| {
-                if !quick && !c.sessions.contains(&s.id) {
+                if !quick && !orchestrator && !c.sessions.contains(&s.id) {
                     c.sessions.push(s.id.clone());
                 }
                 c.follows = a.follows.clone();
                 c.depends_on = deps;
-                c.parent = a.parent.clone();
+                c.parent = parent.clone();
                 c.model = model;
                 c.effort = a.effort;
             })
@@ -759,6 +781,12 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     }
     if quick {
         msg.push_str(" It waits on the board for a task session; do not start its work in this chat.");
+        return Ok(ToolOutput::text(msg));
+    }
+    if orchestrator {
+        if card.parent == rec.card_id {
+            msg.push_str(" Start its session with plan.start when it can start.");
+        }
         return Ok(ToolOutput::text(msg));
     }
     match &rec.card_id {

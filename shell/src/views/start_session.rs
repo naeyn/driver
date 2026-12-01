@@ -242,6 +242,7 @@ impl StartSessionForm {
             create_cards: self.reverse,
             permission_classifier: classifier_preset(self.preset).then_some(self.classifier),
             goal: self.goal_text().filter(|_| self.goal),
+            orchestrate: false,
         };
         // Enter can reach both the prompt's submit and the dialog's OK in one key press: start once.
         self.starting = true;

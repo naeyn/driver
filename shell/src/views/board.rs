@@ -106,6 +106,20 @@ impl BoardView {
         cx.emit(Nav::Go(Route::Plan(id.to_string())));
     }
 
+    /// Asks, starts an orchestrator of the card's plan and shows the plan.
+    fn orchestrate(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.store.read(cx).card(id).cloned() else { return };
+        let plan = card.id.clone();
+        super::plan::confirm_orchestrator(
+            cx.weak_entity(),
+            self.store.clone(),
+            card,
+            move |_, cx| cx.emit(Nav::Go(Route::Plan(plan.clone()))),
+            window,
+            cx,
+        );
+    }
+
     fn reverse_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(p) = &self.reverse_prompt {
             return p.clone();
@@ -449,6 +463,7 @@ impl BoardView {
         let menu_weak = weak.clone();
         let has_session = card.session_id.is_some();
         let has_plan = progress.is_some();
+        let orchestrating = model::orchestrator(&self.store.read(cx).sessions, &card.id).is_some();
         let parent_plan = parent.map(|p| (p.id.clone(), p.title.clone()));
         let theme = cx.theme();
         div()
@@ -514,6 +529,13 @@ impl BoardView {
                 menu = menu.item(PopupMenuItem::new(if has_plan { "Open plan" } else { "Plan steps…" }).on_click(move |_, _, cx| {
                     w.update(cx, |b, cx| b.open_plan(&i, cx)).ok();
                 }));
+                if has_plan && !orchestrating {
+                    let w = menu_weak.clone();
+                    let i = menu_id.clone();
+                    menu = menu.item(PopupMenuItem::new("Orchestrate plan…").on_click(move |_, window, cx| {
+                        w.update(cx, |b, cx| b.orchestrate(&i, window, cx)).ok();
+                    }));
+                }
                 if let Some((pid, ptitle)) = parent_plan.clone() {
                     let w = menu_weak.clone();
                     let label = format!("Open plan of \"{}\"", truncate_chars(&ptitle, 32));

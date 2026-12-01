@@ -137,7 +137,7 @@ impl Render for SessionsView {
                                     .children(s.branch.clone().map(|b| h_flex().gap_1().child("·").child(Icon::new(X::GitBranch).xsmall()).child(b))),
                             ),
                     )
-                    .child(div().w(px(110.)).text_sm().child(s.preset.label()))
+                    .child(div().w(px(110.)).text_sm().child(s.role_label()))
                     .child(div().w(px(120.)).min_w_0().truncate().text_sm().text_color(muted).child(short_model(&s.model)))
                     .child(div().w(px(100.)).text_sm().text_color(muted).child(s.started.clone()))
                     .child(div().w(px(64.)).text_sm().text_right().font_family(cx.theme().mono_font_family.clone()).child(format!("${:.2}", s.usage.cost_usd)))

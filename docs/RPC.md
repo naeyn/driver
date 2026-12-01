@@ -65,6 +65,10 @@ field of the events `user_message` and `tool_result`.
 Task plans added `Card.parent`, `Card.model` and `Card.effort`, the same three fields on
 `CardCreateParams` and `CardUpdateParams` (`null` clears on update),
 `CardListParams.parent` and the gateway tool `board.plan`.
+Orchestrators added `ToolScope::Plan`, `Session.parent_session`, the `parent_session`
+field of the `session_started` event, `MessageOrigin::Orchestrator`,
+`ProjectSettings.plan_parallel` and the gateway tools `plan.start`, `plan.status`,
+`plan.send` and `plan.stop`.
 
 Backend ids are `claude-code` (Claude Code CLI) and `fake` (tests only). How the core
 drives the Claude CLI is described in `docs/claude-adapter-notes.md`.
@@ -442,7 +446,7 @@ agreement view lists them.
 
 | Method | Params → Result | Notes |
 |---|---|---|
-| `session.start` | `{project_id, card_id?, backend?, preset?, model?, effort?, prompt?, review_changeset?, goal?, cards?, tool_scope?, permission_classifier?}` → `Session` | `effort` (`low|medium|high|xhigh|max`) is the reasoning effort; without it the project's `settings.default_effort` applies, and with neither the backend picks (no `--effort` flag). A backend without `effort_selection` refuses an explicit `effort` with -32602. `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`) picks the gateway tools the session can find (`quick` is refused with -32602: quick chats start with `quick.send`); `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. `goal` (the shell offers the card's acceptance notes) is a condition the agent keeps working toward: see "Goals" below. |
+| `session.start` | `{project_id, card_id?, backend?, preset?, model?, effort?, prompt?, review_changeset?, goal?, cards?, tool_scope?, permission_classifier?}` → `Session` | `effort` (`low|medium|high|xhigh|max`) is the reasoning effort; without it the project's `settings.default_effort` applies, and with neither the backend picks (no `--effort` flag). A backend without `effort_selection` refuses an explicit `effort` with -32602. `cards`, `tool_scope` and `permission_classifier` are `SessionStartExtra` (merge them into the params object, like `InitializeAuth`): `cards: "create"` starts a **reverse-mode** session (below); `tool_scope` (`work` default, `audit`, `init`, `plan`) picks the gateway tools the session can find (`quick` is refused with -32602: quick chats start with `quick.send`; `plan` starts an orchestrator, see "Orchestrators" below); `permission_classifier` overrides the project setting for this session (Pair and Implementer work sessions only; others ignore it; the result is in `Session.permission_classifier`). A free-standing session needs `prompt`. Without `preset`, the card's override in the agreement (`agreement.cards`) applies, else the project's `settings.default_preset`. The chosen preset is in `Session.preset`. Implementers get a worktree at `<data dir>/wt/<project-id>/<short-id>` with branch `driver/<session-id>`. Fails with `SessionCapReached` 1021 or `CheckoutBusy` 1022 (one Pair session per checkout). Fails with `BackendError` 1040 and a message that says what to do when the backend cannot be found (for Claude Code: install it, or fix `DRIVER_CLAUDE_BIN`); the core looks again before refusing, so an install since the core started is picked up. It also asks `claude auth status` first: when Claude Code is not logged in, the start fails the same way (1040, no session is created) with a message that says to run `claude` and `/login`. The check is skipped when credentials come from the environment (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) or a third-party provider is configured, and an older CLI without `auth status` counts as ready. A login that is rejected later still fails the turn with that advice. The first message is the card text plus `prompt`. `goal` (the shell offers the card's acceptance notes) is a condition the agent keeps working toward: see "Goals" below. |
 | `session.list` | `{project_id?, card_id?, include_final?}` → `{sessions}` | Quick chats are left out (`quick.list`). |
 | `session.get` | `{session_id}` → `Session` | |
 | `session.send` | `{session_id, text, images?}` → `Session` | `images` (optional): `[{media_type, data}]`, `data` base64; see "Images" below. `text` may then be empty. Resumes the backend when no process is live, e.g. after a restart. Fails with 1020 when the session is `taken_over` or `finished`, or while `stopping`. |
@@ -555,6 +559,73 @@ starts without a card and creates its own.
 - `Session.cards` stays `create` for the session's lifetime; `card_id` is set once it
   has a card.
 
+### Orchestrators
+
+An orchestrator runs a card's plan (its steps, see Plans under Board): it starts
+sessions on the steps, hears what happens in them and decides what comes next. The
+user still reviews and merges every step's work.
+
+**Start.** `session.start {card_id, tool_scope: "plan"}` starts an Advisor session in
+the checkout. It changes no files and ignores the card's preset override and the
+project's default preset. Refused with
+-32602 without a card, with `cards`, with `review_changeset` or with a preset other
+than `advisor`; with 1020 while another orchestrator of the same card is open ("already
+runs the plan of …; stop it first"). It counts against `session_cap` like any session.
+Its system prompt explains the plan tools, says to end the turn instead of polling,
+and that it never reviews, merges or discards. Its gateway (`ToolScope::Plan`) has the
+read tools, `board.create`, `board.update`, `board.move` (a `board.create` without
+`parent` becomes a step of its card) and the `plan.*` tools; not `board.focus`,
+`board.include` or `instructions.propose`.
+
+**Plan tools** (scope `plan` only):
+
+| Tool | Effect |
+|---|---|
+| `plan.start {card_id, prompt?}` | Starts a session on a direct step of the orchestrator's card, as `session.start` on it would (the card's preset override or the default preset, its `model` and `effort`); `prompt` follows the card text (neutralized like untrusted text). The new session has `parent_session` set to the orchestrator. Refused (an `is_error` result saying why) for a card that is not a direct step, one blocked by a dependency that is not `done`, one in `review` or `done`, one with an open session, when `plan_parallel` steps already run, or at `session_cap`. |
+| `plan.status` | Read: `n/m done` and how many steps run against `plan_parallel`, then per step: state, open dependencies, its latest session (state, preset, `not yours` when the orchestrator did not start it), its changeset in review (state, revision, whether it merges cleanly) and the start of the session's last message (400 characters, neutralized). |
+| `plan.send {card_id, text}` | Sends `text` to the idle session of a step (`user_message` with `origin: orchestrator`). |
+| `plan.stop {card_id}` | Stops a step's session as `session.stop` would: its work goes to review, a card without work back to `ready`. |
+
+`plan.send` and `plan.stop` work only on sessions the orchestrator started; a session
+the user started on a step is refused ("… was not started by this plan; the user runs
+it"). `plan_parallel` (project setting, default 3) counts the orchestrator's open step
+sessions whose card is `in_progress`: a step in review no longer counts.
+
+**News.** The core tells the orchestrator what happens in its plan as one `user_message`
+with `origin: core` ("Agentic Driver: news from your plan (card …):", one line per item;
+step transcripts are not copied). News waits while the orchestrator is busy, stopping or
+stopped by a usage limit, and is delivered when it is idle.
+Items, with the latest item per step session kept:
+
+- a step queued work for review (changeset and revision), or ended a turn with nothing
+  for review;
+- a step failed (with the reason);
+- the user stopped a step's session, merged its work or discarded it (with where the
+  card is now);
+- a step waits for the user (a permission or an answer);
+- the user added, changed (which fields) or removed a step.
+
+The last two do not wake the orchestrator: a wait goes with the next news, and plan
+edits go before the orchestrator's next message, whatever its origin. Stops the
+orchestrator asked for (`plan.stop`, its own stop) are not reported back. News lives
+in memory: a core restart loses what was not delivered (`plan.status` still shows
+where every step stands).
+
+**Rules.**
+
+- Permission requests and questions of step sessions go to the user (inbox), never to
+  the orchestrator.
+- A step waiting on another starts only once that one is `done` (merged or set done by
+  the user).
+- Stopping the orchestrator stops the open sessions it started: their work goes to
+  review, cards without work back to `ready`. Sessions the user started on steps keep
+  running.
+- `usage.summary {session_id}` of an orchestrator includes the sessions it started.
+- A user's `card.update` that changes an `author: agent` card makes it `author: user`;
+  agents can no longer edit it.
+- The user's approval of a plan before the orchestrator starts steps
+  (`plan_approval`) is not built yet.
+
 ### Permissions
 
 | Method | Params → Result | Notes |
@@ -652,7 +723,7 @@ only (another `session_id` fails with `Forbidden` 1050):
 `plugin.<plugin>.<tool>` (source `plugin:<plugin>`); an external MCP server's tools
 are `mcp.<server>.<tool>` (source `mcp:<server>`, see External MCP servers).
 
-**Scopes and presets.** A session's `tool_scope` (`work`, `audit`, `init`) decides
+**Scopes and presets.** A session's `tool_scope` (`work`, `audit`, `init`, `quick`, `plan`) decides
 which tools exist for it at all; a tool outside the scope is never listed and is
 `NotFound`. Within the scope, each tool says which presets may use it; a tool the
 preset may not use is not listed by `find`, and `call` answers "not available to a
@@ -661,8 +732,8 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | Tool | Presets | Scopes | Effect |
 |---|---|---|---|
 | `board.list {state?, query?, actionable?}`, `board.get {card_id}`, `board.plan {card_id?}` | all | all | read; `actionable`: unblocked `ready` cards only; `board.plan`: a card's children in dependency order (see Board) |
-| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?, parent?, model?, effort?}` | all | `work`, `quick` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first; `parent` the card it is a step of |
-| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?, parent?, model?, effort?}`, `board.move {card_id, state, index?}` | all | `work`, `quick` | agent cards only (see Board) |
+| `board.create {title, description?, acceptance?, state?, this_session?, follows?, depends_on?, parent?, model?, effort?}` | all | `work`, `quick`, `plan` | an `author: agent` card in `ready` or `backlog`; reverse mode adopts the first one (see Sessions); `this_session` includes it in the session's work; `follows` names the earlier card it follows up; `depends_on` the cards to finish first; `parent` the card it is a step of (an orchestrator's default: its card) |
+| `board.update {card_id, title?, description?, acceptance?, depends_on?, add_depends_on?, remove_depends_on?, parent?, model?, effort?}`, `board.move {card_id, state, index?}` | all | `work`, `quick`, `plan` | agent cards only (see Board) |
 | `board.focus {card_id}` | advisor, pair, implementer | `work` | switch the session's card (see Board) |
 | `board.include {card_id}` | advisor, pair, implementer | `work` | add a card to the session's work; it moves with the session's card (see Board) |
 | `session.info` | all | all | read: preset, workspace, card, changeset, tool scope, result budget |
@@ -679,6 +750,7 @@ preset may not use is not listed by `find`, and `call` answers "not available to
 | `audit.propose {…ProposalDraft} \| {proposal}` | all | `audit` | validates the draft into a **pending** proposal (`proposal.updated`, inbox item `proposal`). Returns `{id, status: "pending", note, cost}`; an invalid draft, missing evidence or a proposal the user already rejected without new evidence is an `is_error` result "proposal not stored: …". Applies nothing. |
 | `init.history_page {session, line?}` | all | `init` | read: a page of one imported Claude Code transcript (ids from the brief) |
 | `init.submit {cards, done_candidates, proposals, plugin_suggestions}` | all | `init` | validates the findings into the **pending** init outcome (`init.updated`, inbox item `init_outcome`); calling again adds to it. Creates no cards and applies nothing. |
+| `plan.start {card_id, prompt?}`, `plan.status`, `plan.send {card_id, text}`, `plan.stop {card_id}` | all | `plan` | run the steps of the orchestrator's card (see Orchestrators) |
 
 A plugin tool with the MCP annotation `readOnlyHint: true` is open to every preset
 and scope; any other plugin tool only to the editing presets (Pair, Implementer), so
@@ -693,7 +765,9 @@ session reaches them the same way: `instructions.propose` stores a pending propo
 and the `.driver/` files stay denied to its edit tools. Its session instructions and
 the agreement's refusal reasons for those paths name the tool, and the marker file of
 a generated `.claude/skills/` copy says how to propose a change. The board tools that
-write are `work`-only, and no tool moves a card to `done`.
+write are in the `work`, `quick` and `plan` scopes only, and no tool moves a card to
+`done`. The `plan.*` tools start, message and stop sessions as the user's own methods
+would; they never answer a permission or question, review, merge or discard.
 
 **Working agreement.** Gateway calls are checked against agreement rules on the tool
 name `driver:<tool id>`, e.g. `{action = "deny", tool = "driver:plugin.scaffold"}` or
@@ -1175,7 +1249,7 @@ Event `data.type` values:
 
 | Area | Types |
 |---|---|
-| Session lifecycle | `session_started`, `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
+| Session lifecycle | `session_started` (`parent_session?`: the orchestrator that started it), `session_state_changed`, `backend_started` (`resumed`), `backend_exited` (`code` and `error` are both `null` when the core ended the process: stop, take-over, merge, discard, core exit; the real status is in the core log), `backend_init` (`backend_session_id`, `model`, `tools`, `mcp_servers`, …) |
 | Turn content | `user_message` (`origin`, `images?`), `assistant_text`, `thinking`, `tool_call`, `tool_result` (`images?`; see "Images"), `task_started`, `task_finished`, `turn_ended` (`outcome`, `usage`, `terminal_reason`, …; `partial: true` with `terminal_reason: cut_off` when the turn was cut off before the backend's final report, e.g. a killed or crashed process or a core that stopped mid-turn: `usage` is then what the stream had reported so far; `wakeup: true` when the backend started the turn itself because a background task finished, with no user message asking for it (absent otherwise); `error` on a failed turn is a plain-language explanation followed by the backend's own text, e.g. "The API is overloaded (HTTP 529). Try again in a moment. Claude Code said: Overloaded"), `rate_limit` |
 | Permissions | `permission_requested`, `permission_decided`, `permission_cancelled`, `classifier_denied` (`tool_use_id`, `tool_name`, `summary`, `reason?`), `classifier_inactive` (`reason`) |
 | Questions | `question_asked` (`request_id`, `kind`, `tool_name`, `questions`, `plan?`), `question_resolved` (`request_id`, `kind`, `state`, `answers` (when answered), `message?` (skip note or why it was withdrawn)) |
@@ -1197,7 +1271,8 @@ Event `data.type` values:
   tasks, or has a resume armed for a usage-limit reset, and for 2 minutes after; the
   display may still turn off), `review_guide_instructions?` (added to the review guide
   prompt, e.g. what this project's reviewers care about), `settle_command?`,
-  `stop_on_settle?`),
+  `stop_on_settle?`, `plan_parallel?` (how many step sessions an orchestrator runs at
+  once; default 3)),
   `current_branch`,
   `has_commits`, `open`.
   - `settings.audit` (`[audit]` in `project.toml`; every field has a default):
@@ -1218,7 +1293,9 @@ Event `data.type` values:
   `live`, `workspace` (`kind: checkout|worktree`, `path`, `branch`, `base_branch`,
   `base_commit`), `backend_session_id`, `changeset_id`, `usage` (tokens, `cost_usd`,
   `turns`, `partial_turns`), `reported_model`, `background_tasks`, `stalled_until`,
-  `error`, `stopping`, `tool_scope` (`work|audit|init|quick`; omitted when `work`),
+  `error`, `stopping`, `tool_scope` (`work|audit|init|quick|plan`; omitted when `work`),
+  `parent_session` (the orchestrator that started it with `plan.start`; omitted
+  otherwise),
   `effort` (`low|medium|high|xhigh|max`; omitted when the backend decides), `archived`
   (quick chats only: replaced by a newer chat; omitted when `false`),
   `cards` (`create` for a reverse-mode session; omitted otherwise), `token_gate`

@@ -348,7 +348,7 @@ pub async fn start(app: &Arc<App>, params: InitStartParams) -> CoreResult<Sessio
             title: Some("Init: project history".to_string()),
             origin: Some(MessageOrigin::Core),
             kv,
-            images: Vec::new(),
+            ..StartOpts::default()
         },
     )
     .await?;

@@ -654,6 +654,7 @@ impl Inner {
             stopping: false,
             live: true,
             tool_scope: scope,
+            parent_session: None,
             reverse: false,
             token_gate: Some(audit::TokenGateStatus { used_tokens: 0, limit_tokens: limit, pause: false }),
             permission_classifier: false,
@@ -1500,6 +1501,19 @@ impl CoreClient for MockCore {
         let id = inner.next_id("s");
         let card = request.card_id.as_ref().and_then(|cid| inner.state.lock().cards.iter().find(|c| &c.id == cid).cloned());
         let root = inner.state.lock().project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        // Like the core: an orchestrator is an advisor on a card, one open per card.
+        let orchestrate = request.orchestrate && card.is_some();
+        if orchestrate {
+            let running = inner.state.lock().sessions.iter().find(|s| s.is_orchestrator() && s.card_id == request.card_id && !s.state.is_final()).map(|s| s.id.clone());
+            if let Some(o) = running {
+                return ready(Err(anyhow::anyhow!("session {o} already runs the plan of this card; stop it first")));
+            }
+        }
+        let mut request = request;
+        if orchestrate {
+            request.preset = Preset::Advisor;
+            request.permission_classifier = None;
+        }
         let implementer = request.preset == Preset::Implementer;
         let workspace = if implementer {
             dirs::data_dir().unwrap_or_default().join("agentic-driver").join("worktrees").join(&id)
@@ -1540,7 +1554,8 @@ impl CoreClient for MockCore {
             changeset_id: None,
             stopping: false,
             live: true,
-            tool_scope: ToolScope::Work,
+            tool_scope: if orchestrate { ToolScope::Plan } else { ToolScope::Work },
+            parent_session: None,
             reverse,
             token_gate: None,
             permission_classifier,
@@ -1805,6 +1820,7 @@ impl CoreClient for MockCore {
             stopping: false,
             live: true,
             tool_scope: ToolScope::Quick,
+            parent_session: None,
             reverse: false,
             token_gate: None,
             permission_classifier: false,
@@ -3914,6 +3930,7 @@ second line".into(), Some("haiku".into()), Some(Effort::Low), Some("opus".into()
             create_cards: false,
             permission_classifier: None,
             goal: Some("- tests pass\n- docs updated".into()),
+            orchestrate: false,
         };
         let id = smol::block_on(core.start_session(req)).unwrap();
         let s = core.inner.session(&id).unwrap();

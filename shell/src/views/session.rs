@@ -585,7 +585,9 @@ impl SessionView {
         let weak = cx.entity().downgrade();
         // Implementer sessions work in their own worktree (they have a branch); the other presets
         // work in the user's checkout, which a stop never touches.
-        let what = if s.changeset_id.is_some() {
+        let what = if s.is_orchestrator() {
+            "The orchestrator stops, and so do the step sessions it started. Work a step already finished stays queued for review."
+        } else if s.changeset_id.is_some() {
             "The agent process is stopped. Its changeset stays in the review queue."
         } else if s.branch.is_some() {
             "The agent process is stopped. Without a changeset the session finishes and its worktree is removed."
@@ -742,6 +744,7 @@ impl SessionView {
             ToolScope::Audit => "The audit",
             ToolScope::Work => "The session",
             ToolScope::Quick => "The chat",
+            ToolScope::Plan => "The orchestrator",
         };
         if !gate.pause {
             return h_flex()
@@ -1323,7 +1326,7 @@ impl SessionView {
             .min_w_0()
             .child(s.backend.label())
             .child("·")
-            .child(s.preset.label())
+            .child(s.role_label())
             .child("·")
             .child(s.model.clone())
             .children(s.effort.map(|e| h_flex().gap_1().child("·").child(format!("effort {}", e.as_str()))))

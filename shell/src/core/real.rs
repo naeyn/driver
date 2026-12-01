@@ -1172,11 +1172,14 @@ impl CoreClient for RealCore {
     fn start_session(&self, request: StartSession) -> CoreResult<SessionId> {
         let inner = self.inner.clone();
         async move {
+            // An orchestrator is always an advisor; the core refuses any other preset.
+            let orchestrate = request.orchestrate && request.card_id.is_some();
+            let preset = if orchestrate { Preset::Advisor } else { request.preset };
             let params = m::SessionStartParams {
                 project_id: inner.project_id()?,
                 card_id: request.card_id.map(Into::into),
                 backend: Some(p::ids::BackendId::claude_code()),
-                preset: Some(cv::preset_to_proto(request.preset)),
+                preset: Some(cv::preset_to_proto(preset)),
                 model: model_param(&request.model),
                 effort: request.effort,
                 // Always explicit: "" is no advisor, even when the project has a default.
@@ -1186,14 +1189,14 @@ impl CoreClient for RealCore {
                 goal: request.goal.filter(|g| !g.trim().is_empty()),
             };
             let reverse = request.create_cards && params.card_id.is_none();
-            let s = if reverse || request.permission_classifier.is_some() {
-                // Reverse mode and the classifier choice ride along in the params object
-                // (gateway::SessionStartExtra).
+            let s = if reverse || orchestrate || request.permission_classifier.is_some() {
+                // Reverse mode, the orchestrator scope and the classifier choice ride along in
+                // the params object (gateway::SessionStartExtra).
                 let mut v = serde_json::to_value(&params)?;
                 let extra = p::gateway::SessionStartExtra {
-                    cards: reverse.then_some(p::gateway::CardsMode::Create),
-                    tool_scope: None,
-                    permission_classifier: request.permission_classifier,
+                    cards: (reverse && !orchestrate).then_some(p::gateway::CardsMode::Create),
+                    tool_scope: orchestrate.then_some(ToolScope::Plan),
+                    permission_classifier: request.permission_classifier.filter(|_| !orchestrate),
                 };
                 if let (Some(obj), Value::Object(more)) = (v.as_object_mut(), serde_json::to_value(&extra)?) {
                     obj.extend(more);

@@ -36,6 +36,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         commit_accepted_proposals: s.commit_accepted_proposals,
         usage_limit_action: s.usage_limit_action,
         keep_awake: s.keep_awake,
+        plan_parallel: s.plan_parallel,
     }
 }
 
@@ -60,6 +61,7 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.commit_accepted_proposals = s.commit_accepted_proposals;
     out.usage_limit_action = s.usage_limit_action;
     out.keep_awake = s.keep_awake;
+    out.plan_parallel = s.plan_parallel.filter(|n| *n > 0);
     out
 }
 
@@ -204,6 +206,7 @@ pub fn session(s: &p::session::Session, pending_permission: Option<InboxId>) -> 
         stopping: s.stopping,
         live: s.live,
         tool_scope: s.tool_scope,
+        parent_session: s.parent_session.as_ref().map(|p| p.0.clone()),
         reverse: s.cards.is_some(),
         token_gate: s.token_gate,
         permission_classifier: s.permission_classifier,
@@ -299,6 +302,7 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
                 MessageOrigin::HandBack => format!("(handed back)\n{text}"),
                 MessageOrigin::UpdateRequest => format!("(update requested)\n{text}"),
                 MessageOrigin::Core => format!("(from the core)\n{text}"),
+                MessageOrigin::Orchestrator => format!("(from the orchestrator)\n{text}"),
             };
             let id = format!("u{seq}");
             let mut out = vec![TranscriptEvent::UserMessage { id: id.clone(), text }];

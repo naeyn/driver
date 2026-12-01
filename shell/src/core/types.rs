@@ -170,6 +170,9 @@ pub struct ProjectSettings {
     pub usage_limit_action: LimitAction,
     /// The computer does not go to sleep while sessions work (or wait to resume at a reset).
     pub keep_awake: bool,
+    /// Most step sessions an orchestrator runs at once; `None`: the core's default
+    /// (`DEFAULT_PLAN_PARALLEL`).
+    pub plan_parallel: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,8 +411,11 @@ pub struct Session {
     /// A backend process is running for the session right now (an idle session with a live
     /// process just waits for the next message; Resume is for one without).
     pub live: bool,
-    /// Which gateway tools the session can find (audit and init sessions see their own set).
+    /// Which gateway tools the session can find (audit and init sessions see their own set;
+    /// `Plan`: an orchestrator of its card's plan).
     pub tool_scope: ToolScope,
+    /// The orchestrator that started this step session (`plan.start`).
+    pub parent_session: Option<SessionId>,
     /// Reverse mode: the session creates its own cards from the prompt.
     pub reverse: bool,
     /// Token budget of an audit or import session; `pause` set: it waits for Continue / Stop.
@@ -427,6 +433,16 @@ pub struct Session {
 impl Session {
     pub fn is_quick(&self) -> bool {
         self.tool_scope == ToolScope::Quick
+    }
+
+    /// An orchestrator: it runs its card's plan by starting step sessions.
+    pub fn is_orchestrator(&self) -> bool {
+        self.tool_scope == ToolScope::Plan
+    }
+
+    /// What the session lists call it: its preset, or "Orchestrator" (an advisor that runs a plan).
+    pub fn role_label(&self) -> &'static str {
+        if self.is_orchestrator() { "Orchestrator" } else { self.preset.label() }
     }
 
     /// "Edit from here" is offered on its user messages: an implementer in its own worktree
@@ -475,6 +491,8 @@ pub struct StartSession {
     /// A goal the agent keeps working toward (`/goal`, sent after the first turn); the form
     /// offers the card's acceptance notes.
     pub goal: Option<String>,
+    /// Start an orchestrator of the card's plan (`tool_scope: plan`, always Advisor).
+    pub orchestrate: bool,
 }
 
 
@@ -1017,7 +1035,7 @@ pub struct RunSpec {
 
 /// The sample settings for audits and context limits.
 pub use driver_proto::audit::AuditSettings;
-pub use driver_proto::project::DEFAULT_MAX_TOOL_RESULT_TOKENS;
+pub use driver_proto::project::{DEFAULT_MAX_TOOL_RESULT_TOKENS, DEFAULT_PLAN_PARALLEL};
 pub use driver_proto::methods::{InitState, InitStatusInfo};
 /// `usage.summary`: where context tokens went, per project or per session.
 pub use driver_proto::methods::{UsageBudget, UsageShare, UsageShareKind, UsageSummary, UsageToolRow};

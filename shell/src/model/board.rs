@@ -1,6 +1,6 @@
 //! Board layout and keyboard navigation/moving. Pure.
 
-use crate::core::{Card, CardId, Column};
+use crate::core::{Card, CardId, Column, Session};
 
 /// Card ids per column, ordered by rank.
 pub fn columns(cards: &[Card]) -> Vec<Vec<CardId>> {
@@ -285,6 +285,12 @@ pub fn startable<'a>(cards: &'a [Card], parent: &str) -> Vec<&'a Card> {
     plan_order(&children(cards, parent)).into_iter().filter(|c| step_edit(c) == StepEdit::All && blocked_by(cards, c).is_empty()).collect()
 }
 
+/// The orchestrator running a card's plan: a session on the card in the plan scope that has not
+/// ended. The core allows one at a time.
+pub fn orchestrator<'a>(sessions: &'a [Session], card: &str) -> Option<&'a Session> {
+    sessions.iter().find(|s| s.is_orchestrator() && s.card_id.as_deref() == Some(card) && !s.state.is_final())
+}
+
 /// An arrow drawn from `from` to `to` in a plan: `to` waits on `from`. Returns `to`'s new
 /// `depends_on` (its others kept, also those outside the plan), or why it cannot be drawn.
 pub fn link(cards: &[Card], from: &str, to: &str) -> Result<Vec<CardId>, String> {
@@ -452,6 +458,19 @@ mod tests {
         // c-109 and c-112 wait on open steps; c-113 is done.
         assert_eq!(ids(startable(&cards, "c-111")), ["c-110", "c-107"]);
         assert!(startable(&cards, "c-107").is_empty());
+    }
+
+    #[test]
+    fn a_plans_orchestrator_is_its_open_plan_scope_session() {
+        use crate::core::{SessionState, ToolScope};
+        let mut sessions = fixtures::sessions();
+        sessions[0].card_id = Some("c-111".into());
+        assert!(orchestrator(&sessions, "c-111").is_none(), "a work session on the card is not one");
+        sessions[0].tool_scope = ToolScope::Plan;
+        assert_eq!(orchestrator(&sessions, "c-111").map(|s| s.id.as_str()), Some(sessions[0].id.as_str()));
+        assert!(orchestrator(&sessions, "c-107").is_none(), "another card's");
+        sessions[0].state = SessionState::Finished;
+        assert!(orchestrator(&sessions, "c-111").is_none(), "ended");
     }
 
     #[test]

@@ -45,6 +45,7 @@ pub mod logging;
 pub mod notify;
 pub mod paths;
 pub mod permissions;
+pub mod plan;
 pub mod plugins;
 pub mod procs;
 pub mod project;

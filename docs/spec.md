@@ -561,9 +561,23 @@ Stopping the orchestrator stops its running children, and their work goes to rev
 
 Assumed until vetoed: the orchestrator does not edit code itself. It runs as an Advisor in the checkout and only reads. At most three children run at once per orchestrator (project setting plan_parallel).
 
-Assumed until vetoed: an optional gate, off by default. With plan_approval on, plan.start is refused until you press "Approve plan" on the parent. Editing the plan afterwards needs no new approval.
+Assumed until vetoed: an optional gate, off by default. With plan_approval on, plan.start is refused until you press "Approve plan" on the parent. Editing the plan afterwards needs no new approval. Not built yet: there is no plan_approval setting, and plan.start never waits for an approval.
 
 Each child lands in the review queue on its own, like any changeset. An implementer's worktree branches from the checkout's current branch when the session starts, so a child sees a sibling's work only after that sibling is merged. Only independent children run in parallel: a child that depends on another starts after you have merged the first. That is the cost of separate reviews. Folding children into one plan branch that you review once is step 4 below.
+As built, the core differs from or adds to the text above in these points (RPC reference: "Orchestrators"):
+The plan scope has the read tools, board.create, board.update and board.move, but not board.focus or board.include: the orchestrator never works on a card itself. A board.create without parent makes a child of the orchestrator's card.
+
+plan.send and plan.stop reach only sessions the orchestrator started. A session you started on a child stays yours; plan.status marks it "not yours".
+
+plan_parallel counts the orchestrator's children that are in progress. A child in review no longer counts.
+
+Notices say: a child queued work for review (changeset and revision); it ended a turn with nothing for review; it failed; you stopped it, merged its work or discarded it, with where its card is now; it waits for you; you added, changed or removed a child. A wait and your plan edits do not wake the orchestrator: a wait goes with the next notice, edits go before its next message. Stops the orchestrator asked for are not reported back to it.
+
+Notices live in memory. A core restart loses those not delivered yet; plan.status still shows where every child stands.
+
+Any card.update of yours that changes an agent's card makes it author: user.
+
+Stopping the orchestrator stops the children it started. Their work goes to review, and a child without work goes back to ready. Sessions you started on children keep running.
 Project workflows
 This part is provisional. A project may define its stages in .driver/workflow.toml. Without the file, the board shows today's five columns.
 Stages sit on top of the five card states, which stay the core's anchors. The core keeps moving Card.state on its events exactly as today, and every stage names the state it belongs to. A card gains stage (header key). On the board its column is its stage, grouped under the stage's state. A stage is also a bundle of defaults for sessions started in it.
@@ -667,9 +681,9 @@ No new tool reviews, merges, discards or sets done.
 An agent's board.create {parent} may name any card that is not done. Adding a child does not change the parent card.
 
 Build order and open questions
-parent, model and effort on cards, children on the board, and the plan graph, first as a view and then as an editor.
+parent, model and effort on cards, children on the board, and the plan graph, first as a view and then as an editor. Built.
 
-Orchestrator sessions: the plan scope, the plan.* tools, notices, usage counted under the orchestrator, and stopping children with it.
+Orchestrator sessions: the plan scope, the plan.* tools, notices, usage counted under the orchestrator, and stopping children with it. Built, except plan_approval.
 
 Project workflows, in the same editor.
 

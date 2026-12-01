@@ -82,8 +82,12 @@ pub enum MessageOrigin {
     HandBack,
     /// Request to rebase onto the moved base branch.
     UpdateRequest,
-    /// Sent by the core itself (e.g. continue after a rate-limit reset).
+    /// Sent by the core itself (e.g. continue after a rate-limit reset, or what changed
+    /// in an orchestrator's plan).
     Core,
+    /// Sent by the orchestrator session that started this one (`plan.start`'s prompt,
+    /// `plan.send`).
+    Orchestrator,
 }
 
 /// How a turn ended.
@@ -124,6 +128,10 @@ pub enum EventData {
         /// chats are mined for signals but not counted for session-count hints.
         #[serde(default, skip_serializing_if = "ToolScope::is_work")]
         tool_scope: ToolScope,
+        /// The orchestrator that started this session (`plan.start`): usage of this
+        /// session also counts under it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session: Option<SessionId>,
     },
     SessionStateChanged {
         from: SessionState,

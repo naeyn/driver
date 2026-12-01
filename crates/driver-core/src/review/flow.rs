@@ -973,6 +973,9 @@ pub async fn approve(app: &Arc<App>, params: ReviewApproveParams) -> CoreResult<
     let cid = cs.id.clone();
     inbox::resolve_where(app, &p, "merged", |i| i.changeset_id.as_ref() == Some(&cid));
     move_cs_cards(app, &p, &cs, CardState::Done, "changeset merged");
+    if let Some(s) = &session {
+        crate::plan::step_closed(app, s, &cs, true);
+    }
     retest(app, &p, &cs.base_branch, Some(&cs.id)).await;
     Ok(cs)
 }
@@ -1123,6 +1126,9 @@ pub async fn discard(app: &Arc<App>, params: ReviewDiscardParams) -> CoreResult<
         i.changeset_id.as_ref() == Some(&cid)
     });
     move_cs_cards(app, &p, &cs, card_to, "changeset discarded");
+    if let Some(s) = &session {
+        crate::plan::step_closed(app, s, &cs, false);
+    }
     Ok(cs)
 }
 

@@ -39,6 +39,10 @@ pub enum ToolScope {
     /// Quick chats (`quick.*`): a light conversation in the user's checkout. The work
     /// tools minus the board tools that create, change or focus cards.
     Quick,
+    /// Orchestrators: an advisor session on a card with a plan, which starts, watches,
+    /// messages and stops sessions on the plan's steps (`plan.*`). The work tools minus
+    /// `board.focus` and `board.include` (it never takes a step on itself).
+    Plan,
 }
 
 impl ToolScope {
@@ -48,7 +52,11 @@ impl ToolScope {
             ToolScope::Audit => "audit",
             ToolScope::Init => "init",
             ToolScope::Quick => "quick",
+            ToolScope::Plan => "plan",
         }
+    }
+    pub fn is_plan(&self) -> bool {
+        *self == ToolScope::Plan
     }
     pub fn is_work(&self) -> bool {
         *self == ToolScope::Work

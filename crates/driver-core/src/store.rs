@@ -135,6 +135,19 @@ impl Store {
         Ok(n as u32)
     }
 
+    /// The session's latest event of `kind` (e.g. `assistant_text`), if any.
+    pub fn last_of_kind(&self, session: &SessionId, kind: &str) -> CoreResult<Option<EventData>> {
+        let conn = self.conn.lock().unwrap();
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM events WHERE session_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![session.as_str(), kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.and_then(|d| serde_json::from_str(&d).ok()))
+    }
+
     /// Events with `seq > after_seq`, oldest first.
     pub fn query(
         &self,

@@ -52,6 +52,7 @@ pub fn project(root: &Path) -> ProjectInfo {
             commit_accepted_proposals: true,
             usage_limit_action: LimitAction::Off,
             keep_awake: true,
+            plan_parallel: None,
         },
         has_commits: true,
     }
@@ -142,6 +143,7 @@ fn session(id: &str, card: Option<&str>, title: &str, preset: Preset, state: Ses
         stopping: false,
         live: true,
         tool_scope: ToolScope::Work,
+        parent_session: None,
         reverse: false,
         token_gate: None,
         permission_classifier: false,

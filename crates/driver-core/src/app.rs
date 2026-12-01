@@ -102,6 +102,8 @@ pub struct App {
     stopped_tx: watch::Sender<bool>,
     /// `usage.limits` answers by backend (see [`crate::usage::limits`]).
     pub plan_limits: crate::usage::PlanCache,
+    /// News for orchestrator sessions (see [`crate::plan`]).
+    pub plan: crate::plan::Notices,
 }
 
 const KV_AGREEMENT_JSON: &str = "agreement.json";
@@ -138,6 +140,7 @@ impl App {
             shutdown_tx,
             stopped_tx,
             plan_limits: Default::default(),
+            plan: crate::plan::Notices::new(),
         })
     }
 
@@ -153,6 +156,7 @@ impl App {
             }
         }
         crate::awake::start(self);
+        crate::plan::start(self);
         // Hourly retention pruning.
         let app = Arc::downgrade(self);
         let mut stop = self.shutdown_rx();

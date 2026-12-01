@@ -17,7 +17,7 @@
 //! its sessions. Panel calls and reads come from the user's panels, not an agent's
 //! context, and are left out.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,9 @@ pub const KINDS: [&str; 4] = [
 /// Folds events (in `seq` order) into a [`UsageSummary`].
 pub struct Summarizer {
     session: Option<SessionId>,
+    /// With `session`: it and the sessions it started as an orchestrator (their
+    /// `session_started` names it as parent), found as the events go by.
+    scope: HashSet<SessionId>,
     /// Standing tokens of the project's skills, paid once per session.
     skill_tokens: u64,
     max_tool_result_tokens: u32,
@@ -64,6 +67,7 @@ pub struct Summarizer {
 impl Summarizer {
     pub fn new(session: Option<SessionId>, skill_tokens: u64, max_tool_result_tokens: u32) -> Self {
         Summarizer {
+            scope: session.iter().cloned().collect(),
             session,
             skill_tokens,
             max_tool_result_tokens,
@@ -86,8 +90,17 @@ impl Summarizer {
             self.instructions_now = *est_tokens;
             return;
         }
-        if self.session.is_some() && e.session_id != self.session {
-            return;
+        if self.session.is_some() {
+            let Some(sid) = &e.session_id else { return };
+            if let EventData::SessionStarted { parent_session: Some(parent), .. } = &e.data {
+                // A step session counts under the orchestrator that started it.
+                if self.scope.contains(parent) {
+                    self.scope.insert(sid.clone());
+                }
+            }
+            if !self.scope.contains(sid) {
+                return;
+            }
         }
         match &e.data {
             EventData::SessionStarted { .. } => {
@@ -494,5 +507,46 @@ mod tests {
         assert_eq!(s.budget.spilled, 0);
         assert_eq!(s.totals.input_tokens, 1000);
         assert_eq!(s.totals.turns, 2);
+    }
+
+    #[test]
+    fn orchestrator_summary_counts_its_steps() {
+        let step = |seq: i64, s: &str, parent: &str| {
+            ev(
+                seq,
+                Some(s),
+                json!({"type": "session_started", "backend": "fake", "preset": "implementer",
+                       "workspace": {"kind": "worktree", "path": "/wt"}, "parent_session": parent}),
+            )
+        };
+        let mut events = events();
+        events.extend([
+            started(20, "s-o"),
+            turn(21, "s-o", 100, 0.1),
+            step(22, "s-c", "s-o"),
+            turn(23, "s-c", 300, 0.2),
+            // Started by another orchestrator: not counted.
+            step(24, "s-x", "s-a"),
+            turn(25, "s-x", 700, 0.4),
+            usage(26, "s-c", "call", "board.list", "builtin", 10, 50, None),
+        ]);
+        let fold = |session: &str| {
+            let mut acc = Summarizer::new(Some(SessionId::new(session)), 20, 10_000);
+            for e in &events {
+                acc.add(e);
+            }
+            acc.finish()
+        };
+        let o = fold("s-o");
+        assert_eq!(o.sessions, 2);
+        assert_eq!(o.totals.input_tokens, 400);
+        assert_eq!(o.totals.turns, 2);
+        assert_eq!(share_of(&o, UsageShareKind::Results, Some("builtin")), 50);
+        // The step's own view is only the step.
+        let c = fold("s-c");
+        assert_eq!((c.sessions, c.totals.input_tokens), (1, 300));
+        // s-a started s-x, so s-a's view holds both.
+        let a = fold("s-a");
+        assert_eq!((a.sessions, a.totals.input_tokens), (2, 1700));
     }
 }

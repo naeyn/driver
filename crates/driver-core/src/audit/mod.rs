@@ -971,7 +971,7 @@ pub async fn start(app: &Arc<App>, params: AuditStartParams) -> CoreResult<Sessi
             title: Some(title),
             origin: Some(MessageOrigin::Core),
             kv,
-            images: Vec::new(),
+            ..StartOpts::default()
         },
     )
     .await?;

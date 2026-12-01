@@ -286,6 +286,7 @@ impl Render for WelcomeView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumKey {
     SessionCap,
+    PlanParallel,
     MaxToolResult,
     HintEvery,
     SkillUnused,
@@ -293,11 +294,13 @@ enum NumKey {
 }
 
 impl NumKey {
-    const ALL: [NumKey; 5] = [NumKey::SessionCap, NumKey::MaxToolResult, NumKey::HintEvery, NumKey::SkillUnused, NumKey::TokenLimit];
+    const ALL: [NumKey; 6] =
+        [NumKey::SessionCap, NumKey::PlanParallel, NumKey::MaxToolResult, NumKey::HintEvery, NumKey::SkillUnused, NumKey::TokenLimit];
 
     fn spec(self) -> NumSpec {
         match self {
             NumKey::SessionCap => NumSpec { min: 1, max: 64 },
+            NumKey::PlanParallel => NumSpec { min: 1, max: 64 },
             NumKey::MaxToolResult => NumSpec { min: 0, max: 1_000_000 },
             NumKey::HintEvery => NumSpec { min: 0, max: 1_000 },
             NumKey::SkillUnused => NumSpec { min: 1, max: 10_000 },
@@ -309,6 +312,7 @@ impl NumKey {
         let d = AuditSettings::default();
         match self {
             NumKey::SessionCap => "No cap".into(),
+            NumKey::PlanParallel => fmt_number(DEFAULT_PLAN_PARALLEL as u64),
             NumKey::MaxToolResult => fmt_number(DEFAULT_MAX_TOOL_RESULT_TOKENS as u64),
             NumKey::HintEvery => fmt_number(d.hint_every_sessions as u64),
             NumKey::SkillUnused => fmt_number(d.skill_unused_sessions as u64),
@@ -319,6 +323,7 @@ impl NumKey {
     fn get(self, s: &ProjectSettings) -> Option<u64> {
         match self {
             NumKey::SessionCap => s.session_cap.map(u64::from),
+            NumKey::PlanParallel => s.plan_parallel.map(u64::from),
             NumKey::MaxToolResult => s.max_tool_result_tokens.map(u64::from),
             NumKey::HintEvery => Some(s.audit.hint_every_sessions.into()),
             NumKey::SkillUnused => Some(s.audit.skill_unused_sessions.into()),
@@ -332,6 +337,7 @@ impl NumKey {
         let small = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         match self {
             NumKey::SessionCap => s.session_cap = v.map(small),
+            NumKey::PlanParallel => s.plan_parallel = v.map(small),
             NumKey::MaxToolResult => s.max_tool_result_tokens = v.map(small),
             NumKey::HintEvery => s.audit.hint_every_sessions = v.map(small).unwrap_or(d.hint_every_sessions),
             NumKey::SkillUnused => s.audit.skill_unused_sessions = v.map(small).unwrap_or(d.skill_unused_sessions),
@@ -768,6 +774,15 @@ impl Render for SettingsView {
                         "Sessions at once",
                         Some("Most sessions of this project with a running agent. Empty: no cap.".into()),
                         self.num_field(NumKey::SessionCap, "sessions", cx),
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Steps at once",
+                        Some(format!(
+                            "Most steps an orchestrator keeps in progress; steps in review do not count. Empty: {}.",
+                            DEFAULT_PLAN_PARALLEL
+                        )),
+                        self.num_field(NumKey::PlanParallel, "steps", cx),
                         cx,
                     ))
                     .child(Self::row(

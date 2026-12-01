@@ -125,7 +125,15 @@ pub struct ProjectSettings {
     /// still running from the worktree (dev servers, watchers). Default `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_on_settle: bool,
+    /// Most step sessions one orchestrator (`tool_scope: plan`) runs at once: steps
+    /// in progress whose session is not finished. `None`: [`DEFAULT_PLAN_PARALLEL`].
+    /// They also count against [`Self::session_cap`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_parallel: Option<u32>,
 }
+
+/// Default of [`ProjectSettings::plan_parallel`].
+pub const DEFAULT_PLAN_PARALLEL: u32 = 3;
 
 fn is_default_limit_action(a: &LimitAction) -> bool {
     *a == LimitAction::Off
@@ -177,6 +185,7 @@ impl Default for ProjectSettings {
             review_guide_instructions: None,
             settle_command: None,
             stop_on_settle: false,
+            plan_parallel: None,
         }
     }
 }

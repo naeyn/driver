@@ -228,6 +228,10 @@ pub struct Session {
     /// working toward. Read from the backend's own goal messages; kept across a stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<SessionGoal>,
+    /// The orchestrator session (`tool_scope: plan`) that started this one with
+    /// `plan.start`. Only the core sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<SessionId>,
 }
 
 /// A session's goal (`Session.goal`).

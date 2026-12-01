@@ -195,7 +195,10 @@ pub async fn dispatch(
         CardUpdate => |p| card_update(app, p),
         CardMove => |p: CardMoveParams| async move {
             let ctx = app.project(&p.project_id)?;
-            app.move_card_to(&ctx, &p.card_id, p.state, p.index.map(|i| i as usize), "moved by the user")
+            let before = ctx.board.get(&p.card_id)?;
+            let card = app.move_card_to(&ctx, &p.card_id, p.state, p.index.map(|i| i as usize), "moved by the user")?;
+            crate::plan::card_updated(&app, &ctx, &before, &card);
+            Ok(card)
         },
         CardDelete => |p| card_delete(app, p),
 
@@ -682,6 +685,7 @@ async fn card_create(app: &Arc<App>, p: CardCreateParams) -> CoreResult<Card> {
         },
     );
     app.publish_card(&ctx, &card);
+    crate::plan::card_created(app, &ctx, &card);
     Ok(card)
 }
 
@@ -690,7 +694,7 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
     if p.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(CoreError::invalid_params("card title is empty"));
     }
-    let card = {
+    let (before, card) = {
         let _g = ctx.board_lock.lock().unwrap();
         let deps = match &p.depends_on {
             Some(d) => Some(ctx.board.check_depends_on(Some(&p.card_id), d)?),
@@ -699,7 +703,8 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
         if let Some(Some(parent)) = &p.parent {
             ctx.board.check_parent(Some(&p.card_id), parent)?;
         }
-        ctx.board.update(&p.card_id, |c| {
+        let before = ctx.board.get(&p.card_id)?;
+        let card = ctx.board.update(&p.card_id, |c| {
             if let Some(d) = deps {
                 c.depends_on = d;
             }
@@ -721,7 +726,12 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
             if let Some(a) = p.acceptance {
                 c.acceptance = a.trim_end().to_string();
             }
-        })?
+            // An agent's card the user edits becomes theirs: agents no longer rewrite it.
+            if c.author == Author::Agent && *c != before {
+                c.author = Author::User;
+            }
+        })?;
+        (before, card)
     };
     app.record(
         &ctx,
@@ -731,6 +741,7 @@ async fn card_update(app: &Arc<App>, p: CardUpdateParams) -> CoreResult<Card> {
         },
     );
     app.publish_card(&ctx, &card);
+    crate::plan::card_updated(app, &ctx, &before, &card);
     Ok(card)
 }
 
@@ -761,6 +772,7 @@ async fn card_delete(app: &Arc<App>, p: CardRef) -> CoreResult<Empty> {
     for c in &dependents {
         app.publish_card(&ctx, c);
     }
+    crate::plan::card_deleted(app, &ctx, &card);
     app.record(
         &ctx,
         None,
