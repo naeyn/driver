@@ -95,6 +95,7 @@ gpui_kit::assets::icon_assets!(
         Eye,
         EyeOff,
         Layers,
+        Briefcase,
     ]
 );
 

@@ -587,6 +587,8 @@ impl SessionView {
         // work in the user's checkout, which a stop never touches.
         let what = if s.is_orchestrator() {
             "The orchestrator stops, and so do the step sessions it started. Work a step already finished stays queued for review."
+        } else if s.is_manager() {
+            "The project manager stops. The sessions it started keep running. Nothing in your checkout is changed."
         } else if s.changeset_id.is_some() {
             "The agent process is stopped. Its changeset stays in the review queue."
         } else if s.branch.is_some() {
@@ -745,6 +747,7 @@ impl SessionView {
             ToolScope::Work => "The session",
             ToolScope::Quick => "The chat",
             ToolScope::Plan => "The orchestrator",
+            ToolScope::Manage => "The project manager",
         };
         if !gate.pause {
             return h_flex()

@@ -157,6 +157,7 @@ impl App {
         }
         crate::awake::start(self);
         crate::plan::start(self);
+        crate::manage::start(self);
         // Hourly retention pruning.
         let app = Arc::downgrade(self);
         let mut stop = self.shutdown_rx();
@@ -327,6 +328,7 @@ impl App {
         }
         crate::permissions::recover(self, &ctx);
         crate::sessions::recover(self, &ctx);
+        crate::manage::opened(self, &ctx);
         if let Err(e) = crate::cleanup::reconcile(self, &ctx).await {
             tracing::warn!("startup reconciliation of {id} failed: {e}");
             crate::inbox::notice(self, &ctx, "Startup cleanup failed", &e.to_string());
@@ -531,6 +533,23 @@ impl App {
         v
     }
 
+    /// The project's sessions that `keep` picks by their unlocked fields, in no order.
+    /// Unlike [`App::sessions_of`] it locks no session record, so a state hook (which
+    /// runs with its session's record locked) may call it.
+    pub fn sessions_where(
+        &self,
+        project: &ProjectId,
+        keep: impl Fn(&SessionEntry) -> bool,
+    ) -> Vec<Arc<SessionEntry>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| &s.project.id == project && keep(s))
+            .cloned()
+            .collect()
+    }
+
     // ------------------------------------------------------------------ events
 
     /// The image blob store (`<root>/blobs`).
@@ -621,6 +640,9 @@ impl App {
             self.publish_card(p, c);
         }
         self.publish_card(p, &card);
+        if from != to {
+            crate::manage::card_moved(self, p, &card, from, to);
+        }
         Ok(card)
     }
 

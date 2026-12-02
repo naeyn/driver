@@ -42,6 +42,7 @@ pub mod handlers;
 pub mod inbox;
 pub mod limits;
 pub mod logging;
+pub mod manage;
 pub mod notify;
 pub mod paths;
 pub mod permissions;

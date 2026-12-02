@@ -305,6 +305,9 @@ impl Inner {
                         self.emit(CoreEvent::Transcript { session_id: sid.0.clone(), seq: ev.seq, meta: cv::event_meta(&ev), events });
                     }
                 }
+                if let Some(report) = cv::manager_report(&ev) {
+                    self.emit(CoreEvent::ManagerReport(report));
+                }
             }
             "session.updated" => {
                 if let Some(s) = parse::<p::session::Session>(method, params) {
@@ -1851,6 +1854,62 @@ impl CoreClient for RealCore {
             let r = inner.call::<m::ManualEnsure>(m::ProjectRef { project_id: inner.project_id()? }).await?;
             inner.emit(CoreEvent::InstructionsChanged);
             Ok(cv::manual(r))
+        }
+        .boxed()
+    }
+
+    fn manager_start(&self, prompt: Option<String>) -> CoreResult<SessionId> {
+        let inner = self.inner.clone();
+        async move {
+            let s = inner.call::<m::ManagerStart>(m::ManagerStartParams { project_id: inner.project_id()?, prompt }).await?;
+            let id = s.id.0.clone();
+            inner.upsert_session(s);
+            Ok(id)
+        }
+        .boxed()
+    }
+
+    fn manager_get(&self) -> CoreResult<ManagerInfo> {
+        let inner = self.inner.clone();
+        async move {
+            let r = inner.call::<m::ManagerGet>(m::ProjectRef { project_id: inner.project_id()? }).await?;
+            if let Some(s) = r.session.clone() {
+                inner.upsert_session(s);
+            }
+            Ok(cv::manager_info(r))
+        }
+        .boxed()
+    }
+
+    fn manager_save(&self, instructions: String) -> CoreResult<ManagerInfo> {
+        let inner = self.inner.clone();
+        async move { Ok(cv::manager_info(inner.call::<m::ManagerSave>(m::ManagerSaveParams { project_id: inner.project_id()?, instructions }).await?)) }
+            .boxed()
+    }
+
+    fn manager_reports(&self) -> CoreResult<Vec<ManagerReport>> {
+        let inner = self.inner.clone();
+        async move {
+            let project_id = inner.project_id()?;
+            let mut out = Vec::new();
+            let mut after_seq = None;
+            // Oldest first, a page at a time; the cursor is the last event of a page.
+            loop {
+                let params = m::EventsQueryParams {
+                    project_id: project_id.clone(),
+                    session_id: None,
+                    after_seq,
+                    limit: Some(PAGE),
+                    kinds: Some(vec!["manager_report".into()]),
+                };
+                let page = inner.call::<m::EventsQuery>(params).await?;
+                out.extend(page.events.iter().filter_map(cv::manager_report));
+                match page.events.last() {
+                    Some(last) if page.more => after_seq = Some(last.seq),
+                    _ => break,
+                }
+            }
+            Ok(out)
         }
         .boxed()
     }

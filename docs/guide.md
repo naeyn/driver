@@ -62,6 +62,7 @@ remembers its size, position and last view in `<data dir>\shell-ui.json`.
 | Per-session backend files | `<data dir>\projects\<project-id>\sessions\<session-id>\`, removed when the session finishes |
 | Implementer worktrees | `<data dir>\wt\<project-id>\<short id>`, branch `driver/<session-id>` |
 | Board and project settings | `.driver\` in your repository (`project.toml`, `board\*.md`); meant to be committed by you, see Settings |
+| Project manager instructions | `.driver\manager.md` in your repository, see Project manager |
 | Window size, position and last view | `<data dir>\shell-ui.json` |
 | Project plugins | `.driver\plugins\<name>\` in your repository (`plugin.toml` + code), see [docs/plugins.md](plugins.md) |
 | Plugin approvals | `<data dir>\projects\<project-id>\plugin-approvals.toml` (written by the core, never by an agent) |
@@ -240,6 +241,46 @@ The details are in [docs/plugins.md](plugins.md) and the RPC sections of
   You accept (optionally after editing), or reject with a reason. Accepted guidelines are
   rendered into a marked block in `CLAUDE.md`. Accepted changes are written to your
   checkout uncommitted.
+
+### Project manager
+
+The project manager is an autopilot for the board. It is an Advisor session in your
+checkout, with no card of its own. It starts sessions on ready cards, follows them, and
+reports to you. It changes no files. It never reviews, merges or discards: every
+session's work still comes to your review queue. Permission requests and questions from
+its sessions come to you.
+
+- **Start and stop.** Press "Start manager" in the board's header. The header then shows
+  its state with Open, Stop and a link to its reports ("Needs you" when a report asks
+  you to act). Stopping the manager leaves the sessions it started running. A manager
+  you start later picks them up.
+- **Reports.** "Project manager" in the sidebar lists its reports, newest first. A
+  report that needs you opens by itself and is also in the Inbox.
+- **How it works.** Driver tells it when one of its sessions queues work, fails, waits
+  for you, or is merged or discarded. It also hears when a card becomes ready, and when
+  a card going done lets other ready cards start. In between it sleeps, which costs
+  nothing.
+- **Settings** (Settings → Project manager, stored as `[manager]` in
+  `.driver\project.toml`):
+  - Starting sessions: it starts them itself, asks you first (default), or only watches
+    and reports. When it asks, the request comes to the Inbox like a permission
+    request. "Allow for session" lets it start without asking until you stop it. A denial with a message tells it why, and it does not ask again for that
+    card.
+  - Sessions at once (default 2). Work in review does not count.
+  - Cards it may start: every ready card, only cards an agent wrote, or only cards you
+    wrote, optionally only those whose title contains a text such as `[auto]`.
+  - Cards it writes go to the backlog (default; it cannot move them to Ready) or to
+    Ready.
+  - Usage budget: it starts nothing while a plan limit is at or above this share
+    (default 80%).
+  - Look again every N minutes while idle (default off).
+  - Its own model and effort, and those of the sessions it starts on cards that set
+    none.
+- **Instructions.** Write what it should prefer, when to report and what never to touch
+  in the Project manager view; they are saved to `.driver\manager.md` and come before
+  its defaults. Only you can change that file. The manager can propose new skills,
+  guidelines or checks from what it sees its sessions do; they come to you as
+  proposals.
 
 ## Keyboard shortcuts
 

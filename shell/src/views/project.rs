@@ -19,6 +19,7 @@ use super::start_session::{advisor_at, advisor_index, advisor_options, effort_at
 use crate::actions::*;
 use crate::assets::X;
 use crate::core::*;
+use crate::model::manager::{CARDS, DISPATCH, NEW_CARDS};
 use crate::model::settings::{NumSpec, fmt_number, parse_number};
 use crate::store::{self, Store};
 
@@ -291,11 +292,23 @@ enum NumKey {
     HintEvery,
     SkillUnused,
     TokenLimit,
+    ManagerParallel,
+    ManagerBudget,
+    ManagerCheckEvery,
 }
 
 impl NumKey {
-    const ALL: [NumKey; 6] =
-        [NumKey::SessionCap, NumKey::PlanParallel, NumKey::MaxToolResult, NumKey::HintEvery, NumKey::SkillUnused, NumKey::TokenLimit];
+    const ALL: [NumKey; 9] = [
+        NumKey::SessionCap,
+        NumKey::PlanParallel,
+        NumKey::MaxToolResult,
+        NumKey::HintEvery,
+        NumKey::SkillUnused,
+        NumKey::TokenLimit,
+        NumKey::ManagerParallel,
+        NumKey::ManagerBudget,
+        NumKey::ManagerCheckEvery,
+    ];
 
     fn spec(self) -> NumSpec {
         match self {
@@ -305,11 +318,15 @@ impl NumKey {
             NumKey::HintEvery => NumSpec { min: 0, max: 1_000 },
             NumKey::SkillUnused => NumSpec { min: 1, max: 10_000 },
             NumKey::TokenLimit => NumSpec { min: 10_000, max: 10_000_000 },
+            NumKey::ManagerParallel => NumSpec { min: 1, max: 64 },
+            NumKey::ManagerBudget => NumSpec { min: 0, max: 100 },
+            NumKey::ManagerCheckEvery => NumSpec { min: 0, max: 1_440 },
         }
     }
 
     fn placeholder(self) -> String {
         let d = AuditSettings::default();
+        let m = ManagerSettings::default();
         match self {
             NumKey::SessionCap => "No cap".into(),
             NumKey::PlanParallel => fmt_number(DEFAULT_PLAN_PARALLEL as u64),
@@ -317,6 +334,9 @@ impl NumKey {
             NumKey::HintEvery => fmt_number(d.hint_every_sessions as u64),
             NumKey::SkillUnused => fmt_number(d.skill_unused_sessions as u64),
             NumKey::TokenLimit => fmt_number(d.audit_token_limit),
+            NumKey::ManagerParallel => fmt_number(m.parallel as u64),
+            NumKey::ManagerBudget => fmt_number(m.budget_percent as u64),
+            NumKey::ManagerCheckEvery => fmt_number(m.check_every_minutes as u64),
         }
     }
 
@@ -328,12 +348,16 @@ impl NumKey {
             NumKey::HintEvery => Some(s.audit.hint_every_sessions.into()),
             NumKey::SkillUnused => Some(s.audit.skill_unused_sessions.into()),
             NumKey::TokenLimit => Some(s.audit.audit_token_limit),
+            NumKey::ManagerParallel => Some(s.manager.parallel.into()),
+            NumKey::ManagerBudget => Some(s.manager.budget_percent.into()),
+            NumKey::ManagerCheckEvery => Some(s.manager.check_every_minutes.into()),
         }
     }
 
     /// Stores a parsed value (already within `spec`); `None` goes back to the default.
     fn set(self, s: &mut ProjectSettings, v: Option<u64>) {
         let d = AuditSettings::default();
+        let m = ManagerSettings::default();
         let small = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
         match self {
             NumKey::SessionCap => s.session_cap = v.map(small),
@@ -342,6 +366,9 @@ impl NumKey {
             NumKey::HintEvery => s.audit.hint_every_sessions = v.map(small).unwrap_or(d.hint_every_sessions),
             NumKey::SkillUnused => s.audit.skill_unused_sessions = v.map(small).unwrap_or(d.skill_unused_sessions),
             NumKey::TokenLimit => s.audit.audit_token_limit = v.unwrap_or(d.audit_token_limit),
+            NumKey::ManagerParallel => s.manager.parallel = v.map(small).unwrap_or(m.parallel),
+            NumKey::ManagerBudget => s.manager.budget_percent = v.map(|v| v.min(100) as u8).unwrap_or(m.budget_percent),
+            NumKey::ManagerCheckEvery => s.manager.check_every_minutes = v.map(small).unwrap_or(m.check_every_minutes),
         }
     }
 
@@ -365,6 +392,14 @@ pub struct SettingsView {
     num_errors: Vec<(NumKey, String)>,
     /// Worktree setup command; saved on Enter or when it loses focus.
     setup: Entity<InputState>,
+    /// The project manager's card filter (title text); saved like `setup`.
+    pm_filter: Entity<InputState>,
+    /// The project manager's model and effort, and those of the sessions it starts. Row 0 is
+    /// "Project default" (`None`).
+    pm_model: Entity<SelectState<Vec<SharedString>>>,
+    pm_effort: Entity<SelectState<Vec<SharedString>>>,
+    pm_session_model: Entity<SelectState<Vec<SharedString>>>,
+    pm_session_effort: Entity<SelectState<Vec<SharedString>>>,
     /// Project id the selects were last synced from.
     synced_for: Option<String>,
     saving: usize,
@@ -383,6 +418,29 @@ impl Focusable for SettingsView {
 
 fn model_label(m: &str) -> SharedString {
     if m == "default" { "Backend default".into() } else { m.to_string().into() }
+}
+
+/// The project manager's model pickers: "Project default", then the models.
+fn pm_model_options() -> Vec<SharedString> {
+    std::iter::once(SharedString::from("Project default")).chain(MODELS.iter().skip(1).map(|m| SharedString::from(*m))).collect()
+}
+
+/// The model at row `ix` of [`pm_model_options`] (row 0: the project default).
+fn pm_model_at(ix: usize) -> Option<String> {
+    ix.checked_sub(1).and_then(|i| MODELS.get(i + 1)).map(|m| m.to_string())
+}
+
+/// The row of `model` in [`pm_model_options`]; a model not listed shows as the default.
+fn pm_model_index(model: Option<&str>) -> usize {
+    model.and_then(|m| MODELS.iter().skip(1).position(|x| *x == m)).map_or(0, |i| i + 1)
+}
+
+/// The project manager's effort pickers: "Project default", then the efforts. Rows match
+/// [`effort_at`] and [`effort_index`].
+fn pm_effort_options() -> Vec<SharedString> {
+    let mut o = effort_options();
+    o[0] = "Project default".into();
+    o
 }
 
 /// The usage-limit setting's choices, in order.
@@ -410,12 +468,43 @@ impl SettingsView {
         let nums: Vec<(NumKey, Entity<InputState>)> =
             NumKey::ALL.iter().map(|k| (*k, cx.new(|cx| InputState::new(window, cx).placeholder(k.placeholder())))).collect();
         let setup = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. npm ci --prefer-offline"));
+        let pm_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Title contains, e.g. [auto]"));
+        let pm_model = cx.new(|cx| SelectState::new(pm_model_options(), Some(IndexPath::new(0)), window, cx));
+        let pm_effort = cx.new(|cx| SelectState::new(pm_effort_options(), Some(IndexPath::new(0)), window, cx));
+        let pm_session_model = cx.new(|cx| SelectState::new(pm_model_options(), Some(IndexPath::new(0)), window, cx));
+        let pm_session_effort = cx.new(|cx| SelectState::new(pm_effort_options(), Some(IndexPath::new(0)), window, cx));
         let mut subs = vec![
             cx.subscribe_in(&setup, window, |this: &mut Self, setup, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     let cmd = setup.read(cx).value().trim().to_string();
                     this.save(cx, move |s| s.worktree_setup = (!cmd.is_empty()).then_some(cmd));
                 }
+            }),
+            cx.subscribe_in(&pm_filter, window, |this: &mut Self, filter, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let text = filter.read(cx).value().trim().to_string();
+                    this.save(cx, move |s| s.manager.card_filter = (!text.is_empty()).then_some(text));
+                }
+            }),
+            cx.subscribe(&pm_model, |this, st, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                let m = pm_model_at(st.read(cx).selected_index(cx).map_or(0, |i| i.row));
+                this.save(cx, move |s| s.manager.model = m);
+            }),
+            cx.subscribe(&pm_effort, |this, st, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                let e = effort_at(st.read(cx).selected_index(cx).map_or(0, |i| i.row));
+                this.save(cx, move |s| s.manager.effort = e);
+            }),
+            cx.subscribe(&pm_session_model, |this, st, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                let m = pm_model_at(st.read(cx).selected_index(cx).map_or(0, |i| i.row));
+                this.save(cx, move |s| s.manager.session_model = m);
+            }),
+            cx.subscribe(&pm_session_effort, |this, st, ev: &SelectEvent<Vec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                let e = effort_at(st.read(cx).selected_index(cx).map_or(0, |i| i.row));
+                this.save(cx, move |s| s.manager.session_effort = e);
             }),
             cx.observe_in(&store, window, |this, _, window, cx| {
                 this.sync(window, cx);
@@ -463,6 +552,11 @@ impl SettingsView {
             nums,
             num_errors: Vec::new(),
             setup,
+            pm_filter,
+            pm_model,
+            pm_effort,
+            pm_session_model,
+            pm_session_effort,
             synced_for: None,
             saving: 0,
             saved: false,
@@ -497,6 +591,11 @@ impl SettingsView {
         if (new_project || !editing) && self.setup.read(cx).value().as_ref() != setup {
             self.setup.update(cx, |s, cx| s.set_value(setup, window, cx));
         }
+        let filter = p.settings.manager.card_filter.clone().unwrap_or_default();
+        let editing = self.pm_filter.focus_handle(cx).is_focused(window);
+        if (new_project || !editing) && self.pm_filter.read(cx).value().as_ref() != filter {
+            self.pm_filter.update(cx, |s, cx| s.set_value(filter, window, cx));
+        }
         if !new_project {
             return;
         }
@@ -510,6 +609,15 @@ impl SettingsView {
         self.effort.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(e)), window, cx));
         let a = advisor_index(p.settings.default_advisor_model.as_deref());
         self.advisor.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(a)), window, cx));
+        let m = &p.settings.manager;
+        for (state, row) in [
+            (&self.pm_model, pm_model_index(m.model.as_deref())),
+            (&self.pm_effort, effort_index(m.effort)),
+            (&self.pm_session_model, pm_model_index(m.session_model.as_deref())),
+            (&self.pm_session_effort, effort_index(m.session_effort)),
+        ] {
+            state.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(row)), window, cx));
+        }
     }
 
     fn save(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ProjectSettings)) {
@@ -561,6 +669,97 @@ impl SettingsView {
             .gap_1()
             .child(field.child(unit))
             .children(error.map(|e| div().text_xs().text_color(cx.theme().danger).child(e)))
+    }
+
+    /// The PROJECT MANAGER section: how the autopilot session starts sessions, which cards, its
+    /// budget and models. Kept out of `render` (one long chain there overflowed the debug stack).
+    fn manager_section(&self, s: &ProjectSettings, cx: &Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let note = move |text: String| div().text_xs().text_color(muted).child(text);
+        let m = &s.manager;
+        let dispatch = RadioGroup::vertical("manager-dispatch")
+            .children(DISPATCH.iter().enumerate().map(|(i, (_, label, _))| Radio::new(SharedString::from(format!("set-pm-dispatch-{i}"))).label(*label)))
+            .selected_index(DISPATCH.iter().position(|(d, _, _)| *d == m.dispatch))
+            .on_change(cx.listener(|this, ix: &usize, _, cx| {
+                if let Some((d, _, _)) = DISPATCH.get(*ix).copied() {
+                    this.save(cx, move |s| s.manager.dispatch = d);
+                }
+            }));
+        let dispatch_note = match m.dispatch {
+            ManagerDispatch::Auto => "It starts a session on a ready card when one fits, within the limits below, and tells you in its reports.",
+            ManagerDispatch::Confirm => "It proposes each start; the request comes to your Inbox like a permission request.",
+            ManagerDispatch::Off => "It starts nothing. It follows the board and the running sessions and reports what needs you.",
+        };
+        let cards = RadioGroup::vertical("manager-cards")
+            .children(CARDS.iter().enumerate().map(|(i, (_, label))| Radio::new(SharedString::from(format!("set-pm-cards-{i}"))).label(*label)))
+            .selected_index(CARDS.iter().position(|(c, _)| *c == m.cards))
+            .on_change(cx.listener(|this, ix: &usize, _, cx| {
+                if let Some((c, _)) = CARDS.get(*ix).copied() {
+                    this.save(cx, move |s| s.manager.cards = c);
+                }
+            }));
+        let new_cards = RadioGroup::vertical("manager-new-cards")
+            .children(NEW_CARDS.iter().enumerate().map(|(i, (_, label))| Radio::new(SharedString::from(format!("set-pm-new-{i}"))).label(*label)))
+            .selected_index(NEW_CARDS.iter().position(|(c, _)| *c == m.new_cards))
+            .on_change(cx.listener(|this, ix: &usize, _, cx| {
+                if let Some((c, _)) = NEW_CARDS.get(*ix).copied() {
+                    this.save(cx, move |s| s.manager.new_cards = c);
+                }
+            }));
+        let pickers = |model: &Entity<SelectState<Vec<SharedString>>>, effort: &Entity<SelectState<Vec<SharedString>>>| {
+            h_flex().gap_2().child(div().w(px(200.)).child(Select::new(model).small())).child(div().w(px(160.)).child(Select::new(effort).small()))
+        };
+        let instructions = Button::new("settings-pm-instructions")
+            .small()
+            .outline()
+            .icon(X::FilePen)
+            .label("Edit its instructions…")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Go(Route::Manager))));
+        v_flex()
+            .child(section_label("PROJECT MANAGER", cx))
+            .child(div().pt_1().child(note(
+                "An advisor session in your checkout that starts sessions on ready cards, follows them and reports to you. Start it from the board's header; its reports are under Project manager in the sidebar.".into(),
+            )))
+            .child(Self::row("Starting sessions", Some("What it may do with a ready card.".into()), v_flex().gap_1p5().child(dispatch).child(note(dispatch_note.into())), cx))
+            .child(Self::row(
+                "Its sessions at once",
+                Some(format!("Most sessions it runs at once; work in review does not count. They also count against the project's Sessions at once. Empty: {}.", NumKey::ManagerParallel.placeholder())),
+                self.num_field(NumKey::ManagerParallel, "sessions", cx),
+                cx,
+            ))
+            .child(Self::row(
+                "Cards it may start",
+                Some("Who wrote the card, and an optional text its title must contain (any case).".into()),
+                v_flex().gap_2().child(cards).child(div().w(px(260.)).child(Input::new(&self.pm_filter).small())),
+                cx,
+            ))
+            .child(Self::row("Cards it writes", Some("Where the cards it creates go.".into()), new_cards, cx))
+            .child(Self::row(
+                "Usage budget",
+                Some(format!("It starts nothing while a plan limit of your account is at or above this share. Empty: {}; 0: no check.", NumKey::ManagerBudget.placeholder())),
+                self.num_field(NumKey::ManagerBudget, "% of a limit", cx),
+                cx,
+            ))
+            .child(Self::row(
+                "Look again every",
+                Some("Wakes it while idle to look at the board again. 0: only when something happens.".into()),
+                self.num_field(NumKey::ManagerCheckEvery, "minutes", cx),
+                cx,
+            ))
+            .child(Self::row("Its model", Some("The manager's own model and effort. \"Project default\": New sessions' defaults.".into()), pickers(&self.pm_model, &self.pm_effort), cx))
+            .child(Self::row(
+                "Sessions it starts",
+                Some("Model and effort for cards that name none. \"Project default\": New sessions' defaults.".into()),
+                pickers(&self.pm_session_model, &self.pm_session_effort),
+                cx,
+            ))
+            .child(Self::row(
+                "Instructions",
+                Some(format!("{MANAGER_INSTRUCTIONS_FILE}: which cards to prefer, when to report, what never to touch.")),
+                h_flex().child(instructions),
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn row(label: &'static str, help: Option<String>, control: impl IntoElement, cx: &App) -> Div {
@@ -897,6 +1096,7 @@ impl Render for SettingsView {
                         cx,
                     )),
             )
+            .child(self.manager_section(&s, cx))
             .child(
                 v_flex()
                     .child(section_label("AUDIT", cx))
@@ -977,5 +1177,31 @@ mod tests {
             let l = model_label(m);
             assert_eq!(MODELS.iter().find(|x| model_label(x) == l), Some(&m));
         }
+    }
+
+    #[test]
+    fn manager_pickers_round_trip() {
+        assert_eq!(pm_model_at(0), None, "row 0 is the project default");
+        assert_eq!(pm_model_index(None), 0);
+        for (ix, label) in pm_model_options().iter().enumerate().skip(1) {
+            let m = pm_model_at(ix).expect("a model");
+            assert_eq!(m, label.as_ref());
+            assert_eq!(pm_model_index(Some(&m)), ix);
+        }
+        assert_eq!(pm_effort_options().len(), effort_options().len());
+        assert_eq!(pm_effort_options()[0].as_ref(), "Project default");
+    }
+
+    #[test]
+    fn manager_numbers_keep_their_ranges() {
+        let mut s = crate::core::fixtures::project(std::path::Path::new("C:/p")).settings;
+        NumKey::ManagerBudget.set(&mut s, Some(100));
+        assert_eq!(s.manager.budget_percent, 100);
+        NumKey::ManagerBudget.set(&mut s, None);
+        assert_eq!(s.manager.budget_percent, ManagerSettings::default().budget_percent);
+        NumKey::ManagerParallel.set(&mut s, Some(5));
+        NumKey::ManagerCheckEvery.set(&mut s, Some(30));
+        assert_eq!((s.manager.parallel, s.manager.check_every_minutes), (5, 30));
+        assert_eq!(NumKey::ManagerParallel.text(&s), "5");
     }
 }

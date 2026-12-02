@@ -19,7 +19,7 @@ use driver_proto::{
     Behavior, CardId, CardState, CardsMode, CompiledAgreement, Effort, ErrorCode, EventData, HandoffBrief,
     MessageOrigin, PermissionRule, PlanSource, Preset, Session, SessionId, SessionStartExtra,
     SessionState, TouchedFile, TurnOutcome, Usage, Workspace, WorkspaceKind, GoalReport, SessionGoal,
-    ImageRef,
+    ImageRef, ToolScope,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -52,6 +52,10 @@ struct Live {
 pub struct SessionEntry {
     pub id: SessionId,
     pub project: Arc<ProjectCtx>,
+    /// The record's tool scope, which never changes: readable without the record's lock
+    /// (a state hook runs with one session's record locked and must not lock others
+    /// that may be waiting on it).
+    pub scope: ToolScope,
     rec: Mutex<Session>,
     live: Mutex<Option<Live>>,
     gen: AtomicU64,
@@ -196,6 +200,7 @@ impl SessionEntry {
         Arc::new(SessionEntry {
             id: rec.id.clone(),
             project,
+            scope: rec.tool_scope,
             rec: Mutex::new(rec),
             live: Mutex::new(None),
             gen: AtomicU64::new(0),
@@ -392,7 +397,7 @@ pub fn label(rec: &Session) -> String {
     }
 }
 
-fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
+fn system_prompt(p: &ProjectCtx, rec: &Session, c: &CompiledAgreement) -> String {
     let w = &rec.workspace;
     let mut s = String::from("You are running inside Agentic Driver, a desktop app in which a developer supervises coding agents.\n");
     match w.kind {
@@ -412,6 +417,9 @@ fn system_prompt(rec: &Session, c: &CompiledAgreement) -> String {
             "You are the orchestrator of card {}: its plan is the cards whose parent it is (its steps; board.plan lists them in dependency order). You change no files yourself; sessions on the steps do the work. Start a step's session with plan.start (only a direct step that is not blocked, not in review or done and has no open session; a few run at once), read where every step stands with plan.status, answer or redirect a step's idle session with plan.send, and stop one with plan.stop (its work goes to the user's review). You may add, edit and order steps with board.create (parent defaults to your card), board.update and board.move. Agentic Driver tells you in a message when a step's session queues work for review, ends a turn with nothing for review, fails, finishes or waits for the user, and what the user changed in the plan; until then end your turn instead of polling. The user reviews and merges every step's work: you never review, merge or discard it, and no tool sets a card done. A step that waits on another starts once that one is merged (done). Permission requests and questions from steps go to the user, not to you.\n",
             rec.card_id.as_ref().map_or("?", |c| c.as_str()),
         ));
+    }
+    if rec.tool_scope.is_manage() {
+        s.push_str(&crate::manage::system_prompt(p));
     }
     if rec.tool_scope.is_quick() {
         s.push_str("This is a quick chat:the user asks for small, direct tasks (git, builds, devops, questions about the code). There is no card and no review; answer briefly and do only what is asked. When an idea for further work comes up, you may write it down as cards (board.create; board.update and board.move to refine them; split a larger idea into several cards with depends_on between them), but never implement a card here: it waits on the board for a task session. Tell the user which cards you created.\n");
@@ -442,8 +450,8 @@ pub struct StartOpts {
     pub kv: Vec<(String, String)>,
     /// Images sent with the first message (stored blobs).
     pub images: Vec<ImageRef>,
-    /// The orchestrator starting this session (`plan.start`): set on the record and
-    /// in `session_started`. Never from a client.
+    /// The orchestrator (`plan.start`) or project manager (`manage.start`) starting this
+    /// session: set on the record and in `session_started`. Never from a client.
     pub parent_session: Option<SessionId>,
 }
 
@@ -458,6 +466,11 @@ pub async fn start(
     if extra.tool_scope.is_some_and(|t| t.is_quick()) {
         return Err(CoreError::invalid_params(
             "quick chats start with quick.send",
+        ));
+    }
+    if extra.tool_scope.is_some_and(|t| t.is_manage()) {
+        return Err(CoreError::invalid_params(
+            "the project manager starts with manager.start",
         ));
     }
     start_with(app, params, extra, StartOpts::default()).await
@@ -506,10 +519,11 @@ pub async fn start_with(
             "cards: \"create\" needs a prompt",
         ));
     }
-    // An orchestrator is an advisor whatever the card's override or the project's
-    // default preset say: it changes no files.
+    // An orchestrator or project manager is an advisor whatever the card's override or
+    // the project's default preset say: it changes no files.
     let plan = extra.tool_scope.is_some_and(|t| t.is_plan());
-    let preset = match (plan, params.preset) {
+    let manage = extra.tool_scope.is_some_and(|t| t.is_manage());
+    let preset = match (plan || manage, params.preset) {
         (true, p) => p.unwrap_or(Preset::Advisor),
         (false, p) => agreement::session_preset(
             &agreement_now,
@@ -538,6 +552,23 @@ pub async fn start_with(
                     o.id, c.id
                 )));
             }
+        }
+    }
+    if manage {
+        if card.is_some()
+            || cards.is_some()
+            || params.review_changeset.is_some()
+            || preset != Preset::Advisor
+        {
+            return Err(CoreError::invalid_params(
+                "the project manager (tool_scope: manage) is an advisor session without a card",
+            ));
+        }
+        if let Some(o) = crate::manage::open_manager(app, &p.id) {
+            return Err(CoreError::invalid_state(format!(
+                "session {} is already the project manager; stop it first",
+                o.id
+            )));
         }
     }
     let quick = extra.tool_scope.is_some_and(|t| t.is_quick());
@@ -1021,7 +1052,7 @@ async fn spawn(
         model: rec.model.clone(),
         effort: rec.effort,
         advisor_model: rec.advisor_model.clone(),
-        append_system_prompt: Some(system_prompt(&rec, &compiled)),
+        append_system_prompt: Some(system_prompt(p, &rec, &compiled)),
         compiled,
         bridge: BridgeSpec {
             exe: app.cfg.core_exe.clone(),
@@ -1417,8 +1448,9 @@ fn on_record(app: &Arc<App>, s: &Arc<SessionEntry>, gen: u64, data: EventData) {
                 send_pending_goal(app, s);
             }
             let rec = s.snapshot();
-            if rec.tool_scope.is_plan() {
-                // An orchestrator's turn ended: news that came during it goes out now.
+            if rec.tool_scope.runs_sessions() {
+                // An orchestrator's or manager's turn ended: news that came during it
+                // goes out now.
                 app.plan.kick(&s.id);
             }
             let step = rec.parent_session.is_some();
@@ -1650,10 +1682,10 @@ pub async fn send_with(
             return Err(e);
         }
     };
-    // An orchestrator hears what happened in its plan before any other message: the
-    // news goes first, as its own core message.
+    // An orchestrator (or the project manager) hears what happened in its plan (on the
+    // board) before any other message: the news goes first, as its own core message.
     let mut wire = None;
-    if rec.tool_scope.is_plan() && origin != MessageOrigin::Core {
+    if rec.tool_scope.runs_sessions() && origin != MessageOrigin::Core {
         if let Some(news) = crate::plan::take_news(app, s, false) {
             app.record(
                 &s.project,
@@ -1868,6 +1900,8 @@ async fn end_process(live: Option<Live>, busy: bool) {
 /// session's cards go when it finishes without work for review (see [`card_destination`]).
 /// An orchestrator takes the open sessions it started on its plan's steps with it: they
 /// stop the same way (their work goes to review, cards without work back to ready).
+/// The project manager does not: the sessions it started keep running, and the next
+/// manager hears about them.
 pub async fn stop(app: &Arc<App>, s: &Arc<SessionEntry>, card_to: CardState) -> CoreResult<Session> {
     let now = stop_one(app, s, card_to, false).await?;
     if now.tool_scope.is_plan() {

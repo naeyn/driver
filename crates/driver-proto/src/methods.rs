@@ -366,6 +366,16 @@ methods! {
     /// session window and of the week, and when each resets). Answered from a cache a few
     /// minutes old at most unless `refresh`; asking the backend takes a few seconds.
     UsageLimitsGet = "usage.limits" (UsageLimitsParams) -> UsageLimits;
+    /// Start the project manager (user only): an advisor session in the checkout,
+    /// without a card, `tool_scope: manage`, one open per project (`invalid_state`
+    /// otherwise). Model and effort from `[manager]`, else the project's defaults.
+    /// Stop it with `session.stop`; the sessions it started keep running.
+    ManagerStart = "manager.start" (ManagerStartParams) -> Session;
+    /// The project manager's instructions (`.driver/manager.md`) and its open session.
+    ManagerGet = "manager.get" (ProjectRef) -> ManagerInfo;
+    /// Replace `.driver/manager.md` (user only; empty text deletes the file). An open
+    /// manager reads it at its next start or resume.
+    ManagerSave = "manager.save" (ManagerSaveParams) -> ManagerInfo;
     /// External MCP servers (user only). Global and project servers as seen from the
     /// project, with state, tools and cost.
     McpList = "mcp.list" (ProjectRef) -> McpListResult;
@@ -1791,4 +1801,33 @@ pub struct UsageLimits {
     pub limits: Vec<PlanLimit>,
     /// When the backend was asked.
     pub fetched_at: crate::Timestamp,
+}
+
+// ---------------------------------------------------------------------------
+// project manager
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagerStartParams {
+    pub project_id: ProjectId,
+    /// Its first message; `None`: look at the board, start what can start (as
+    /// `dispatch` allows) and report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagerInfo {
+    /// Contents of `.driver/manager.md`; empty when there is none.
+    pub instructions: String,
+    /// Absolute path of that file.
+    pub path: String,
+    /// The open project manager, if one runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagerSaveParams {
+    pub project_id: ProjectId,
+    pub instructions: String,
 }

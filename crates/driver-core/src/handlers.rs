@@ -414,6 +414,9 @@ pub async fn dispatch(
         AuditCheck => |p| audit::check(app, p),
         AuditStart => |p| audit::start(app, p),
         AuditContinue => |p| audit::audit_continue(app, p),
+        ManagerStart => |p| crate::manage::rpc_start(app, p),
+        ManagerGet => |p: ProjectRef| async move { crate::manage::rpc_get(app, &p.project_id) },
+        ManagerSave => |p| async move { crate::manage::rpc_save(app, p) },
         CheckList => |p| audit::checks::list(app, p),
         CheckRun => |p| audit::checks::run(app, p),
         GuidelineList => |p| audit::guideline_list(app, p),
@@ -686,6 +689,7 @@ async fn card_create(app: &Arc<App>, p: CardCreateParams) -> CoreResult<Card> {
     );
     app.publish_card(&ctx, &card);
     crate::plan::card_created(app, &ctx, &card);
+    crate::manage::card_created(app, &ctx, &card);
     Ok(card)
 }
 
@@ -843,6 +847,10 @@ mod tests {
             "audit.check",
             "audit.start",
             "audit.continue",
+            // The project manager: started, set up and instructed by the user.
+            "manager.start",
+            "manager.get",
+            "manager.save",
             "check.list",
             "check.run",
             "guideline.list",

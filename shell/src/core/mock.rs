@@ -124,6 +124,10 @@ struct State {
     mcp: Vec<McpServerInfo>,
     /// Names of the secrets in the (fake) keychain. Values are never kept.
     mcp_secrets: std::collections::BTreeSet<String>,
+    /// `.driver/manager.md`.
+    manager_md: String,
+    /// The project manager's reports, oldest first (as `events.query` returns them).
+    manager_reports: Vec<ManagerReport>,
 }
 
 /// One step of scripted agent activity.
@@ -147,6 +151,8 @@ enum Step {
     Proposals(Vec<audit::Proposal>),
     /// An import session's validated results.
     Outcome(Box<audit::InitOutcome>),
+    /// The project manager reports to the user (`manage.report`).
+    Report { summary: String, details: String, needs_user: bool },
 }
 
 fn now_ms() -> i64 {
@@ -180,6 +186,17 @@ impl Inner {
     fn emit(&self, event: CoreEvent) {
         let mut subs = self.subscribers.lock();
         subs.retain(|tx| tx.try_send(event.clone()).is_ok());
+    }
+
+    /// What `manager.get` answers.
+    fn manager_info(&self) -> ManagerInfo {
+        let st = self.state.lock();
+        let root = st.project.as_ref().map(|p| p.root.clone()).unwrap_or_default();
+        ManagerInfo {
+            instructions: st.manager_md.clone(),
+            path: MANAGER_INSTRUCTIONS_FILE.split('/').fold(root, |a, c| a.join(c)).display().to_string(),
+            session: crate::model::manager::manager(&st.sessions).map(|s| s.id.clone()),
+        }
     }
 
     fn guide_state(&self, changeset: &str) -> anyhow::Result<ReviewGuideState> {
@@ -250,6 +267,29 @@ impl Inner {
             })
             .collect();
         self.push_transcript(session, TranscriptEvent::Images { target: message.into(), images: files });
+    }
+
+    /// A project manager's report: a line in its transcript and an entry of the Manager view.
+    fn push_report(&self, session: &str, summary: String, details: String, needs_user: bool) {
+        let (seq, at_ms) = {
+            let mut st = self.state.lock();
+            st.seq += 1;
+            (st.seq, now_ms())
+        };
+        let line = TranscriptEvent::AssistantText {
+            id: format!("report{seq}"),
+            parent: None,
+            delta: super::convert::manager_report_markdown(&summary, &details, needs_user),
+        };
+        let report = ManagerReport { seq, session_id: session.to_string(), at_ms, summary, details, needs_user };
+        {
+            let mut st = self.state.lock();
+            st.transcripts.entry(session.to_string()).or_default().push((seq, line.clone()));
+            st.times.insert(seq, at_ms);
+            st.manager_reports.push(report.clone());
+        }
+        self.emit(CoreEvent::Transcript { session_id: session.to_string(), seq, meta: EventMeta { at_ms, signal: None }, events: vec![line] });
+        self.emit(CoreEvent::ManagerReport(report));
     }
 
     fn push_transcript(&self, session: &str, event: TranscriptEvent) {
@@ -395,6 +435,7 @@ impl Inner {
                     s.runs += 1;
                 });
             }
+            Step::Report { summary, details, needs_user } => self.push_report(session, summary, details, needs_user),
         }
         true
     }
@@ -1219,7 +1260,41 @@ impl CoreClient for MockCore {
             st.inbox = fixtures::inbox().into_iter().filter(|i| i.id != "in-2").collect();
             st.transcripts.clear();
             st.agreement = fixtures::agreement();
+            st.manager_md = fixtures::manager_instructions();
+            st.manager_reports.clear();
             for s in st.sessions.clone() {
+                if s.is_manager() {
+                    // Its turns, each ending in a report at the time it was made.
+                    let mut numbered = Vec::new();
+                    for turn in fixtures::manager_turns() {
+                        let at = now_ms() - turn.minutes_ago * 60_000;
+                        for (i, e) in turn.events.into_iter().enumerate() {
+                            st.seq += 1;
+                            let seq = st.seq;
+                            st.times.insert(seq, at - 40_000 + i as i64 * 5_000);
+                            numbered.push((seq, e));
+                        }
+                        st.seq += 1;
+                        let seq = st.seq;
+                        st.times.insert(seq, at);
+                        let delta = super::convert::manager_report_markdown(turn.summary, turn.details, turn.needs_user);
+                        numbered.push((seq, TranscriptEvent::AssistantText { id: format!("report{seq}"), parent: None, delta }));
+                        st.manager_reports.push(ManagerReport {
+                            seq,
+                            session_id: s.id.clone(),
+                            at_ms: at,
+                            summary: turn.summary.into(),
+                            details: turn.details.into(),
+                            needs_user: turn.needs_user,
+                        });
+                        st.seq += 1;
+                        let seq = st.seq;
+                        st.times.insert(seq, at + 1_000);
+                        numbered.push((seq, TranscriptEvent::TurnEnded { usage: Usage { input_tokens: 21_000, output_tokens: 640, cache_read_tokens: 90_000, cost_usd: 0.09, duration_ms: 18_000 } }));
+                    }
+                    st.transcripts.insert(s.id.clone(), numbered);
+                    continue;
+                }
                 let events = match (&s.id[..], inner.options.long_transcript) {
                     ("s-2", Some(turns)) => fixtures::long_transcript(turns),
                     (id, _) => fixtures::transcript(id),
@@ -1270,6 +1345,7 @@ impl CoreClient for MockCore {
                 st.changesets.clear();
                 st.inbox.clear();
                 st.transcripts.clear();
+                st.manager_reports.clear();
             }
             for (s, t) in quick {
                 st.transcripts.insert(s.id.clone(), t);
@@ -3223,6 +3299,68 @@ impl CoreClient for MockCore {
 
     fn manual_get(&self) -> CoreResult<Option<ManualInfo>> {
         ready(Ok(self.inner.state.lock().manual.clone()))
+    }
+
+    fn manager_start(&self, prompt: Option<String>) -> CoreResult<SessionId> {
+        let inner = &self.inner;
+        let (root, running, settings) = {
+            let st = inner.state.lock();
+            let Some(p) = st.project.as_ref() else { return ready(Err(anyhow::anyhow!("no project is open"))) };
+            (p.root.clone(), crate::model::manager::manager(&st.sessions).map(|s| s.id.clone()), p.settings.clone())
+        };
+        // Like the core: one open manager per project.
+        if let Some(id) = running {
+            return ready(Err(CoreError { code: 1020, message: format!("the project manager already runs ({id}); stop it first"), refusal: None }.into()));
+        }
+        let id = inner.next_id("s");
+        let model_choice = settings.manager.model.clone().or_else(|| Some(settings.default_model.clone()).filter(|m| !m.is_empty() && m != "default"));
+        let session = Session {
+            model: model_choice.clone().unwrap_or_else(|| "default".into()),
+            model_choice,
+            effort: settings.manager.effort.or(settings.default_effort),
+            state: SessionState::Starting,
+            workspace: root,
+            started: "just now".into(),
+            created_at: now_rfc3339(),
+            usage: Usage::default(),
+            live: true,
+            tool_scope: ToolScope::Manage,
+            ..fixtures::sessions().into_iter().find(|s| s.is_manager()).expect("fixture manager")
+        };
+        let session = Session { id: id.clone(), ..session };
+        inner.state.lock().sessions.push(session.clone());
+        inner.emit(CoreEvent::SessionUpserted(session));
+        let prompt = prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Look at the board, start what can start (as dispatch allows) and report.".into());
+        let steps = vec![
+            Step::Wait(500),
+            Step::State(SessionState::Running),
+            Step::Event(TranscriptEvent::UserMessage { id: "u1".into(), text: format!("(from the core)\n{prompt}") }),
+            Step::Stream { id: "a1".into(), parent: None, text: "Looking at the board: three cards are ready, one waits on another.".into() },
+            Step::Wait(400),
+            Step::Report {
+                summary: "Looked at the board; nothing new to start".into(),
+                details: "c-107 and c-109 are next once the usage limit resets. c-108 still needs your decision.".into(),
+                needs_user: false,
+            },
+            Step::Event(TranscriptEvent::TurnEnded { usage: Usage { input_tokens: 18_000, output_tokens: 420, cache_read_tokens: 0, cost_usd: 0.07, duration_ms: 9_000 } }),
+            Step::State(SessionState::Idle),
+        ];
+        inner.play(&id, steps);
+        ready(Ok(id))
+    }
+
+    fn manager_get(&self) -> CoreResult<ManagerInfo> {
+        ready(Ok(self.inner.manager_info()))
+    }
+
+    fn manager_save(&self, instructions: String) -> CoreResult<ManagerInfo> {
+        // Like the core: empty text deletes the file.
+        self.inner.state.lock().manager_md = if instructions.trim().is_empty() { String::new() } else { instructions };
+        ready(Ok(self.inner.manager_info()))
+    }
+
+    fn manager_reports(&self) -> CoreResult<Vec<ManagerReport>> {
+        ready(Ok(self.inner.state.lock().manager_reports.clone()))
     }
 
     fn manual_ensure(&self) -> CoreResult<ManualInfo> {

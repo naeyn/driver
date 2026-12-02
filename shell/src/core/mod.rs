@@ -343,6 +343,27 @@ pub trait CoreClient: Send + Sync + 'static {
         unsupported("manual.ensure")
     }
 
+    // Project manager (`manager.*`).
+
+    /// `manager.start`: starts the project's manager; `prompt` is its first message (`None`:
+    /// look at the board and report).
+    fn manager_start(&self, _prompt: Option<String>) -> CoreResult<SessionId> {
+        unsupported("manager.start")
+    }
+    /// `manager.get`: its instructions (`.driver/manager.md`) and its open session.
+    fn manager_get(&self) -> CoreResult<ManagerInfo> {
+        unsupported("manager.get")
+    }
+    /// `manager.save`: replaces `.driver/manager.md` (empty text deletes it).
+    fn manager_save(&self, _instructions: String) -> CoreResult<ManagerInfo> {
+        unsupported("manager.save")
+    }
+    /// Every report of the project's managers so far (`events.query` on `manager_report`),
+    /// oldest first.
+    fn manager_reports(&self) -> CoreResult<Vec<ManagerReport>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     // Init mode (`init.*`).
     /// `init.preview`: what an import would read (`~/.claude/projects`, read-only); no model.
     fn init_preview(&self, _extra_roots: Vec<String>) -> CoreResult<CliHistoryPreview> {

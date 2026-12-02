@@ -578,6 +578,15 @@ Notices live in memory. A core restart loses those not delivered yet; plan.statu
 Any card.update of yours that changes an agent's card makes it author: user.
 
 Stopping the orchestrator stops the children it started. Their work goes to review, and a child without work goes back to ready. Sessions you started on children keep running.
+Project manager
+Built (RPC reference: "Project manager"). The project manager is the board's autopilot: one Advisor session per project, without a card (tool_scope manage, started with manager.start). It starts sessions on ready cards with manage.start, hears what happens in them and on the board, and reports to the user with manage.report. The user still reviews and merges all work.
+
+The user decides how much it may do. Settings in [manager] in project.toml: dispatch auto, confirm (default: each start is a permission request) or off (it only watches and reports); how many of its sessions run at once; which ready cards it may start (all, only agent cards, only the user's, a title filter); whether the cards it writes go to the backlog (default) or ready; a usage budget against the plan limits; a periodic look at the board; its own model and effort and those of the sessions it starts. Standing instructions in .driver/manager.md (user-only, a protected path) come before its defaults.
+
+It reuses the orchestrator's news: sessions a project manager started report to the open manager, also after the user stopped one manager and started another. Board news (a card became ready; a done card lets ready cards start) wakes it only while it could start something. Stopping it does not stop its sessions.
+
+It may propose skills, guidelines and checks with instructions.propose, citing its own sessions and those it started as evidence.
+
 Project workflows
 This part is provisional. A project may define its stages in .driver/workflow.toml. Without the file, the board shows today's five columns.
 Stages sit on top of the five card states, which stay the core's anchors. The core keeps moving Card.state on its events exactly as today, and every stage names the state it belongs to. A card gains stage (header key). On the board its column is its stage, grouped under the stage's state. A stage is also a bundle of defaults for sessions started in it.

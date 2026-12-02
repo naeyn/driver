@@ -4,6 +4,7 @@ pub mod board;
 pub mod catalog;
 pub mod diff;
 pub mod highlight;
+pub mod manager;
 pub mod proposal;
 pub mod settings;
 pub mod toolmd;

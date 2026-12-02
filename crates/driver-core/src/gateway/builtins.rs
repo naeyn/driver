@@ -188,6 +188,7 @@ pub fn register(reg: &ToolRegistry) {
     }
     crate::audit::register_tools(reg);
     crate::plan::register_tools(reg);
+    crate::manage::register_tools(reg);
 }
 
 fn defs() -> Vec<ToolDef> {
@@ -197,13 +198,21 @@ fn defs() -> Vec<ToolDef> {
     let card_ids = json!({"type": "array", "items": {"type": "string"}});
     let effort = json!({"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]});
     let no_focus = Access::Presets(vec![Preset::Advisor, Preset::Pair, Preset::Implementer]);
-    let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
+    // The log: audit and init sessions, and the project manager, which reads what the
+    // sessions it started did.
+    let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init, ToolScope::Manage]);
     // Board tools that take cards on (focus, include): task sessions only. A quick chat
     // may write cards for ideas that come up, but never works on them.
     let work = Scopes::Only(vec![ToolScope::Work]);
     let work_or_quick = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick]);
-    // Writing cards: also orchestrators, which shape their plan's steps.
-    let card_writers = Scopes::Only(vec![ToolScope::Work, ToolScope::Quick, ToolScope::Plan]);
+    // Writing cards: also orchestrators, which shape their plan's steps, and the project
+    // manager, which writes down missing work.
+    let card_writers = Scopes::Only(vec![
+        ToolScope::Work,
+        ToolScope::Quick,
+        ToolScope::Plan,
+        ToolScope::Manage,
+    ]);
     vec![
         ToolDef::new(
             "board.list",
@@ -513,7 +522,7 @@ fn board_list(cx: &CallCtx, a: ListArgs) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct CardArg {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
 }
 
@@ -525,7 +534,7 @@ fn board_get(cx: &CallCtx, a: CardArg) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct PlanArgs {
-    #[serde(default, alias = "id")]
+    #[serde(default, alias = "id", alias = "card")]
     card_id: Option<CardId>,
 }
 
@@ -662,8 +671,17 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if a.title.trim().is_empty() {
         return Err(CoreError::invalid_params("title is empty"));
     }
-    let extra_state = agent_column(a.state)?;
+    let mut extra_state = agent_column(a.state)?;
     let (app, p, s) = (&cx.app, &cx.project, &cx.session);
+    // The project manager's cards go where its settings say; with `new_cards: backlog`
+    // the user moves them to ready.
+    let manager = s.scope.is_manage();
+    let to_backlog = manager
+        && p.settings().manager.new_cards == driver_proto::ManagerNewCards::Backlog
+        && extra_state == CardState::Ready;
+    if to_backlog {
+        extra_state = CardState::Backlog;
+    }
     if let Some(f) = &a.follows {
         // Refused before the card exists, so a refusal leaves nothing behind.
         p.board
@@ -690,6 +708,11 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     if quick && a.this_session {
         return Err(CoreError::invalid_params(
             "a quick chat does not work on cards: create the card without this_session; a task session picks it up",
+        ));
+    }
+    if manager && a.this_session {
+        return Err(CoreError::invalid_params(
+            "the project manager does not work on cards itself: create the card without this_session and start it with manage.start",
         ));
     }
     if orchestrator && a.this_session {
@@ -719,12 +742,12 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
             Some(state),
             Author::Agent,
         )?;
-        // Linked to the session that created it (not a quick chat or an orchestrator:
-        // they never work on the card) and to the card it follows up.
+        // Linked to the session that created it (not a quick chat, an orchestrator or
+        // the project manager: they never work on the card) and to the card it follows up.
         let id = c.id.clone();
         p.board
             .update(&id, |c| {
-                if !quick && !orchestrator && !c.sessions.contains(&s.id) {
+                if !quick && !orchestrator && !manager && !c.sessions.contains(&s.id) {
                     c.sessions.push(s.id.clone());
                 }
                 c.follows = a.follows.clone();
@@ -744,6 +767,9 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
         },
     );
     app.publish_card(p, &card);
+    if !manager && !adopt && !include {
+        crate::manage::card_created(app, p, &card);
+    }
     let mut msg = format!(
         "Created card {} \"{}\" ({}).",
         card.id,
@@ -781,6 +807,14 @@ fn board_create(cx: &CallCtx, a: CreateArgs) -> CoreResult<ToolOutput> {
     }
     if quick {
         msg.push_str(" It waits on the board for a task session; do not start its work in this chat.");
+        return Ok(ToolOutput::text(msg));
+    }
+    if manager {
+        if to_backlog {
+            msg.push_str(" The manager settings put your cards in the backlog; the user moves them to ready.");
+        } else if card.state == CardState::Ready {
+            msg.push_str(" Start it with manage.start when it can start.");
+        }
         return Ok(ToolOutput::text(msg));
     }
     if orchestrator {
@@ -827,7 +861,7 @@ fn agent_card(p: &ProjectCtx, id: &CardId) -> CoreResult<Card> {
 
 #[derive(Deserialize)]
 struct UpdateArgs {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
     #[serde(default)]
     title: Option<String>,
@@ -931,7 +965,7 @@ fn board_update(cx: &CallCtx, a: UpdateArgs) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct MoveArgs {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
     state: CardState,
     #[serde(default)]
@@ -941,6 +975,14 @@ struct MoveArgs {
 fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
     let (app, p, s) = (&cx.app, &cx.project, &cx.session);
     let to = agent_column(Some(a.state))?;
+    if to == CardState::Ready
+        && s.scope.is_manage()
+        && p.settings().manager.new_cards == driver_proto::ManagerNewCards::Backlog
+    {
+        return Err(CoreError::forbidden(
+            "the manager settings leave moving cards to ready to the user (new cards: backlog)",
+        ));
+    }
     let _g = ADOPT.lock().unwrap();
     let c = agent_card(p, &a.card_id)?;
     if c.state == CardState::Review {
@@ -975,6 +1017,7 @@ fn board_move(cx: &CallCtx, a: MoveArgs) -> CoreResult<ToolOutput> {
         a.index,
         &format!("moved by session {}", s.id),
     )?;
+    crate::manage::own_change(app, s, &card.id);
     let mut msg = format!("Card {} is in {}.", card.id, card.state.as_str());
     if dropped {
         msg.push_str(" It is no longer part of this session's work.");

@@ -19,7 +19,8 @@ use driver_proto::methods::{
 use driver_proto::notifications::{PermissionRequested, PermissionResolved};
 use driver_proto::{
     Behavior, DecidedBy, EventData, InboxKind, PermissionDecision, PermissionRequest,
-    PermissionRequestId, PermissionState, Preset, RuleAction, RuleSource, SessionId, SessionState,
+    PermissionRequestId, PermissionState, Preset, RuleAction, RuleSource, Session, SessionId,
+    SessionState,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -186,100 +187,147 @@ pub async fn request(
             );
             d
         }
-        RuleAction::Ask => {
-            let current = verdict
-                .abs_path
-                .as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok());
-            let preview = if agreement::is_edit_tool(tool) {
-                diffutil::tool_preview(
-                    tool,
-                    &input,
-                    verdict.path.as_deref().unwrap_or("file"),
-                    current.as_deref(),
-                )
-            } else {
-                None
-            };
-            let req = PermissionRequest {
-                id: PermissionRequestId::new(util::short_id("perm")),
-                project_id: proj.id.clone(),
-                session_id: s.id.clone(),
-                card_id: rec.card_id.clone(),
-                tool_name: tool.to_string(),
-                tool_use_id: tool_use_id.clone(),
-                suggestions: agreement::suggestions(tool, &input, verdict.path.as_deref()),
-                input,
-                summary: summary.clone(),
-                path: verdict.path.clone(),
-                preview,
-                matched_rule: verdict.rule.clone(),
-                state: PermissionState::Pending,
-                decision: None,
-                created: util::now(),
-                resolved: None,
-            };
-            let (tx, rx) = oneshot::channel();
-            app.broker.waiters.lock().unwrap().insert(
-                req.id.clone(),
-                Waiter {
-                    session: s.id.clone(),
-                    tool_use_id,
-                    tx,
-                },
-            );
-            if let Err(e) = proj.store.put(kind::PERMISSION, req.id.as_str(), &req) {
-                app.broker.take(&req.id);
-                return PermissionDecision {
-                    behavior: Behavior::Deny,
-                    decided_by: DecidedBy::Rule,
-                    message: Some(format!("Agentic Driver could not record the request: {e}")),
-                    rule: None,
-                    updated_input: None,
-                };
-            }
-            app.record(
-                &proj,
-                Some(&s.id),
-                EventData::PermissionRequested {
-                    request_id: req.id.clone(),
-                    tool_name: tool.to_string(),
-                    summary: summary.clone(),
-                },
-            );
-            app.bus
-                .publish::<PermissionRequested>(Some(&proj.id), Some(&s.id), &req);
-            let mut item = inbox::new_item(
-                &proj,
-                InboxKind::PermissionRequest,
-                &format!("Allow {summary}?"),
-            );
-            item.detail = format!("{} ({})", crate::sessions::label(&rec), verdict.reason);
-            item.session_id = Some(s.id.clone());
-            item.card_id = rec.card_id.clone();
-            item.permission_request_id = Some(req.id.clone());
-            inbox::add(app, &proj, item);
-            // An open question keeps `waiting_answer` (it needs the user more). The state
-            // check is atomic with the change, for a question asked meanwhile.
-            if !crate::questions::has_pending(&proj, &s.id) {
-                s.set_state_if(
-                    app,
-                    |st| st != SessionState::WaitingAnswer,
-                    SessionState::WaitingPermission,
-                    Some(summary),
-                );
-            }
-            match rx.await {
-                Ok(d) => d,
-                Err(_) => PermissionDecision {
-                    behavior: Behavior::Deny,
-                    decided_by: DecidedBy::Backend,
-                    message: Some("The permission request was cancelled.".into()),
-                    rule: None,
-                    updated_input: None,
-                },
-            }
-        }
+        RuleAction::Ask => ask_user(app, s, &rec, tool, input, tool_use_id, verdict, summary).await,
+    }
+}
+
+/// Ask the user whether `tool` may run with `input`, whatever the rules say: the
+/// project manager's `manage.start` when the project's `[manager] dispatch` is
+/// `confirm`. `summary` is the request's one line, `reason` says why it is asked.
+pub async fn confirm(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    tool: &str,
+    input: Value,
+    tool_use_id: Option<String>,
+    summary: String,
+    reason: &str,
+) -> PermissionDecision {
+    let rec = s.snapshot();
+    if rec.state.is_final() || rec.state == SessionState::TakenOver || app.is_shutting_down() {
+        return PermissionDecision {
+            behavior: Behavior::Deny,
+            decided_by: DecidedBy::Rule,
+            message: Some(format!("The session is {}; tool call denied.", rec.state.as_str())),
+            rule: None,
+            updated_input: None,
+        };
+    }
+    let verdict = agreement::Verdict {
+        action: RuleAction::Ask,
+        rule: None,
+        path: None,
+        abs_path: None,
+        reason: reason.to_string(),
+    };
+    ask_user(app, s, &rec, tool, input, tool_use_id, verdict, summary).await
+}
+
+/// Put a permission request to the user (inbox item, `waiting_permission`) and wait
+/// for the answer.
+#[allow(clippy::too_many_arguments)]
+async fn ask_user(
+    app: &Arc<App>,
+    s: &Arc<SessionEntry>,
+    rec: &Session,
+    tool: &str,
+    input: Value,
+    tool_use_id: Option<String>,
+    verdict: agreement::Verdict,
+    summary: String,
+) -> PermissionDecision {
+    let proj = s.project.clone();
+    let current = verdict
+        .abs_path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let preview = if agreement::is_edit_tool(tool) {
+        diffutil::tool_preview(
+            tool,
+            &input,
+            verdict.path.as_deref().unwrap_or("file"),
+            current.as_deref(),
+        )
+    } else {
+        None
+    };
+    let req = PermissionRequest {
+        id: PermissionRequestId::new(util::short_id("perm")),
+        project_id: proj.id.clone(),
+        session_id: s.id.clone(),
+        card_id: rec.card_id.clone(),
+        tool_name: tool.to_string(),
+        tool_use_id: tool_use_id.clone(),
+        suggestions: agreement::suggestions(tool, &input, verdict.path.as_deref()),
+        input,
+        summary: summary.clone(),
+        path: verdict.path.clone(),
+        preview,
+        matched_rule: verdict.rule.clone(),
+        state: PermissionState::Pending,
+        decision: None,
+        created: util::now(),
+        resolved: None,
+    };
+    let (tx, rx) = oneshot::channel();
+    app.broker.waiters.lock().unwrap().insert(
+        req.id.clone(),
+        Waiter {
+            session: s.id.clone(),
+            tool_use_id,
+            tx,
+        },
+    );
+    if let Err(e) = proj.store.put(kind::PERMISSION, req.id.as_str(), &req) {
+        app.broker.take(&req.id);
+        return PermissionDecision {
+            behavior: Behavior::Deny,
+            decided_by: DecidedBy::Rule,
+            message: Some(format!("Agentic Driver could not record the request: {e}")),
+            rule: None,
+            updated_input: None,
+        };
+    }
+    app.record(
+        &proj,
+        Some(&s.id),
+        EventData::PermissionRequested {
+            request_id: req.id.clone(),
+            tool_name: tool.to_string(),
+            summary: summary.clone(),
+        },
+    );
+    app.bus
+        .publish::<PermissionRequested>(Some(&proj.id), Some(&s.id), &req);
+    let mut item = inbox::new_item(
+        &proj,
+        InboxKind::PermissionRequest,
+        &format!("Allow {summary}?"),
+    );
+    item.detail = format!("{} ({})", crate::sessions::label(rec), verdict.reason);
+    item.session_id = Some(s.id.clone());
+    item.card_id = rec.card_id.clone();
+    item.permission_request_id = Some(req.id.clone());
+    inbox::add(app, &proj, item);
+    // An open question keeps `waiting_answer` (it needs the user more). The state
+    // check is atomic with the change, for a question asked meanwhile.
+    if !crate::questions::has_pending(&proj, &s.id) {
+        s.set_state_if(
+            app,
+            |st| st != SessionState::WaitingAnswer,
+            SessionState::WaitingPermission,
+            Some(summary),
+        );
+    }
+    match rx.await {
+        Ok(d) => d,
+        Err(_) => PermissionDecision {
+            behavior: Behavior::Deny,
+            decided_by: DecidedBy::Backend,
+            message: Some("The permission request was cancelled.".into()),
+            rule: None,
+            updated_input: None,
+        },
     }
 }
 

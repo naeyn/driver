@@ -31,6 +31,7 @@ use crate::views::connections::ConnectionsView;
 use crate::views::import::ImportView;
 use crate::views::inbox::InboxView;
 use crate::views::instructions::{InstrKind, InstructionsView};
+use crate::views::manager::ManagerView;
 use crate::views::plugins::PluginsView;
 use crate::views::skills::SkillsView;
 use crate::views::usage::UsageView;
@@ -65,6 +66,7 @@ pub struct Workspace {
     guidelines: Entity<InstructionsView>,
     checks: Entity<InstructionsView>,
     manual: Entity<InstructionsView>,
+    manager: Entity<ManagerView>,
     import: Entity<ImportView>,
     palette: Entity<gpui_kit::component::command::CommandState>,
     review_views: HashMap<ChangesetId, Entity<ReviewView>>,
@@ -113,6 +115,7 @@ fn parse_route(s: &str) -> Option<Route> {
         "guidelines" => Route::Guidelines,
         "checks" => Route::Checks,
         "manual" => Route::Manual,
+        "manager" => Route::Manager,
         "import" => Route::Import,
         _ => {
             if let Some(id) = s.strip_prefix("session:") {
@@ -143,6 +146,7 @@ fn route_name(r: &Route) -> String {
         Route::Guidelines => "guidelines".into(),
         Route::Checks => "checks".into(),
         Route::Manual => "manual".into(),
+        Route::Manager => "manager".into(),
         Route::Import => "import".into(),
         Route::Usage => "usage".into(),
         Route::Session(id) => format!("session:{id}"),
@@ -171,6 +175,7 @@ impl Workspace {
         let guidelines = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Guidelines, window, cx));
         let checks = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Checks, window, cx));
         let manual = cx.new(|cx| InstructionsView::new(store.clone(), InstrKind::Manual, window, cx));
+        let manager = cx.new(|cx| ManagerView::new(store.clone(), window, cx));
         let import = cx.new(|cx| ImportView::new(store.clone(), window, cx));
         let palette = cx.new(|cx| gpui_kit::component::command::CommandState::new(window, cx));
         let terminal = cx.new(|cx| TerminalPane::new(window, cx));
@@ -249,6 +254,7 @@ impl Workspace {
         for v in [&guidelines, &checks, &manual] {
             subs.push(cx.subscribe_in(v, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         }
+        subs.push(cx.subscribe_in(&manager, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&import, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&quick, window, |this, _, nav: &Nav, window, cx| this.handle_nav(nav.clone(), window, cx)));
         subs.push(cx.subscribe_in(&quick, window, |this, _, ev: &QuickEvent, window, cx| match ev {
@@ -284,6 +290,7 @@ impl Workspace {
             guidelines,
             checks,
             manual,
+            manager,
             import,
             palette,
             review_views: HashMap::new(),
@@ -700,6 +707,7 @@ impl Workspace {
             Route::Guidelines => self.guidelines.update(cx, |v, cx| v.refresh(cx)),
             Route::Checks => self.checks.update(cx, |v, cx| v.refresh(cx)),
             Route::Manual => self.manual.update(cx, |v, cx| v.refresh(cx)),
+            Route::Manager => self.manager.update(cx, |v, cx| v.refresh(cx)),
             Route::Import => self.import.update(cx, |v, cx| v.refresh(cx)),
             Route::Usage => self.usage.update(cx, |v, cx| v.refresh(cx)),
             _ => {}
@@ -775,6 +783,7 @@ impl Workspace {
             Route::Guidelines => self.guidelines.focus_handle(cx),
             Route::Checks => self.checks.focus_handle(cx),
             Route::Manual => self.manual.focus_handle(cx),
+            Route::Manager => self.manager.focus_handle(cx),
             Route::Import => self.import.focus_handle(cx),
             Route::Usage => self.usage.focus_handle(cx),
         }
@@ -1121,6 +1130,7 @@ impl Workspace {
             Route::Guidelines => c(&self.guidelines),
             Route::Checks => c(&self.checks),
             Route::Manual => c(&self.manual),
+            Route::Manager => c(&self.manager),
             Route::Import => c(&self.import),
             Route::Usage => c(&self.usage),
         }

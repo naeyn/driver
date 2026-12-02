@@ -85,8 +85,8 @@ pub enum MessageOrigin {
     /// Sent by the core itself (e.g. continue after a rate-limit reset, or what changed
     /// in an orchestrator's plan).
     Core,
-    /// Sent by the orchestrator session that started this one (`plan.start`'s prompt,
-    /// `plan.send`).
+    /// Sent by the orchestrator or project manager session that started this one
+    /// (`plan.start`'s or `manage.start`'s prompt, `plan.send`, `manage.send`).
     Orchestrator,
 }
 
@@ -546,6 +546,18 @@ pub enum EventData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The project manager reported to the user (`manage.report`). Scoped to the
+    /// manager's session; `events.query {kinds: ["manager_report"]}` lists them.
+    ManagerReport {
+        /// One line.
+        summary: String,
+        /// Markdown; may be empty.
+        #[serde(default)]
+        details: String,
+        /// The manager asks the user to act; an inbox notice carries it too.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_user: bool,
+    },
 }
 
 impl EventData {
@@ -596,6 +608,7 @@ impl EventData {
             EventData::ProposalCommitted { .. } => "proposal_committed",
             EventData::BranchUpdated { .. } => "branch_updated",
             EventData::SideQuestion { .. } => "side_question",
+            EventData::ManagerReport { .. } => "manager_report",
             EventData::LimitReset { .. } => "limit_reset",
             EventData::EditFrom { .. } => "edit_from",
         }

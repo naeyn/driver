@@ -43,6 +43,11 @@ pub enum ToolScope {
     /// messages and stops sessions on the plan's steps (`plan.*`). The work tools minus
     /// `board.focus` and `board.include` (it never takes a step on itself).
     Plan,
+    /// The project manager (`manager.start`): one advisor session per project, without a
+    /// card, that starts sessions on the board's ready cards, watches them, reports to
+    /// the user and proposes changes to the project's instructions (`manage.*`, history
+    /// reads, `instructions.propose`, and the board tools that write cards).
+    Manage,
 }
 
 impl ToolScope {
@@ -53,10 +58,19 @@ impl ToolScope {
             ToolScope::Init => "init",
             ToolScope::Quick => "quick",
             ToolScope::Plan => "plan",
+            ToolScope::Manage => "manage",
         }
     }
     pub fn is_plan(&self) -> bool {
         *self == ToolScope::Plan
+    }
+    pub fn is_manage(&self) -> bool {
+        *self == ToolScope::Manage
+    }
+    /// Orchestrators and the project manager: they start sessions of their own and hear
+    /// what happens to them in core messages.
+    pub fn runs_sessions(&self) -> bool {
+        matches!(self, ToolScope::Plan | ToolScope::Manage)
     }
     pub fn is_work(&self) -> bool {
         *self == ToolScope::Work

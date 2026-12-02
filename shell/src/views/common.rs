@@ -41,6 +41,8 @@ pub enum Route {
     Guidelines,
     Checks,
     Manual,
+    /// The project manager: its reports, state and instructions (`.driver/manager.md`).
+    Manager,
     /// "Import from Claude Code history": preview, run, results.
     Import,
     /// Where the agents' context tokens went (`usage.summary`).

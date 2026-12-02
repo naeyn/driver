@@ -84,6 +84,9 @@ pub struct Store {
     /// `btw.done` answers that arrived before their `session.btw` call returned the id.
     btw_early: Vec<BtwAnswer>,
     btw_seq: u64,
+    /// The project manager's reports, newest first (`events.query`, then `manager_report`
+    /// events as they come).
+    pub manager_reports: Vec<ManagerReport>,
     _events: Task<()>,
 }
 
@@ -146,6 +149,7 @@ impl Store {
             btw: Default::default(),
             btw_early: Vec::new(),
             btw_seq: 0,
+            manager_reports: Vec::new(),
             _events: events,
         };
         this.refresh_recent(cx);
@@ -242,11 +246,35 @@ impl Store {
             self.btw.clear();
             self.btw_early.clear();
             self.init_status = InitStatusInfo::default();
+            self.manager_reports.clear();
             cx.emit(StoreEvent::ProjectOpened);
         }
         self.refresh_plugins(cx);
         self.refresh_mcp(cx);
         self.refresh_init(cx);
+        self.refresh_manager_reports(cx);
+    }
+
+    /// Refetches the project manager's reports. Merged into what is there, so live reports that
+    /// arrived meanwhile stay.
+    pub fn refresh_manager_reports(&self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        let fut = self.core.manager_reports();
+        cx.spawn(async move |this, cx| {
+            let reports = fut.await;
+            this.update(cx, |s, cx| {
+                match reports {
+                    Ok(list) => crate::model::manager::merge_reports(&mut s.manager_reports, list),
+                    Err(e) if is_unsupported(&e) => {}
+                    Err(e) => s.report("Loading the manager's reports", &e, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Refetches the project's external MCP servers.
@@ -380,6 +408,7 @@ impl Store {
                 self.refresh_plugins(cx);
                 self.refresh_mcp(cx);
                 self.refresh_init(cx);
+                self.refresh_manager_reports(cx);
                 cx.emit(StoreEvent::Resynced);
                 return false;
             }
@@ -460,6 +489,7 @@ impl Store {
                 cx.emit(StoreEvent::Notice { level, text });
                 return false;
             }
+            CoreEvent::ManagerReport(r) => crate::model::manager::merge_reports(&mut self.manager_reports, [r]),
         }
         true
     }

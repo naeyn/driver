@@ -233,6 +233,7 @@ impl Render for Sidebar {
             .child(self.nav_item("nav-checks", Icon::new(X::ListChecks), "Checks", Route::Checks, None, cx))
             .child(self.nav_item("nav-usage", Icon::new(X::Gauge), "Usage", Route::Usage, None, cx))
             .child(self.nav_item("nav-manual", Icon::new(X::FileText), "Manual guide", Route::Manual, None, cx))
+            .child(self.nav_item("nav-manager", Icon::new(X::Briefcase), "Project manager", Route::Manager, None, cx))
             .child(self.nav_item("nav-agreement", Icon::new(X::Handshake), "Working agreement", Route::Agreement, None, cx))
             .child(group_label("HISTORY", cx))
             .child(self.nav_item("nav-import", Icon::new(X::Import), "Import from Claude Code", Route::Import, import_badge, cx));

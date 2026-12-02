@@ -173,6 +173,8 @@ pub struct ProjectSettings {
     /// Most step sessions an orchestrator runs at once; `None`: the core's default
     /// (`DEFAULT_PLAN_PARALLEL`).
     pub plan_parallel: Option<u32>,
+    /// The project manager (`[manager]`): how it starts sessions, which cards, its budget.
+    pub manager: ManagerSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -440,9 +442,21 @@ impl Session {
         self.tool_scope == ToolScope::Plan
     }
 
-    /// What the session lists call it: its preset, or "Orchestrator" (an advisor that runs a plan).
+    /// The project's manager: an advisor in the checkout that starts and watches sessions.
+    pub fn is_manager(&self) -> bool {
+        self.tool_scope == ToolScope::Manage
+    }
+
+    /// What the session lists call it: its preset, "Orchestrator" (an advisor that runs a plan)
+    /// or "Project manager".
     pub fn role_label(&self) -> &'static str {
-        if self.is_orchestrator() { "Orchestrator" } else { self.preset.label() }
+        if self.is_orchestrator() {
+            "Orchestrator"
+        } else if self.is_manager() {
+            "Project manager"
+        } else {
+            self.preset.label()
+        }
     }
 
     /// "Edit from here" is offered on its user messages: an implementer in its own worktree
@@ -861,6 +875,36 @@ pub enum CoreEvent {
     BtwDone(BtwAnswer),
     /// A changeset's review guide was written, or why not (`review.guide_done`).
     ReviewGuideDone { changeset_id: ChangesetId, error: Option<String> },
+    /// The project manager reported to the user (a `manager_report` event).
+    ManagerReport(ManagerReport),
+}
+
+/// One report of the project manager (`manage.report`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManagerReport {
+    /// Event seq; grows strictly, so it orders reports and tells duplicates apart.
+    pub seq: i64,
+    pub session_id: SessionId,
+    /// When it was reported, ms since the epoch (0 when unknown).
+    pub at_ms: i64,
+    /// One line.
+    pub summary: String,
+    /// Markdown; may be empty.
+    pub details: String,
+    /// The manager asks the user to act.
+    pub needs_user: bool,
+}
+
+/// `manager.get` / `manager.save`: the manager's instructions (`.driver/manager.md`) and its
+/// open session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ManagerInfo {
+    /// Contents of the file; empty when there is none.
+    pub instructions: String,
+    /// Absolute path of the file.
+    pub path: String,
+    /// The open project manager, if one runs.
+    pub session: Option<SessionId>,
 }
 
 /// The answer to a `/btw` side question (`session.btw` → `btw.done`). `error`: the question
@@ -1036,6 +1080,8 @@ pub struct RunSpec {
 /// The sample settings for audits and context limits.
 pub use driver_proto::audit::AuditSettings;
 pub use driver_proto::project::{DEFAULT_MAX_TOOL_RESULT_TOKENS, DEFAULT_PLAN_PARALLEL};
+/// The project manager's settings (`[manager]`), shown and edited as they come.
+pub use driver_proto::project::{ManagerCards, ManagerDispatch, ManagerNewCards, ManagerSettings, MANAGER_INSTRUCTIONS_FILE};
 pub use driver_proto::methods::{InitState, InitStatusInfo};
 /// `usage.summary`: where context tokens went, per project or per session.
 pub use driver_proto::methods::{UsageBudget, UsageShare, UsageShareKind, UsageSummary, UsageToolRow};

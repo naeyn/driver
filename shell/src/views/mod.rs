@@ -12,6 +12,7 @@ pub mod connections;
 pub mod import;
 pub mod inbox;
 pub mod instructions;
+pub mod manager;
 pub mod palette;
 pub mod plan;
 pub mod plugins;

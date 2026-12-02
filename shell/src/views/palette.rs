@@ -78,6 +78,7 @@ pub enum IconKind {
     Guideline,
     Check,
     Manual,
+    Manager,
     Import,
     Panel,
     Usage,
@@ -112,6 +113,7 @@ impl IconKind {
             IconKind::Guideline => Icon::new(X::BookOpen),
             IconKind::Check => Icon::new(X::ListChecks),
             IconKind::Manual => Icon::new(X::FileText),
+            IconKind::Manager => Icon::new(X::Briefcase),
             IconKind::Import => Icon::new(X::Import),
             IconKind::Usage => Icon::new(X::Gauge),
             IconKind::Panel => Icon::new(X::AppWindow),
@@ -175,6 +177,7 @@ pub fn entries(store: &Source, dark: bool) -> Vec<(&'static str, Vec<Entry>)> {
                 e("Checks", None, IconKind::Check, Cmd::Go(Route::Checks)),
                 e("Usage (where context tokens went)", None, IconKind::Usage, Cmd::Go(Route::Usage)),
                 e("Manual guide (manual.md)", None, IconKind::Manual, Cmd::Go(Route::Manual)),
+                e("Project manager (reports, instructions)", None, IconKind::Manager, Cmd::Go(Route::Manager)),
             ],
         ));
     }

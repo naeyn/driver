@@ -5,7 +5,7 @@
 //!
 //! | tool | scopes | does |
 //! |---|---|---|
-//! | `instructions.propose` | work | a work session's draft into a pending proposal (inbox item for the user) |
+//! | `instructions.propose` | work, manage | a work session's (or the project manager's) draft into a pending proposal (inbox item for the user) |
 //! | `audit.excerpt` | audit, init | a page of the event log (audit and init sessions left out) |
 //! | `audit.propose` | audit | validates a draft into a pending proposal (inbox item for the user) |
 //! | `audit.reference_page` | audit | a page of a file in the session's reference repository |
@@ -74,7 +74,6 @@ pub fn register_tools(reg: &ToolRegistry) {
 }
 
 fn defs() -> Vec<ToolDef> {
-    let work = Scopes::Only(vec![ToolScope::Work]);
     let audit = Scopes::Only(vec![ToolScope::Audit]);
     let history = Scopes::Only(vec![ToolScope::Audit, ToolScope::Init]);
     let init_only = Scopes::Only(vec![ToolScope::Init]);
@@ -105,7 +104,7 @@ fn defs() -> Vec<ToolDef> {
             ),
             handler(|cx, a| async move { propose_from_work(cx, a).await }),
         )
-        .scopes(work),
+        .scopes(Scopes::Only(vec![ToolScope::Work, ToolScope::Manage])),
         ToolDef::new(
             EXCERPT,
             "Read the project's event log (work sessions only), one event per line, oldest first.\nOptional: cursor (continue after this seq; default 0), sessions (only these session ids), kinds (event kinds such as tool_call, permission_decided, review_comment), until_seq. Each page ends with the cursor of the next one.",
@@ -294,6 +293,12 @@ async fn propose_from_work(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
     let (app, p) = (cx.app.clone(), cx.project.clone());
     let sid = cx.session.id.clone();
     let workspace = std::path::PathBuf::from(cx.session.snapshot().workspace.path);
+    // The project manager may cite the sessions managers started too (it reads them).
+    let cited = cx
+        .session
+        .scope
+        .is_manage()
+        .then(|| crate::manage::cited_sessions(&app, &p));
     blocking(move || {
         let now = util::now();
         let own = EvidenceSource::Session {
@@ -301,11 +306,30 @@ async fn propose_from_work(cx: CallCtx, a: Value) -> CoreResult<ToolOutput> {
         };
         draft.evidence.push(Evidence {
             source: own.clone(),
-            note: "the work session that proposed this".into(),
+            note: if cited.is_some() {
+                "the project manager session that proposed this".into()
+            } else {
+                "the work session that proposed this".into()
+            },
         });
         let events = load_events(&p)?;
-        let checker =
+        let own_only =
             dprop::work_session_evidence_checker(&events, &p.root, Some(&workspace), &sid);
+        let checker = |ev: &Evidence| -> Result<(), String> {
+            if let Some(ok) = &cited {
+                match &ev.source {
+                    EvidenceSource::Session { session_id } if ok.contains(session_id) => return Ok(()),
+                    EvidenceSource::Event { session_id, seq } => {
+                        let of = events.iter().find(|e| e.seq == *seq).and_then(|e| e.session_id.as_ref());
+                        if of.is_some_and(|s| ok.contains(s) && session_id.as_ref().is_none_or(|x| x == s)) {
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            own_only(ev)
+        };
         let ctx = ValidateContext::new(&p.root).with_evidence_check(&checker);
         let origin = ProposalOrigin::WorkSession {
             session_id: sid.clone(),
@@ -513,6 +537,14 @@ mod tests {
                 .map(|d| d.name.as_str())
                 .collect();
             assert_eq!(mine, vec![INSTRUCTIONS_PROPOSE], "work {preset:?}");
+            // The project manager proposes too, and sees nothing else of this module.
+            let mine: Vec<String> = reg
+                .visible(ToolScope::Manage, preset)
+                .into_iter()
+                .filter(|d| ours.contains(&d.name))
+                .map(|d| d.name.clone())
+                .collect();
+            assert_eq!(mine, vec![INSTRUCTIONS_PROPOSE.to_string()], "manage {preset:?}");
             for scope in [ToolScope::Audit, ToolScope::Init, ToolScope::Quick] {
                 assert!(
                     !reg.visible(scope, preset).iter().any(|d| d.name == INSTRUCTIONS_PROPOSE),

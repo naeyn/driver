@@ -130,10 +130,130 @@ pub struct ProjectSettings {
     /// They also count against [`Self::session_cap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_parallel: Option<u32>,
+    /// The project manager (`[manager]` table): how it starts sessions, which cards it
+    /// may take, its budget. Its own instructions are in `.driver/manager.md`. Omitted
+    /// while all are at their defaults.
+    #[serde(default, skip_serializing_if = "is_default_manager")]
+    pub manager: ManagerSettings,
 }
 
 /// Default of [`ProjectSettings::plan_parallel`].
 pub const DEFAULT_PLAN_PARALLEL: u32 = 3;
+
+/// The project manager's instructions from the user, appended to its system prompt.
+/// User-only, like the rest of `.driver/`.
+pub const MANAGER_INSTRUCTIONS_FILE: &str = ".driver/manager.md";
+
+/// How the project manager starts sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerDispatch {
+    /// It starts sessions on its own (`manage.start` runs at once).
+    Auto,
+    /// Every `manage.start` asks the user first (a permission request in the inbox).
+    #[default]
+    Confirm,
+    /// It starts nothing: it watches, reports and suggests which card to start.
+    Off,
+}
+
+/// Which ready cards the project manager may start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerCards {
+    /// Every ready card.
+    #[default]
+    All,
+    /// Only cards an agent wrote.
+    Agent,
+    /// Only cards the user wrote.
+    User,
+}
+
+/// Where cards the project manager creates go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerNewCards {
+    /// The backlog: the user moves them to ready before anything starts them.
+    #[default]
+    Backlog,
+    /// Ready (or backlog, when it asks for that): it may start them itself.
+    Ready,
+}
+
+/// Settings of the project manager (`[manager]` in `project.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerSettings {
+    /// `auto`, `confirm` (default) or `off`.
+    #[serde(default)]
+    pub dispatch: ManagerDispatch,
+    /// Most sessions it runs at once: started by it, not finished, card in progress
+    /// (work in review does not count). They also count against the session cap.
+    #[serde(default = "d_manager_parallel")]
+    pub parallel: u32,
+    /// Which ready cards it may start: `all` (default), `agent` or `user`.
+    #[serde(default)]
+    pub cards: ManagerCards,
+    /// Only cards whose title contains this text (any case), e.g. `[auto]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_filter: Option<String>,
+    /// Where the cards it creates go: `backlog` (default) or `ready`.
+    #[serde(default)]
+    pub new_cards: ManagerNewCards,
+    /// It starts nothing while a plan limit of the account (`usage.limits`) is at or
+    /// above this share, 1 to 100. `0`: no check. Default 80.
+    #[serde(default = "d_manager_budget")]
+    pub budget_percent: u8,
+    /// Also wake it every this many minutes while it is idle, to look at the board
+    /// again. `0` (default): only when something happens.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub check_every_minutes: u32,
+    /// The manager's own model and effort (else the project's defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// Model and effort of the sessions it starts on cards without their own (else the
+    /// project's defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_effort: Option<Effort>,
+}
+
+fn d_manager_parallel() -> u32 {
+    2
+}
+
+fn d_manager_budget() -> u8 {
+    80
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Default for ManagerSettings {
+    fn default() -> Self {
+        ManagerSettings {
+            dispatch: ManagerDispatch::default(),
+            parallel: d_manager_parallel(),
+            cards: ManagerCards::default(),
+            card_filter: None,
+            new_cards: ManagerNewCards::default(),
+            budget_percent: d_manager_budget(),
+            check_every_minutes: 0,
+            model: None,
+            effort: None,
+            session_model: None,
+            session_effort: None,
+        }
+    }
+}
+
+fn is_default_manager(m: &ManagerSettings) -> bool {
+    *m == ManagerSettings::default()
+}
 
 fn is_default_limit_action(a: &LimitAction) -> bool {
     *a == LimitAction::Off
@@ -186,6 +306,7 @@ impl Default for ProjectSettings {
             settle_command: None,
             stop_on_settle: false,
             plan_parallel: None,
+            manager: ManagerSettings::default(),
         }
     }
 }

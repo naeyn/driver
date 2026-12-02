@@ -76,6 +76,7 @@ pub const PROTECTED_PATHS: &[(&str, &str)] = &[
         ".driver/board/**",
         "user-only: the board (agents use the driver tool's board.* tools)",
     ),
+    (".driver/manager.md", "user-only: the project manager's instructions"),
     // `.driver/plugins/**` is not here: agents may write plugins in editing presets.
     // A plugin runs only after the user activates it, and a changed command or
     // capability makes it pending again (`plugins::diff`).

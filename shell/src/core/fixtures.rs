@@ -53,6 +53,7 @@ pub fn project(root: &Path) -> ProjectInfo {
             usage_limit_action: LimitAction::Off,
             keep_awake: true,
             plan_parallel: None,
+            manager: ManagerSettings::default(),
         },
         has_commits: true,
     }
@@ -171,7 +172,75 @@ pub fn sessions() -> Vec<Session> {
     s[4].changeset_id = Some("cs-5".into());
     s[5].changeset_id = Some("cs-6".into());
     s[6].error = Some("claude exited with status 1: API rate limit reached; resume after reset (14:20)".into());
+    // The project manager: an advisor in the checkout without a card. It started s-1 and s-4.
+    let mut pm = session("s-pm", None, "Project manager", Preset::Advisor, SessionState::Idle, CHECKOUT, None, "2 h ago", 0.38);
+    pm.tool_scope = ToolScope::Manage;
+    pm.model = "opus".into();
+    pm.model_choice = Some("opus".into());
+    s[0].parent_session = Some(pm.id.clone());
+    s[3].parent_session = Some(pm.id.clone());
+    s.push(pm);
     s
+}
+
+/// One turn of the mock project manager: what it did, then what it reported, `minutes_ago`.
+pub struct ManagerTurn {
+    pub minutes_ago: i64,
+    pub events: Vec<TranscriptEvent>,
+    pub summary: &'static str,
+    pub details: &'static str,
+    pub needs_user: bool,
+}
+
+/// The mock project manager's history, oldest first: four turns, each ending in a report.
+pub fn manager_turns() -> Vec<ManagerTurn> {
+    use TranscriptEvent as E;
+    vec![
+        ManagerTurn {
+            minutes_ago: 118,
+            events: vec![
+                E::UserMessage { id: "u1".into(), text: "(from the core)\nLook at the board, start what can start (as dispatch allows) and report.".into() },
+                text("a1", None, "Three cards are ready. c-101 and c-104 have no open dependencies; c-109 waits on c-107."),
+                tool("t1", None, "mcp__driver__manage_start", "{\n  \"card_id\": \"c-101\"\n}"),
+                done("t1", "Started s-1 on c-101 (you allowed it)."),
+                tool("t2", None, "mcp__driver__manage_start", "{\n  \"card_id\": \"c-104\"\n}"),
+                done("t2", "Started s-4 on c-104 (you allowed it)."),
+            ],
+            summary: "Started two sessions: c-101 retention and c-104 squash trailer",
+            details: "- **c-101** Retention: prune discarded changesets (s-1)\n- **c-104** Squash merge with co-author trailer (s-4)\n\nc-109 waits on c-107, so it stays in Ready.",
+            needs_user: false,
+        },
+        ManagerTurn {
+            minutes_ago: 64,
+            events: vec![text("a2", None, "s-4 finished its turn and its changeset is in review. Checks passed.")],
+            summary: "c-104 is ready for your review",
+            details: "s-4 queued **cs-4** (3 files, +48 −12). All checks passed. Nothing else is waiting on it.",
+            needs_user: false,
+        },
+        ManagerTurn {
+            minutes_ago: 31,
+            events: vec![
+                text("a3", None, "s-7 failed on the API rate limit. The account is at 84% of its 5-hour limit, above the 80% budget."),
+                tool("t3", None, "mcp__driver__usage_limits", "{}"),
+                done("t3", "5-hour window: 84% used, resets at 14:20."),
+            ],
+            summary: "Holding new starts until the limit resets at 14:20",
+            details: "The 5-hour limit is at **84%**, above the 80% budget in Settings. c-107 and c-109 are next once it resets.",
+            needs_user: false,
+        },
+        ManagerTurn {
+            minutes_ago: 6,
+            events: vec![text("a4", None, "c-108's session failed twice on the same step. Restarting it again will not help.")],
+            summary: "c-108 needs a decision: the permission bridge keeps failing",
+            details: "s-7 failed twice while starting the MCP bridge:\n\n```\nclaude exited with status 1: API rate limit reached\n```\n\nEither split the card (bridge skeleton first, then the permission round trip) or take it over by hand. I will not restart it until you decide.",
+            needs_user: true,
+        },
+    ]
+}
+
+/// What the mock project manager's instructions file holds at first.
+pub fn manager_instructions() -> String {
+    "# Project manager\n\nPrefer cards in the current plan (c-111) over loose ones.\n\nReport when a changeset is ready for review and when a session fails twice.\n\nNever start cards that touch `crates/driver-git` while a merge is in review.\n".into()
 }
 
 pub fn changesets() -> Vec<Changeset> {

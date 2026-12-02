@@ -37,6 +37,7 @@ pub fn settings(s: &p::project::ProjectSettings) -> ProjectSettings {
         usage_limit_action: s.usage_limit_action,
         keep_awake: s.keep_awake,
         plan_parallel: s.plan_parallel,
+        manager: s.manager.clone(),
     }
 }
 
@@ -62,7 +63,51 @@ pub fn settings_to_proto(s: &ProjectSettings, base: &p::project::ProjectSettings
     out.usage_limit_action = s.usage_limit_action;
     out.keep_awake = s.keep_awake;
     out.plan_parallel = s.plan_parallel.filter(|n| *n > 0);
+    out.manager = manager_settings_to_proto(&s.manager);
     out
+}
+
+/// The manager's settings as the core takes them: blank text fields are no value.
+fn manager_settings_to_proto(m: &ManagerSettings) -> ManagerSettings {
+    let text = |v: &Option<String>| v.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    ManagerSettings {
+        card_filter: text(&m.card_filter),
+        model: text(&m.model),
+        session_model: text(&m.session_model),
+        budget_percent: m.budget_percent.min(100),
+        ..m.clone()
+    }
+}
+
+/// A `manager_report` event as a report of the Manager view; `None` for any other event.
+pub fn manager_report(ev: &p::event::Event) -> Option<ManagerReport> {
+    let EventData::ManagerReport { summary, details, needs_user } = &ev.data else { return None };
+    Some(ManagerReport {
+        seq: ev.seq,
+        session_id: ev.session_id.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
+        at_ms: parse_rfc3339_ms(&ev.at).unwrap_or(0),
+        summary: summary.clone(),
+        details: details.clone(),
+        needs_user: *needs_user,
+    })
+}
+
+/// The markdown a report shows in the manager's transcript: the summary in bold, the details
+/// below.
+pub fn manager_report_markdown(summary: &str, details: &str, needs_user: bool) -> String {
+    let mut out = format!("**{}**", summary.trim());
+    if needs_user {
+        out.push_str("\n\n*Needs you.*");
+    }
+    if !details.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(details.trim());
+    }
+    out
+}
+
+pub fn manager_info(m: p::methods::ManagerInfo) -> ManagerInfo {
+    ManagerInfo { instructions: m.instructions, path: m.path, session: m.session.map(|s| s.id.0) }
 }
 
 pub fn merge_style_to_proto(m: MergeStyle) -> p::project::MergeStyle {
@@ -302,7 +347,7 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
                 MessageOrigin::HandBack => format!("(handed back)\n{text}"),
                 MessageOrigin::UpdateRequest => format!("(update requested)\n{text}"),
                 MessageOrigin::Core => format!("(from the core)\n{text}"),
-                MessageOrigin::Orchestrator => format!("(from the orchestrator)\n{text}"),
+                MessageOrigin::Orchestrator => format!("(from the orchestrator or project manager)\n{text}"),
             };
             let id = format!("u{seq}");
             let mut out = vec![TranscriptEvent::UserMessage { id: id.clone(), text }];
@@ -314,6 +359,12 @@ pub fn transcript(ev: &p::event::Event) -> Vec<TranscriptEvent> {
         EventData::AssistantText { text, parent_tool_use_id } => {
             vec![TranscriptEvent::AssistantText { id: format!("a{seq}"), parent: parent_tool_use_id.clone(), delta: text.clone() }]
         }
+        // A block of its own (a fresh id), so it never merges with the text around it.
+        EventData::ManagerReport { summary, details, needs_user } => vec![TranscriptEvent::AssistantText {
+            id: format!("report{seq}"),
+            parent: None,
+            delta: manager_report_markdown(summary, details, *needs_user),
+        }],
         EventData::Thinking { text, parent_tool_use_id } => {
             vec![TranscriptEvent::Thinking { id: format!("t{seq}"), parent: parent_tool_use_id.clone(), delta: text.clone() }]
         }
@@ -961,6 +1012,47 @@ pub fn decision(project_id: p::ids::ProjectId, proposal_id: String, d: ProposalD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_round_trip_keeps_the_manager() {
+        let base = p::project::ProjectSettings::default();
+        let mut s = settings(&base);
+        assert_eq!(s.manager, ManagerSettings::default());
+        s.manager = ManagerSettings {
+            dispatch: ManagerDispatch::Auto,
+            parallel: 5,
+            cards: ManagerCards::User,
+            card_filter: Some("  [auto] ".into()),
+            new_cards: ManagerNewCards::Ready,
+            budget_percent: 60,
+            check_every_minutes: 30,
+            model: Some("opus".into()),
+            effort: Some(p::session::Effort::High),
+            session_model: Some("  ".into()),
+            session_effort: Some(p::session::Effort::Low),
+        };
+        let out = settings_to_proto(&s, &base);
+        let back = settings(&out);
+        assert_eq!(back.manager.dispatch, ManagerDispatch::Auto);
+        assert_eq!((back.manager.parallel, back.manager.budget_percent, back.manager.check_every_minutes), (5, 60, 30));
+        assert_eq!(back.manager.card_filter.as_deref(), Some("[auto]"), "trimmed");
+        assert_eq!(back.manager.session_model, None, "blank is no value");
+        assert_eq!((back.manager.cards, back.manager.new_cards), (ManagerCards::User, ManagerNewCards::Ready));
+        assert_eq!((back.manager.effort, back.manager.session_effort), (Some(p::session::Effort::High), Some(p::session::Effort::Low)));
+        assert_eq!(settings_to_proto(&back, &out), out, "a second trip changes nothing");
+    }
+
+    #[test]
+    fn a_report_reads_as_bold_summary_then_details() {
+        assert_eq!(manager_report_markdown(" Started c-1 ", "", false), "**Started c-1**");
+        let md = manager_report_markdown("c-2 needs you", "- the bridge fails
+", true);
+        assert!(md.starts_with("**c-2 needs you**
+
+*Needs you.*
+
+- the bridge fails"), "{md}");
+    }
 
     #[test]
     fn usage_limit_banner_says_when_and_what_happens() {

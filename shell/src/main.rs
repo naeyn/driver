@@ -44,7 +44,7 @@ then DRIVER_CORE, then the repository's target-core build).";
 pub struct Opts {
     /// Use the built-in fake core instead of `driver-core` (UI work, screenshots).
     pub mock: bool,
-    /// Initial view: board | sessions | session:<id> | review-queue | review:<id> | inbox | welcome | settings | agreement
+    /// Initial view: board | sessions | session:<id> | review-queue | review:<id> | inbox | welcome | settings | agreement | manager
     pub view: Option<String>,
     /// Force a theme instead of following the OS: dark | light
     pub theme: Option<String>,

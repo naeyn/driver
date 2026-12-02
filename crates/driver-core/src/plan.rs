@@ -12,6 +12,10 @@
 //! [`crate::sessions::send_with`]). A wait for the user does not wake it either: the
 //! user answers, not the orchestrator.
 //!
+//! The project manager ([`crate::manage`]) gets the same news about the sessions it
+//! started, plus board news ([`tell_board`]): a card became ready, or a done card let
+//! others start.
+//!
 //! Notices live in memory: a restart loses the ones not delivered yet (`plan.status`
 //! still shows where every step stands).
 
@@ -20,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use driver_proto::methods::SessionStartParams;
 use driver_proto::{
-    Card, CardId, CardState, Changeset, ChangesetId, EventData, MessageOrigin, Session,
+    Card, CardId, CardState, Changeset, ChangesetId, EventData, MessageOrigin, ProjectId, Session,
     SessionId, SessionStartExtra, SessionState, ToolScope, DEFAULT_PLAN_PARALLEL,
 };
 use serde::de::DeserializeOwned;
@@ -120,6 +124,19 @@ enum What {
     Step { session: SessionId, news: StepNews },
     /// A plan edit by the user.
     Edit(Edit),
+    /// Board news for the project manager; `wake`: it can start something now.
+    Board { news: BoardNews, wake: bool },
+    /// A look at the board the manager's settings ask for (no card).
+    Check { text: String, wake: bool },
+}
+
+/// What happened on the board, for the project manager.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BoardNews {
+    /// The card became ready: created there, or moved there from the backlog or done.
+    Ready,
+    /// The card is done, and these ready cards waited only on cards that are done now.
+    Done { unblocked: Vec<(CardId, String)> },
 }
 
 #[derive(Clone, Debug)]
@@ -147,14 +164,49 @@ enum Edit {
 impl Notice {
     /// A wait for the user goes with the next news; plan edits go before the next message.
     fn wakes(&self) -> bool {
-        matches!(&self.what, What::Step { news, .. } if !matches!(news, StepNews::Waiting(..)))
+        match &self.what {
+            What::Step { news, .. } => !matches!(news, StepNews::Waiting(..)),
+            What::Edit(_) => false,
+            What::Board { wake, .. } | What::Check { wake, .. } => *wake,
+        }
     }
 }
 
 /// Add `n` to a queue: a step's newer news replaces its older one; edits of one card fold
-/// into one (added then changed is added, added then removed is nothing).
+/// into one (added then changed is added, added then removed is nothing); a card's newer
+/// board news replaces its older one, a check an older check.
 fn merge(v: &mut Vec<Notice>, n: Notice) {
     match &n.what {
+        What::Board { wake, .. } => {
+            let mut wake = *wake;
+            v.retain(|o| match &o.what {
+                What::Board { wake: w, .. } if o.card == n.card => {
+                    wake |= *w;
+                    false
+                }
+                _ => true,
+            });
+            let mut n = n;
+            if let What::Board { wake: w, .. } = &mut n.what {
+                *w = wake;
+            }
+            v.push(n);
+        }
+        What::Check { wake, .. } => {
+            let mut wake = *wake;
+            v.retain(|o| match &o.what {
+                What::Check { wake: w, .. } => {
+                    wake |= *w;
+                    false
+                }
+                _ => true,
+            });
+            let mut n = n;
+            if let What::Check { wake: w, .. } = &mut n.what {
+                *w = wake;
+            }
+            v.push(n);
+        }
         What::Step { session, .. } => {
             v.retain(|o| !matches!(&o.what, What::Step { session: s, .. } if s == session));
             v.push(n);
@@ -205,7 +257,7 @@ fn notify(app: &App, orch: &SessionId, n: Notice) {
 /// State hook ([`SessionEntry::set_state_if`], [`SessionEntry::transition`]); runs with
 /// the session's record locked, so it reads only `rec` and other sessions.
 pub fn on_state(app: &App, rec: &Session, was_stopping: bool, reason: Option<&str>) {
-    if rec.tool_scope.is_plan() {
+    if rec.tool_scope.runs_sessions() {
         if rec.state.is_final() {
             app.plan.clear(&rec.id);
         } else if rec.state == SessionState::Idle && !was_stopping {
@@ -232,16 +284,64 @@ pub fn on_state(app: &App, rec: &Session, was_stopping: bool, reason: Option<&st
 
 /// Queue `news` for the orchestrator of step `rec` (when it is one).
 fn tell_step(app: &App, rec: &Session, news: StepNews) {
-    let (Some(orch), Some(card)) = (&rec.parent_session, &rec.card_id) else { return };
+    let (Some(parent), Some(card)) = (&rec.parent_session, &rec.card_id) else { return };
+    let Some(orch) = owner(app, &rec.project_id, parent) else { return };
     notify(
         app,
-        orch,
+        &orch,
         Notice {
             card: card.clone(),
             title: rec.title.clone(),
             what: What::Step { session: rec.id.clone(), news },
         },
     );
+}
+
+/// Who hears about a session started by `parent`: that orchestrator; for a session a
+/// project manager started, the project's open manager (a later one than `parent` when
+/// the user stopped and started the manager since). Reads only the unlocked `scope` of
+/// `parent`, and the records of managers.
+fn owner(app: &App, project: &ProjectId, parent: &SessionId) -> Option<SessionId> {
+    let ps = app.session(parent).ok()?;
+    if ps.scope.is_manage() {
+        crate::manage::open_manager(app, project).map(|m| m.id.clone())
+    } else {
+        Some(parent.clone())
+    }
+}
+
+/// Queue board news about `card` for project manager `orch`.
+pub(crate) fn tell_board(app: &App, orch: &SessionId, card: &Card, news: BoardNews, wake: bool) {
+    notify(
+        app,
+        orch,
+        Notice {
+            card: card.id.clone(),
+            title: card.title.clone(),
+            what: What::Board { news, wake },
+        },
+    );
+}
+
+/// Queue a look at the board for project manager `orch`.
+pub(crate) fn tell_check(app: &App, orch: &SessionId, text: String, wake: bool) {
+    notify(
+        app,
+        orch,
+        Notice {
+            card: CardId::new(""),
+            title: String::new(),
+            what: What::Check { text, wake },
+        },
+    );
+}
+
+/// Drop board news about `card` queued for `orch`: the manager did it itself.
+pub(crate) fn forget_board(app: &App, orch: &SessionId, card: &CardId) {
+    let mut q = app.plan.queue.lock().unwrap();
+    if let Some(v) = q.get_mut(orch) {
+        v.retain(|n| !(matches!(n.what, What::Board { .. }) && &n.card == card));
+    }
 }
 
 /// A step's turn ended (after an implementer's work was queued, when it was): `cs` is
@@ -289,7 +389,7 @@ pub fn take_news(app: &App, s: &SessionEntry, need_wake: bool) -> Option<String>
     if batch.is_empty() {
         return None;
     }
-    Some(render(&s.project, s.snapshot().card_id.as_ref(), &batch))
+    Some(render(&s.project, s.snapshot().card_id.as_ref(), s.scope.is_manage(), &batch))
 }
 
 fn title_of(t: &str) -> String {
@@ -315,11 +415,13 @@ fn card_where(p: &ProjectCtx, card: &CardId) -> &'static str {
     }
 }
 
-fn render(p: &ProjectCtx, plan: Option<&CardId>, batch: &[Notice]) -> String {
+fn render(p: &ProjectCtx, plan: Option<&CardId>, manager: bool, batch: &[Notice]) -> String {
     let mut s = match plan {
+        _ if manager => "Agentic Driver: news from the board:\n".to_string(),
         Some(id) => format!("Agentic Driver: news from your plan (card {id}):\n"),
         None => "Agentic Driver: news from your plan:\n".to_string(),
     };
+    let cards = if manager { p.board.list().unwrap_or_default() } else { Vec::new() };
     for n in batch {
         let who = format!("{} \"{}\"", n.card, title_of(&n.title));
         let line = match &n.what {
@@ -351,12 +453,37 @@ fn render(p: &ProjectCtx, plan: Option<&CardId>, batch: &[Notice]) -> String {
             What::Edit(Edit::Added) => format!("the user added step {who}."),
             What::Edit(Edit::Changed(f)) => format!("the user changed step {who}: {}.", f.join(", ")),
             What::Edit(Edit::Removed) => format!("the user removed {who} from the plan."),
+            What::Board { news: BoardNews::Ready, .. } => {
+                let now = cards.iter().find(|c| c.id == n.card);
+                let open: Vec<&str> = now
+                    .map(|c| crate::board::blocked_by(&cards, c).into_iter().map(|b| b.id.as_str()).collect())
+                    .unwrap_or_default();
+                if let Some(c) = now.filter(|c| c.state != CardState::Ready) {
+                    format!("{who} became ready; it is {} now.", c.state.as_str())
+                } else if open.is_empty() {
+                    format!("{who} is ready.")
+                } else {
+                    format!("{who} is ready but waits on {}.", open.join(", "))
+                }
+            }
+            What::Board { news: BoardNews::Done { unblocked }, .. } => {
+                let list: Vec<String> = unblocked
+                    .iter()
+                    .map(|(id, t)| format!("{id} \"{}\"", title_of(t)))
+                    .collect();
+                format!("{who} is done; these ready cards can start now: {}.", list.join(", "))
+            }
+            What::Check { text, .. } => text.clone(),
         };
         s.push_str("- ");
         s.push_str(&line);
         s.push('\n');
     }
-    s.push_str("Use plan.status for each step's state and last message.");
+    if manager {
+        s.push_str("Call manage.status only when this news is not enough to decide what to do next.");
+    } else {
+        s.push_str("Call plan.status only when this news is not enough to decide what to do next.");
+    }
     s
 }
 
@@ -403,7 +530,7 @@ async fn deliver(app: &Arc<App>, id: &SessionId) {
     if batch.is_empty() {
         return;
     }
-    let text = render(&s.project, rec.card_id.as_ref(), &batch);
+    let text = render(&s.project, rec.card_id.as_ref(), s.scope.is_manage(), &batch);
     if let Err(e) = sessions::send_with(app, &s, &text, &[], MessageOrigin::Core).await {
         tracing::warn!("session {id}: plan news not delivered: {e}");
         app.plan.put_back(id, batch);
@@ -413,7 +540,7 @@ async fn deliver(app: &Arc<App>, id: &SessionId) {
 // ------------------------------------------------------------------ plan edits
 
 /// Open orchestrators of card `parent`.
-fn orchestrators_of(app: &App, p: &ProjectCtx, parent: &CardId) -> Vec<SessionId> {
+pub(crate) fn orchestrators_of(app: &App, p: &ProjectCtx, parent: &CardId) -> Vec<SessionId> {
     app.sessions_of(Some(&p.id))
         .into_iter()
         .filter(|s| {
@@ -633,7 +760,7 @@ fn running(cx: &CallCtx, cards: &[Card]) -> usize {
 
 #[derive(Deserialize)]
 struct StartArgs {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
     #[serde(default)]
     prompt: Option<String>,
@@ -768,12 +895,16 @@ fn plan_status(cx: &CallCtx) -> CoreResult<ToolOutput> {
                 s.push(')');
                 if let Some(cs) = r.changeset_id.as_ref().and_then(|id| flow::get(p, id).ok()) {
                     s.push_str(&format!(
-                        " changeset {} ({}, revision {}, {})",
+                        " changeset {} ({}, revision {}",
                         cs.id,
                         cs.state.as_str(),
-                        cs.revision,
-                        mergeable_str(cs.mergeable)
+                        cs.revision
                     ));
+                    // Whether it merges says nothing once it is merged or discarded.
+                    if !cs.state.is_final() {
+                        s.push_str(&format!(", {}", mergeable_str(cs.mergeable)));
+                    }
+                    s.push(')');
                 }
             }
             None => s.push_str(&format!(" session {sid}")),
@@ -801,7 +932,7 @@ fn mergeable_str(m: driver_proto::Mergeability) -> &'static str {
 
 #[derive(Deserialize)]
 struct SendArgs {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
     text: String,
 }
@@ -832,7 +963,7 @@ async fn plan_send(cx: CallCtx, a: SendArgs) -> CoreResult<ToolOutput> {
 
 #[derive(Deserialize)]
 struct StopArgs {
-    #[serde(alias = "id")]
+    #[serde(alias = "id", alias = "card")]
     card_id: CardId,
 }
 
@@ -925,6 +1056,35 @@ mod tests {
         let v = n.take(&o, false);
         assert_eq!(v.len(), 1);
         assert!(matches!(&v[0].what, What::Step { news: StepNews::Failed(_), .. }));
+    }
+
+    /// Board news for the project manager: a card's newer news replaces its older one,
+    /// checks fold, and either wakes when any of the folded ones did.
+    #[test]
+    fn board_news_folds_and_keeps_the_wake() {
+        let board = |card: &str, news: BoardNews, wake: bool| Notice {
+            card: CardId::new(card),
+            title: "T".into(),
+            what: What::Board { news, wake },
+        };
+        let check = |wake: bool| Notice {
+            card: CardId::new(""),
+            title: String::new(),
+            what: What::Check { text: "look".into(), wake },
+        };
+        let n = Notices::new();
+        let o = SessionId::new("s-m");
+        n.push(&o, board("c-1", BoardNews::Ready, false));
+        n.push(&o, check(false));
+        assert!(n.take(&o, true).is_empty(), "nothing woke");
+        n.push(&o, board("c-1", BoardNews::Ready, true));
+        n.push(&o, board("c-2", BoardNews::Done { unblocked: vec![] }, false));
+        n.push(&o, check(true));
+        n.push(&o, check(false));
+        let v = n.take(&o, true);
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert!(v.iter().filter(|x| x.card.as_str() == "c-1").count() == 1);
+        assert!(v.iter().any(|x| matches!(x.what, What::Check { wake: true, .. })));
     }
 
     #[test]

@@ -365,6 +365,11 @@ impl BoardView {
         });
     }
 
+    /// The project manager's control in the header (start it, or its state with Open and Stop).
+    fn render_manager(&self, cx: &mut Context<Self>) -> AnyElement {
+        super::manager::manager_control(&self.store, cx)
+    }
+
     fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.store.read(cx).card(id).and_then(|c| c.session_id.clone()) {
             cx.emit(Nav::Go(Route::Session(s)));
@@ -709,6 +714,7 @@ impl Render for BoardView {
                 .child(key_hint("s", "start session", cx))
                 // Narrow windows keep the header on one line; the palette lists them all.
                 .when(!narrow, |d| d.child(key_hint("alt-right", "move", cx)).child(key_hint("delete", "delete", cx)))
+                .child(self.render_manager(cx))
                 .when(has_plans, |d| {
                     d.child(
                         Button::new("fold-steps")
